@@ -287,10 +287,9 @@ def validate(args: argparse.Namespace) -> int:
 def _scorecard(args: argparse.Namespace) -> int:
     from synthiq_caller import scorecard
 
-    if not any(any(Path(d).glob("run-*.json")) for d in args.directories):
-        raise NothingToRun(
-            ", ".join(map(str, args.directories)) + ": no calls were placed; there is no scorecard"
-        )
+    for directory in args.directories:  # every named directory, not just one of them
+        if not any(Path(directory).glob("run-*.json")):
+            raise NothingToRun(f"{directory}: no calls were placed; there is no scorecard")
     card = scorecard.build(
         [Path(d) for d in args.directories],
         faults=scorecard.load_faults(args.faults) if args.faults else None,
@@ -1481,6 +1480,8 @@ def _main(argv: list[str] | None = None) -> int:
         )
 
     # One scenario goes through the same guards as a batch of them.
+    if args.repeats < 1:
+        raise NothingToRun(f"--repeats {args.repeats} plans no call; no call was placed")
     scenario = load_scenario(args.scenario)
     out = Path(args.out)
     one = [(Path(args.scenario).name, scenario)]

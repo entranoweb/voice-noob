@@ -363,9 +363,11 @@ def build(
 ) -> dict[str, Any]:
     """Everything the page says, as data. Raises ``Refused`` when no report can be made."""
     roots = [Path(d) for d in directories]
-    summary = scorecard.merged([summarise(root) for root in roots])
-    if not summary.runs and not summary.blocked:
-        raise Refused("no runs found in " + ", ".join(root.name for root in roots))
+    summaries = [summarise(root) for root in roots]
+    for root, one in zip(roots, summaries, strict=True):
+        if not one.runs and not one.blocked:
+            raise Refused(f"no runs found in {root.name}")
+    summary = scorecard.merged(summaries)
     rehearsed = summary.rehearsals or any(
         entry.get("rehearsal")
         for root in roots

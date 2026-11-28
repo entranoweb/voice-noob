@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_completeness import baseline_of, planned
 from test_manifest import LOOKUP, SCRIPT, rehearse
 from test_post_merge_review import write_clips
 
@@ -174,8 +175,8 @@ def test_reading_a_directory_with_no_runs_is_exit_2(
     directory = tmp_path / "runs"
     if shape == "empty":
         directory.mkdir()
-    stored = tmp_path / "baseline.json"
-    stored.write_text("{}", encoding="utf-8")  # compare must stop before it reads this
+    # A real baseline, so only the guard on the empty directory can stop compare.
+    stored = baseline_of(planned(tmp_path / "good", ["passed"] * 3), tmp_path)
     scorecard = tmp_path / "card.html"
     arguments = [
         a.replace("{d}", str(directory)).replace(
@@ -208,3 +209,31 @@ def test_run_of_a_scenario_file_that_is_not_there_is_exit_2(
     arguments += ["--out", str(tmp_path / "o")]
     arguments += ["--clips", str(write_clips(tmp_path / "b"))]
     refused(arguments, capsys, no_leg_may_open, "run")
+
+
+def test_run_with_zero_repeats_is_exit_2_and_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], no_leg_may_open: list[str]
+) -> None:
+    scenario = tmp_path / "lookup.json"
+    scenario.write_text(json.dumps(LOOKUP), encoding="utf-8")
+    arguments = ["run", str(scenario), "--leg", "elevenlabs-socket", "--agent", "x"]
+    arguments += ["--clips", str(write_clips(tmp_path / "b")), "--repeats", "0"]
+    arguments += ["--out", str(tmp_path / "out")]
+    refused(arguments, capsys, no_leg_may_open)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("command", ["scorecard", "acceptance"])
+def test_one_empty_directory_among_several_is_exit_2_and_named(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    good = planned(tmp_path / "good", ["passed"] * 3)
+    empty = tmp_path / "empty-one"
+    empty.mkdir()
+    arguments = [command, str(good), str(empty), "--out", str(tmp_path / "page.html")]
+    if command == "acceptance":
+        arguments += ["--claim", "0.5"]
+    assert cli.main(arguments) == 2
+    captured = capsys.readouterr()
+    assert "empty-one" in captured.out + captured.err
+    assert not (tmp_path / "page.html").exists()
