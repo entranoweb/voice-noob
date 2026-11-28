@@ -104,7 +104,8 @@ MEANING = {
         "'ended before its declared outcome'). A call whose script reaches its end without the "
         "evidence, or whose line dropped, is NOT CHECKED, never passed. Every outcome but "
         "`transferred` and `none` needs `hangup_after`; each needs a `mutates` level that can "
-        "produce it (`transferred` needs `none` or `unknown`). `transferred` needs `transfer_tool` and a phone leg to be seen at all: on a "
+        "produce it (`transferred` needs `none` or `unknown`). `transferred` needs "
+        "`transfer_tool` and a phone leg to be seen at all: on a "
         "web-socket leg only the attempt is graded, and the outcome says so. `validate` reports "
         "a scenario with no `proves`, as an error under `--strict`."
     ),
@@ -114,7 +115,8 @@ MEANING = {
         "matches nothing, and one that is part of a longer tool name the scenario or target "
         "profile gives is refused at load and in `validate`. The tool's last call must "
         "succeed: the platform flag, a non-empty reply and no `success: false`/error in it. "
-        "Defaults to `expect.booking.tool` (matched whole here). One of them, or `expect.read_back`, is required for `booked`, "
+        "Defaults to `expect.booking.tool` (matched whole here). One of them, or "
+        "`expect.read_back`, is required for `booked`, "
         "`moved`, `cancelled` and `registered`."
     ),
     "Scenario.transfer_tool": (
