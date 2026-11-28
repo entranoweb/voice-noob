@@ -1,6 +1,7 @@
 {
   "name": "Existing patient moves an appointment (Adam Armstrong)",
   "mutates": "moves",
+  "proves": "moved",
   "requires": "Adam Armstrong is registered with the stated date of birth and postcode and has one upcoming appointment.",
   "persona": {
     "facts": {

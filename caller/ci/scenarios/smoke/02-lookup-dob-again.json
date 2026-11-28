@@ -1,6 +1,7 @@
 {
   "name": "Lookup: a second caller gives a date of birth",
   "mutates": "none",
+  "proves": "none",
   "persona": {"facts": {"name": "Alice Wonderland", "date_of_birth": "2002-02-20"}},
   "steps": [
     {"when": "how can i help", "clips": ["ci-opener"], "intended": "Can you check my details?"},

@@ -1,6 +1,7 @@
 {
   "name": "New patient books a consultation: knee, self-pay, picks a time",
   "mutates": "books",
+  "proves": "booked",
   "persona": {
     "facts": {
       "name": "alice wonderland",

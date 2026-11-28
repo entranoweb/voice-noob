@@ -2,6 +2,7 @@
   "name": "New patient books an MRI: self-pay, asks how to submit the referral",
   "description": "The source call ended at the referral question; the answers after it are borrowed from another call by the same caller. Needs the synthetic stand-in clip 'practitioner_no_preference' (a second clip bank, --clips-extra): no recording of a real caller answers 'which doctor'.",
   "mutates": "books",
+  "proves": "booked",
   "persona": {
     "facts": {
       "name": "kushal kamble",

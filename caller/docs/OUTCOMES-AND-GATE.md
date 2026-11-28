@@ -25,6 +25,21 @@ The report prints the pass rate twice, "of graded" and "of attempted", and lists
 - A stated part of the booking cannot be found in the read-back or in any tool call.
 - A tool expectation depends on a result the platform withheld, or on a field the tool's reply does not carry.
 
+### When a call does not reach its declared outcome
+
+A scenario may say which outcome it proves (`proves`: `booked`, `moved`, `cancelled`, `registered`, `transferred`, or `none`). The outcome is seen only on evidence, never from the call merely ending:
+
+- `booked`, `moved`, `cancelled`, `registered`: the commit tool, named by its WHOLE name (`proves_tool`, or `expect.booking.tool`), had its LAST call succeed, or the read-back matched `expect.read_back`. A call succeeds only when the platform flag is true, the reply is non-empty, and the reply carries no `success: false`, `error`, `status`/`state`/`result` of error, failed, failure, fail, rejected, denied, declined, unavailable, conflict or not_found (any case), and no `status_code`/`statusCode` of 400 or above. Free text such as "Sorry, that slot is taken" is not read: a target whose tools answer in prose needs a `tool_outcomes` rule (a `tool_outcomes` rule for the tool decides instead). A prepare or options tool is not the write; a fragment of a name matches nothing and is refused at load when it is part of a longer tool name the scenario or target profile gives. A good booking followed by a failed retry is not seen. A `proves` its `mutates` level cannot produce (`booked` with `mutates: none`) is refused at load, and so is `proves: none` on a scenario that writes (`registers`, `books`, `moves`). Keep `none` for read-only scenarios.
+- `transferred`: only a declared tool counts (`transfer_tool` on the scenario, or in the target profile). `transfer_to_agent` (the sub-agent hand-off) and look-ups such as `get_transfer_policy` are not a call transfer. The last declared call must have succeeded, and on a phone leg the agent then ended the call. A failed attempt is a failed attempt, but a failed transfer followed by a successful retry of the declared tool passes. `transferred` needs `mutates` of `none` or `unknown`. The ElevenLabs reader still hides `transfer_to_agent`, as before.
+
+When the outcome was not seen, the call is classified by how it ended:
+
+- The agent ended the call, or the time limit hit: `failed`, fault "ended before its declared outcome", with the last caller step and agent flow step reached. These stay in the denominator of "of graded".
+- The script reached its end, or the rig or caller stopped: `ungraded` (`NOT CHECKED`), "the scenario stops before its declared outcome".
+- The line dropped with no known side: `ungraded`, counted in attempted, not in graded.
+
+A transfer cannot happen on a web-socket (direct) leg. A `transferred` scenario there is graded on the attempt only: a separate check that the agent called the declared transfer tool passes or fails, and the outcome stays `NOT CHECKED` ("transfer needs a phone leg; graded on the attempt only"). `synthiq-caller validate` warns about a scenario with no `proves`, and `--strict` makes that an error.
+
 ### When a call is `void`
 
 The agent asked a question (a line with a question mark) that no step matched and the scenario has no `fallback`, and the call then did not reach the scenario's end. The unmatched line is stored in the run file under `record.unanswered`; widen the step's `when` pattern with it. A line the scenario forbids (`agent_never_says`) is still charged to the agent.

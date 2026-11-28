@@ -444,6 +444,7 @@ def test_validate_strict_passes_a_scenario_that_states_its_expectations(
     path = case / "scenarios" / "scenario.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data["expect"] = {"tools": [{"name": "lookup_record"}], "fields": []}
+    data["proves"] = "none"
     path.write_text(json.dumps(data), encoding="utf-8")
     args = ["validate", str(case / "scenarios"), "--clips", str(case / "clips")]
     assert main(args) == 0
@@ -461,6 +462,7 @@ def test_strict_is_only_about_gradeability_an_unverified_label_still_passes(
     path = case / "scenarios" / "scenario.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data["expect"] = {"tools": [{"name": "lookup_record"}], "fields": []}
+    data["proves"] = "none"
     path.write_text(json.dumps(data), encoding="utf-8")
     manifest_text = (case / "clips" / "manifest.csv").read_text(encoding="utf-8")
     assert "unverified" in manifest_text

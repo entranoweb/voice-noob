@@ -600,6 +600,7 @@ async def run_batch(
                 )
             except Exception as error:  # noqa: BLE001 - recorded; the grader falls back
                 read_back_error = str(error) or repr(error)
+        record.leg = leg_name or kind
         graded = grade(scenario, record, trace, held)
         writes = watch_writes(scenario, trace, write_tools)
         # The cleanup hook for a stray write runs only where the batch may mutate at all.
@@ -925,6 +926,7 @@ def regrade(out: Path, scenarios: list[tuple[str, Scenario]]) -> int:
             skipped += 1
             continue
         record = RunRecord.from_json(payload["record"])
+        record.leg = record.leg or str(payload.get("leg", ""))
         trace = Trace.from_json(payload["trace"]) if payload.get("trace") else None
         if trace is not None and looks_unfinished(trace, record):
             trace = None  # an empty trace proves nothing: ungraded, not failed
@@ -981,6 +983,7 @@ def regrade_chains(out: Path, chains: list[tuple[str, Chain]]) -> int:
         except (MissingVariable, ScenarioError):
             continue  # the chain was rewritten past what this stored call can answer
         record = RunRecord.from_json(payload["record"])
+        record.leg = record.leg or str(payload.get("leg", ""))
         trace = Trace.from_json(payload["trace"]) if payload.get("trace") else None
         if trace is not None and looks_unfinished(trace, record):
             trace = None

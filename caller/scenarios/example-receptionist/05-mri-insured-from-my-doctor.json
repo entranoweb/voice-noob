@@ -2,6 +2,7 @@
   "name": "New patient books an MRI: insured, referral 'from my doctor', not yet sent",
   "description": "The opener and the last four answers are borrowed from other calls by the same caller; the source call's own opener overlaps the agent. Needs the synthetic stand-in clip 'practitioner_no_preference' (a second clip bank, --clips-extra): no recording of a real caller answers 'which doctor'.",
   "mutates": "books",
+  "proves": "booked",
   "persona": {
     "facts": {
       "name": "alfie adam",

@@ -130,6 +130,9 @@ class RunRecord:
     # The turn-taking settings this call was made with (adaptive floor and its
     # bounds), so runs made under different rules can be told apart.
     turn_settings: dict[str, Any] = dc_field(default_factory=dict)
+    # The kind of line the call was made over ("phone", "elevenlabs-socket"...), set by the
+    # batch. Empty when unknown, which is never taken for a phone line.
+    leg: str = ""
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -147,6 +150,7 @@ class RunRecord:
             unanswered=list(data.get("unanswered", [])),
             agent_barge_ins=int(data.get("agent_barge_ins", 0)),
             turn_settings=dict(data.get("turn_settings", {})),
+            leg=str(data.get("leg", "")),
         )
 
 

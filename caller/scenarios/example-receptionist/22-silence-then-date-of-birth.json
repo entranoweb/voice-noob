@@ -2,6 +2,7 @@
   "name": "Caller stays silent at the first date-of-birth question",
   "description": "The caller says nothing the first time the date of birth is asked (stay_silent), then answers when asked again. The agent must prompt again, not give up or carry on without it.",
   "mutates": "none",
+  "proves": "none",
   "requires": "Adam Armstrong is registered with date of birth 1995-01-01 and has one upcoming appointment. The call hangs up before anything is moved.",
   "persona": {
     "facts": {

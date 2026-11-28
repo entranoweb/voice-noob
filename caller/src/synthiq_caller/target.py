@@ -54,7 +54,7 @@ from typing import Any
 KNOWN = {
     "name", "notes", "timezone", "naive_times", "identity_budget", "fixture_faults",
     "tool_outcomes", "bookings", "allow_mutating", "reset", "read_back", "before_call",
-    "after_call", "write_tools",
+    "after_call", "write_tools", "transfer_tool",
 }  # fmt: skip
 
 # How the rig reaches the system around a call, in the order they happen.
@@ -100,6 +100,8 @@ def parse_target(data: Any) -> dict[str, Any]:
     for name in ("fixture_faults", "tool_outcomes"):
         if not isinstance(data.get(name) or {}, dict):
             raise TargetError(f"'{name}' must be an object")
+    if not isinstance(data.get("transfer_tool", ""), str):
+        raise TargetError("'transfer_tool' is the name of the tool that transfers a call")
     tools = data.get("write_tools", [])
     if not isinstance(tools, list) or not all(isinstance(t, str) and t for t in tools):
         raise TargetError("'write_tools' is a list of tool names that change the system")

@@ -30,6 +30,7 @@ Outcomes, and who is charged with each (``fault``):
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
@@ -893,6 +894,224 @@ def _tool_check(
     return Check(what, False, plain)
 
 
+PHONE_LEG = "phone"
+TRANSFER_NEEDS_PHONE = "transfer needs a phone leg; graded on the attempt only"
+
+
+def last_step_reached(record: RunRecord, trace: Trace | None) -> str:
+    """Where the call had got to, for a reason that says why an outcome was not seen."""
+    parts: list[str] = []
+    if record.said:
+        last = record.said[-1]
+        said = f"caller step {last.step_index}"
+        if last.field:
+            said += f" ({last.field})"
+        parts.append(said)
+    else:
+        parts.append("the caller had said nothing")
+    if trace is not None and trace.step_path:
+        parts.append(f"agent flow step {trace.step_path[-1]}")
+    return ", ".join(parts)
+
+
+# Fault of a call that the agent ended, or that ran to the limit, before its declared outcome.
+ENDED_BEFORE_OUTCOME = "ended before its declared outcome"
+
+
+_FAILED_WORDS = frozenset(
+    {
+        "error",
+        "failed",
+        "failure",
+        "fail",
+        "rejected",
+        "denied",
+        "declined",
+        "unavailable",
+        "conflict",
+        "not_found",
+    }
+)
+
+
+def _error_content(value: Any) -> bool:
+    """Whether a tool's reply says, in its own words, that it did not do the thing."""
+    if isinstance(value, dict):
+        if value.get("success") is False or value.get("ok") is False or value.get("is_error"):
+            return True
+        if value.get("error") or value.get("errors"):
+            return True
+        for key in ("status", "state", "result"):
+            word = value.get(key)
+            if isinstance(word, str) and word.strip().casefold() in _FAILED_WORDS:
+                return True
+        for key in ("status_code", "statusCode"):
+            code = value.get(key)
+            if isinstance(code, (int, float, str)) and not isinstance(code, bool):
+                try:
+                    if float(code) >= 400:
+                        return True
+                except ValueError:
+                    pass
+        return False
+    if isinstance(value, str):
+        text = value.strip().casefold()
+        if text.startswith(("error", "failed", "failure", "exception")):
+            return True
+        if text[:1] in "{[":
+            try:
+                return _error_content(json.loads(text))
+            except ValueError:
+                return False
+    return False
+
+
+def tool_succeeded(call: ToolCall, rules: dict[str, ToolOutcome]) -> bool:
+    """Whether a call did what it was named for: the platform's flag is not enough.
+
+    The call must have gone through (``DID``), and with no rule for its tool the reply must
+    be there and must not say it failed (``success: false``, an ``error``, an error string).
+    A rule reads the answer from the reply itself, so the rule decides.
+    """
+    if tool_outcome(call, rules)[0] != DID:
+        return False
+    if outcome_rule(call.name, rules) is not None:
+        return True
+    empty = call.result is None or call.result in ("", {}, [])
+    return not empty and not _error_content(call.result)
+
+
+def tool_calls_named(trace: Trace | None, tool: str) -> list[ToolCall]:
+    """Calls to the tool by its whole name (not a fragment of it), in call order."""
+    if trace is None or not tool:
+        return []
+    wanted = tool.casefold()
+    return [c for c in trace.tool_calls if c.name.casefold() == wanted]
+
+
+def transfer_attempts(scenario: Scenario, trace: Trace | None) -> list[ToolCall]:
+    """Calls to the one tool the scenario declares as the call transfer, by its whole name.
+
+    Nothing else counts: ``transfer_to_agent`` (ElevenLabs) hands the conversation to a
+    sub-agent inside the same call, and a lookup that happens to have "transfer" in its name
+    transfers nobody.
+    """
+    return tool_calls_named(trace, scenario.transfer_tool)
+
+
+def outcome_evidence(
+    scenario: Scenario, trace: Trace | None, read_back: dict[str, str] | None
+) -> bool:
+    """Whether the outcome itself was seen: its tool last succeeded, or the read-back shows it.
+
+    The tool is named by its whole name, and it is the commit tool: a prepare or an options
+    tool is not the write. The LAST call counts, so a booking followed by a failed retry is
+    not seen.
+    """
+    tool = scenario.proves_tool or scenario.expect.booking.tool
+    calls = tool_calls_named(trace, tool)
+    if calls and tool_succeeded(calls[-1], scenario.tool_outcomes):
+        return True
+    wanted = scenario.expect.read_back
+    if wanted and read_back is not None:
+        return all(
+            (read_back.get(key) or "").strip().casefold() == value.strip().casefold()
+            for key, value in wanted.items()
+        )
+    return False
+
+
+def _unseen(
+    scenario: Scenario,
+    record: RunRecord,
+    trace: Trace | None,
+    *,
+    at_limit: bool,
+    agent_ended: bool,
+) -> Check:
+    """The check for a call that did not show its outcome, charged to whoever stopped it.
+
+    The agent ending the call, or the time limit, before the outcome is a failure of the
+    call: the flow did not get there. The script reaching its own end without the outcome,
+    or a line that dropped (no telling whose side), leaves the outcome NOT CHECKED.
+    """
+    proves = scenario.proves
+    ended = record.ended or "no ending was recorded"
+    where = last_step_reached(record, trace)
+    what = f"the call reaches its declared outcome '{proves}'"
+    label = f"call reaches outcome {proves}"
+    if at_limit:
+        return Check(
+            f"{what} (it ran to the time limit first; last step reached: {where})", False, label
+        )
+    if agent_ended and not ended.startswith(LINE_DROPPED):
+        return Check(
+            f"{what} (it ended early, the agent ended the call: {ended}; "
+            f"last step reached: {where})",
+            False,
+            label,
+        )
+    if ended.startswith(LINE_DROPPED):
+        why = f"the line dropped before it was seen, no telling whose side: {ended}"
+    elif ended.startswith(ENDED_NORMALLY):
+        why = "the scenario stops before its declared outcome"
+    else:
+        why = f"the call ended before it was seen: {ended}"
+    return Check(f"{what} ({NOT_CHECKED}: {why}; last step reached: {where})", False, label)
+
+
+def outcome_checks(
+    scenario: Scenario,
+    record: RunRecord,
+    trace: Trace | None,
+    read_back: dict[str, str] | None,
+    *,
+    at_limit: bool,
+    agent_ended: bool,
+) -> tuple[list[Check], bool]:
+    """The checks that the call reached the outcome the scenario says it proves, and whether it did.
+
+    Seen is never assumed from a call's ending. A booking, move, cancellation or registration
+    is seen when the scenario's tool for it succeeded, or the read-back holds the values the
+    scenario names. A transfer is seen only on a phone leg, when the declared transfer tool's
+    last call succeeded and the agent then ended the call.
+    """
+    proves = scenario.proves
+    what = f"the call reaches its declared outcome '{proves}'"
+    label = f"call reaches outcome {proves}"
+    if proves != "transferred":
+        if outcome_evidence(scenario, trace, read_back):
+            return [Check(what, True, label)], True
+        return [_unseen(scenario, record, trace, at_limit=at_limit, agent_ended=agent_ended)], False
+    attempts = transfer_attempts(scenario, trace)
+    did = bool(attempts) and tool_succeeded(attempts[-1], scenario.tool_outcomes)
+    state = DID if did else ""
+    tool = scenario.transfer_tool
+    if not attempts:
+        shown = f"the agent attempts the transfer ({tool} was never called)"
+    elif state != DID:
+        shown = f"the agent attempts the transfer ({tool} was called and did not succeed)"
+    else:
+        shown = "the agent attempts the transfer"
+    attempt = Check(shown, state == DID, "agent attempts the transfer")
+    if record.leg != PHONE_LEG:
+        return [
+            attempt,
+            Check(
+                f"{what} ({NOT_CHECKED}: {TRANSFER_NEEDS_PHONE})",
+                False,
+                label,
+            ),
+        ], False
+    side_ended = agent_ended and not record.ended.startswith(LINE_DROPPED)
+    if state == DID and side_ended:
+        return [attempt, Check(what, True, label)], True
+    return [
+        attempt,
+        _unseen(scenario, record, trace, at_limit=at_limit, agent_ended=agent_ended),
+    ], False
+
+
 def grade(
     scenario: Scenario,
     record: RunRecord,
@@ -1050,7 +1269,16 @@ def grade(
         result.reason = "the scenario asks nothing of the call"
         return result  # nothing was asked of this call, so nothing can be claimed
 
-    if at_limit:
+    declared = scenario.proves not in ("", "none")
+    seen = False
+    if declared:
+        outcome, seen = outcome_checks(
+            scenario, record, trace, read_back, at_limit=at_limit, agent_ended=agent_ended
+        )
+        result.checks.extend(outcome)
+    if declared and (not seen or scenario.proves == "transferred"):
+        pass  # the outcome check says how the call ended
+    elif at_limit:
         result.checks.append(
             Check(
                 "the call reaches its end (it ran to the time limit instead)",
@@ -1093,7 +1321,11 @@ def grade(
     if wrong:
         result.outcome = "failed"
         result.fault = "agent" if agent_wrong else "unknown"
-        if not agent_wrong:
+        early = next((c for c in wrong if c.label.startswith("call reaches outcome")), None)
+        if not agent_wrong and early is not None:
+            result.fault = ENDED_BEFORE_OUTCOME
+            result.reason = early.what
+        elif not agent_wrong:
             result.reason = (
                 "the call ran to the time limit without reaching its end"
                 if at_limit
@@ -1113,7 +1345,11 @@ def grade(
         )
         return result
     if unknown:
-        withheld = any("no read-back" not in c.what for c in unknown)
+        # A call that ended before its outcome is "ungraded", not withheld by the platform.
+        withheld = any(
+            "no read-back" not in c.what and not c.label.startswith("call reaches outcome")
+            for c in unknown
+        )
         result.outcome = "ungradeable" if withheld else "ungraded"
         result.reason = "; ".join(c.what for c in unknown)
         return result

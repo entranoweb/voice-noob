@@ -77,6 +77,7 @@ from synthiq_caller.traces.base import TraceReader
 from synthiq_caller.validation import (
     load_problems,
     missing_clip_problems,
+    proves_problems,
     ungradeable_problems,
     validate_bank,
     validate_directory,
@@ -264,6 +265,12 @@ def validate(args: argparse.Namespace) -> int:
             "nothing of a call, so no call can pass them, and a batch holds them back "
             "(--allow-ungradeable)."
         )
+    unproven = proves_problems(rows)
+    if unproven and not args.strict:
+        print(
+            f"\nWARNING: {len(unproven)} scenario(s) do not say which outcome they prove "
+            "(`proves`); --strict makes that an error."
+        )
     strict = ungradeable_problems(rows) if args.strict else []
     for line in strict:
         print(f"ERROR: {line}")
@@ -271,6 +278,14 @@ def validate(args: argparse.Namespace) -> int:
         print(
             f"\n{len(strict)} scenario(s) cannot be graded and --strict is on: state their "
             "expectations (expect.*) before they go into a gate or an acceptance run."
+        )
+    proves_lines = unproven if args.strict else []
+    for line in proves_lines:
+        print(f"ERROR: {line}")
+    if proves_lines:
+        print(
+            f"\n{len(proves_lines)} scenario(s) state no `proves` and --strict is on: say which "
+            "outcome each shows, or `none` for one that shows no outcome."
         )
     missing = missing_clip_problems(rows) if args.strict else []
     for line in missing:
@@ -281,7 +296,7 @@ def validate(args: argparse.Namespace) -> int:
             "clip again and edit the step back, or take the scenario out of the set."
         )
     broken = any(row.problem for row in rows) or any(f.problem for f in findings)
-    return 1 if strict or missing or broken else 0
+    return 1 if strict or proves_lines or missing or broken else 0
 
 
 def _scorecard(args: argparse.Namespace) -> int:
@@ -1227,7 +1242,8 @@ def _main(argv: list[str] | None = None) -> int:
     val.add_argument(
         "--strict",
         action="store_true",
-        help="exit 1 when any scenario cannot be graded (it states no expectations). Without it "
+        help="exit 1 when any scenario cannot be graded (it states no expectations) or says "
+        "nothing of the outcome it proves (`proves`). Without it "
         "that is only a warning, so a freshly captured scenario can still be validated. Only "
         "gradeability is strict: an unverified clip label or an unchecked prerequisite does not "
         "fail it. The CI gate and acceptance apply this check themselves",

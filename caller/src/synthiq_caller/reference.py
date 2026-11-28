@@ -95,6 +95,40 @@ MEANING = {
         "The agent ending the call before `hangup_after` is a proper end here (it transfers "
         "the caller, say). Without it, a call the agent ends early cannot pass."
     ),
+    "Scenario.proves": (
+        "The outcome this scenario exists to show: `booked`, `moved`, `cancelled`, `registered`, "
+        "`transferred`, or `none` for one that shows no outcome (refused on a scenario whose "
+        "`mutates` writes). The outcome is seen only on evidence of it: the scenario's tool "
+        "(`proves_tool`, else `expect.booking.tool`) last succeeded, or `expect.read_back` holds. "
+        "A call the agent ends, or that runs to the time limit, before that is failed (fault "
+        "'ended before its declared outcome'). A call whose script reaches its end without the "
+        "evidence, or whose line dropped, is NOT CHECKED, never passed. Every outcome but "
+        "`transferred` and `none` needs `hangup_after`; each needs a `mutates` level that can "
+        "produce it (`transferred` needs `none` or `unknown`). `transferred` needs "
+        "`transfer_tool` and a phone leg to be seen at all: on a "
+        "web-socket leg only the attempt is graded, and the outcome says so. `validate` reports "
+        "a scenario with no `proves`, as an error under `--strict`."
+    ),
+    "Scenario.proves_tool": (
+        "The WHOLE name of the tool whose success is the evidence of `proves`: the commit tool, "
+        "never a prepare or options tool (`prepare_booking` is not the write). A fragment "
+        "matches nothing, and one that is part of a longer tool name the scenario or target "
+        "profile gives is refused at load and in `validate`. The tool's last call must "
+        "succeed: the platform flag, a non-empty reply and no `success: false`, `error`, "
+        "failed `status`/`state`/`result` word or `status_code` of 400+ in it. A reply in"
+        " prose is not read: a target whose tools answer in prose needs a `tool_outcomes`"
+        " rule. "
+        "Defaults to `expect.booking.tool` (matched whole here). One of them, or "
+        "`expect.read_back`, is required for `booked`, "
+        "`moved`, `cancelled` and `registered`."
+    ),
+    "Scenario.transfer_tool": (
+        "For `proves: transferred`: the one tool (whole name) that transfers the call; a "
+        "target profile may give it as `transfer_tool`. Its last call must succeed; "
+        "on the phone leg a failed transfer followed by a successful retry passes. "
+        "`transfer_to_agent` hands the conversation to a sub-agent inside the call and is "
+        "refused here."
+    ),
     "Scenario.fixture_faults": (
         "Texts in a tool's reply that mean the system was not in the state this scenario "
         'needs: `{"register_patient": ["DUPLICATE_FOUND"]}`. A call that goes wrong after '

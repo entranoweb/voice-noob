@@ -1,6 +1,7 @@
 {
   "name": "New patient books a consultation: shoulder, self-pay, as soon as possible",
   "mutates": "books",
+  "proves": "booked",
   "persona": {
     "facts": {
       "name": "claire collins",
