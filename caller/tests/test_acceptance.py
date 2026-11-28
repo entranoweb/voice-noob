@@ -324,7 +324,7 @@ def test_a_phone_leg_drops_the_direct_connection_caveat(tmp_path: Path) -> None:
 
     assert not any("direct connection" in limit for limit in found["not_shown"])
     assert any("over a phone line (leg: phone)" in limit for limit in found["not_shown"])
-    assert any("was not recorded for every batch" in limit for limit in found["not_shown"])
+    assert any("provider record states an agent version" in limit for limit in found["not_shown"])
 
 
 # --- an ungradeable scenario behind the runs: no report ---------------------------

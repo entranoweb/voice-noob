@@ -493,6 +493,7 @@ def _acceptance(args: argparse.Namespace) -> int:
             title=args.title,
         )
     except acceptance.Refused as error:
+        print(f"acceptance report refused: {error}")
         print(f"ERROR: acceptance report refused: {error}", file=sys.stderr)
         return 2
     out = acceptance.write(found, args.out)
