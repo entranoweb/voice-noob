@@ -166,7 +166,7 @@ def test_a_baseline_with_nothing_in_it_is_refused_and_cannot_pass_a_compare(
     # and a directory with no runs at all does not become one
     bare = tmp_path / "bare"
     bare.mkdir()
-    assert cli.main(["baseline", str(bare), "--out", str(tmp_path / "x.json")]) == 1
+    assert cli.main(["baseline", str(bare), "--out", str(tmp_path / "x.json")]) == 2
     assert not (tmp_path / "x.json").exists()
 
 

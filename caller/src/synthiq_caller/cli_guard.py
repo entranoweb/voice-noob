@@ -43,13 +43,14 @@ class NothingToRun(Exception):
 def require_runs(directory: str | Path, *, calls_only: bool = False) -> None:
     """Stop with ``NothingToRun`` when ``directory`` holds no runs.
 
-    A directory with only a ``batch.json`` (every planned call held back) still has
+    A directory with only a ``batch.json`` or ``manifest.json`` (every planned call held back,
+    or a batch cut off before its first call) still has
     something to report on, unless ``calls_only`` asks for placed calls.
     """
     root = Path(directory)
     if any(root.glob("run-*.json")):
         return
-    if not calls_only and (root / "batch.json").exists():
+    if not calls_only and any((root / name).exists() for name in ("batch.json", "manifest.json")):
         return
     raise NothingToRun(f"{directory}: no runs found; nothing was read")
 

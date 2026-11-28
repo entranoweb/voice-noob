@@ -1374,7 +1374,7 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command == "scorecard":
         return _scorecard(args)
     if args.command == "baseline":
-        require_runs(args.directory, calls_only=True)
+        require_runs(args.directory)
         shape = completeness.check(args.directory)
         if shape.bad:
             # A baseline of part of a run would make every later compare look like a regression
