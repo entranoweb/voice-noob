@@ -913,69 +913,129 @@ def last_step_reached(record: RunRecord, trace: Trace | None) -> str:
     return ", ".join(parts)
 
 
-def transfer_attempts(trace: Trace | None) -> list[ToolCall]:
-    """Calls the agent made to hand the caller on, whatever the platform names them."""
-    if trace is None:
+# Fault of a call that the agent ended, or that ran to the limit, before its declared outcome.
+ENDED_BEFORE_OUTCOME = "ended before its declared outcome"
+
+
+def transfer_attempts(scenario: Scenario, trace: Trace | None) -> list[ToolCall]:
+    """Calls to the one tool the scenario declares as the call transfer, by its whole name.
+
+    Nothing else counts: ``transfer_to_agent`` (ElevenLabs) hands the conversation to a
+    sub-agent inside the same call, and a lookup that happens to have "transfer" in its name
+    transfers nobody.
+    """
+    if trace is None or not scenario.transfer_tool:
         return []
-    return [c for c in trace.tool_calls if "transfer" in c.name.casefold()]
+    wanted = scenario.transfer_tool.casefold()
+    return [c for c in trace.tool_calls if c.name.casefold() == wanted]
+
+
+def outcome_evidence(
+    scenario: Scenario, trace: Trace | None, read_back: dict[str, str] | None
+) -> bool:
+    """Whether the outcome itself was seen: its tool succeeded, or the read-back shows it."""
+    tool = scenario.proves_tool or scenario.expect.booking.tool
+    if tool and trace is not None:
+        for call in trace.tool_calls:
+            if _named(call, tool) and tool_outcome(call, scenario.tool_outcomes)[0] == DID:
+                return True
+    wanted = scenario.expect.read_back
+    if wanted and read_back is not None:
+        return all(
+            (read_back.get(key) or "").strip().casefold() == value.strip().casefold()
+            for key, value in wanted.items()
+        )
+    return False
+
+
+def _unseen(
+    scenario: Scenario,
+    record: RunRecord,
+    trace: Trace | None,
+    *,
+    at_limit: bool,
+    agent_ended: bool,
+) -> Check:
+    """The check for a call that did not show its outcome, charged to whoever stopped it.
+
+    The agent ending the call, or the time limit, before the outcome is a failure of the
+    call: the flow did not get there. The script reaching its own end without the outcome,
+    or a line that dropped (no telling whose side), leaves the outcome NOT CHECKED.
+    """
+    proves = scenario.proves
+    ended = record.ended or "no ending was recorded"
+    where = last_step_reached(record, trace)
+    what = f"the call reaches its declared outcome '{proves}'"
+    label = f"call reaches outcome {proves}"
+    if at_limit:
+        return Check(
+            f"{what} (it ran to the time limit first; last step reached: {where})", False, label
+        )
+    if agent_ended and not ended.startswith(LINE_DROPPED):
+        return Check(
+            f"{what} (it ended early, the agent ended the call: {ended}; "
+            f"last step reached: {where})",
+            False,
+            label,
+        )
+    if ended.startswith(LINE_DROPPED):
+        why = f"the line dropped before it was seen, no telling whose side: {ended}"
+    elif ended.startswith(ENDED_NORMALLY):
+        why = "the scenario stops before its declared outcome"
+    else:
+        why = f"the call ended before it was seen: {ended}"
+    return Check(f"{what} ({NOT_CHECKED}: {why}; last step reached: {where})", False, label)
 
 
 def outcome_checks(
     scenario: Scenario,
     record: RunRecord,
     trace: Trace | None,
+    read_back: dict[str, str] | None,
     *,
-    normal: bool,
+    at_limit: bool,
     agent_ended: bool,
-) -> list[Check]:
-    """The check that the call reached the outcome the scenario says it proves.
+) -> tuple[list[Check], bool]:
+    """The checks that the call reached the outcome the scenario says it proves, and whether it did.
 
-    Seen is never assumed: a call that ends before it (from either side, with or without
-    ``agent_may_end``) leaves the outcome NOT CHECKED, with how it ended and the last step
-    it reached. Every other check may still have held; none of them is this one.
+    Seen is never assumed from a call's ending. A booking, move, cancellation or registration
+    is seen when the scenario's tool for it succeeded, or the read-back holds the values the
+    scenario names. A transfer is seen only on a phone leg, when the declared transfer tool's
+    last call succeeded and the agent then ended the call.
     """
     proves = scenario.proves
     what = f"the call reaches its declared outcome '{proves}'"
-    ended = record.ended or "no ending was recorded"
-    where = last_step_reached(record, trace)
+    label = f"call reaches outcome {proves}"
     if proves != "transferred":
-        if normal:
-            return [Check(what, True, f"call reaches outcome {proves}")]
-        return [
-            Check(
-                f"{what} ({NOT_CHECKED}: the call ended before it was seen, {ended}; "
-                f"last step reached: {where})",
-                False,
-                f"call reaches outcome {proves}",
-            )
-        ]
-    attempts = transfer_attempts(trace)
-    attempt = Check(
-        "the agent attempts the transfer",
-        bool(attempts),
-        "agent attempts the transfer",
-    )
+        if outcome_evidence(scenario, trace, read_back):
+            return [Check(what, True, label)], True
+        return [_unseen(scenario, record, trace, at_limit=at_limit, agent_ended=agent_ended)], False
+    attempts = transfer_attempts(scenario, trace)
+    state = tool_outcome(attempts[-1], scenario.tool_outcomes)[0] if attempts else ""
+    tool = scenario.transfer_tool
+    if not attempts:
+        shown = f"the agent attempts the transfer ({tool} was never called)"
+    elif state != DID:
+        shown = f"the agent attempts the transfer ({tool} was called and did not succeed)"
+    else:
+        shown = "the agent attempts the transfer"
+    attempt = Check(shown, state == DID, "agent attempts the transfer")
     if record.leg != PHONE_LEG:
         return [
             attempt,
             Check(
                 f"{what} ({NOT_CHECKED}: {TRANSFER_NEEDS_PHONE})",
                 False,
-                f"call reaches outcome {proves}",
+                label,
             ),
-        ]
-    done = any(c.ok for c in attempts) and agent_ended and not record.ended.startswith(LINE_DROPPED)
-    if done:
-        return [attempt, Check(what, True, f"call reaches outcome {proves}")]
+        ], False
+    side_ended = agent_ended and not record.ended.startswith(LINE_DROPPED)
+    if state == DID and side_ended:
+        return [attempt, Check(what, True, label)], True
     return [
         attempt,
-        Check(
-            f"{what} ({NOT_CHECKED}: no completed transfer was seen, {ended}; "
-            f"last step reached: {where})",
-            False,
-            f"call reaches outcome {proves}",
-        ),
-    ]
+        _unseen(scenario, record, trace, at_limit=at_limit, agent_ended=agent_ended),
+    ], False
 
 
 def grade(
@@ -1136,10 +1196,14 @@ def grade(
         return result  # nothing was asked of this call, so nothing can be claimed
 
     declared = scenario.proves not in ("", "none")
+    seen = False
     if declared:
-        result.checks.extend(
-            outcome_checks(scenario, record, trace, normal=normal, agent_ended=agent_ended)
+        outcome, seen = outcome_checks(
+            scenario, record, trace, read_back, at_limit=at_limit, agent_ended=agent_ended
         )
+        result.checks.extend(outcome)
+    if declared and (not seen or scenario.proves == "transferred"):
+        pass  # the outcome check says how the call ended
     elif at_limit:
         result.checks.append(
             Check(
@@ -1183,7 +1247,11 @@ def grade(
     if wrong:
         result.outcome = "failed"
         result.fault = "agent" if agent_wrong else "unknown"
-        if not agent_wrong:
+        early = next((c for c in wrong if c.label.startswith("call reaches outcome")), None)
+        if not agent_wrong and early is not None:
+            result.fault = ENDED_BEFORE_OUTCOME
+            result.reason = early.what
+        elif not agent_wrong:
             result.reason = (
                 "the call ran to the time limit without reaching its end"
                 if at_limit

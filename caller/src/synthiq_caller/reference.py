@@ -97,13 +97,27 @@ MEANING = {
     ),
     "Scenario.proves": (
         "The outcome this scenario exists to show: `booked`, `moved`, `cancelled`, `registered`, "
-        "`transferred`, or `none` for one that shows no outcome. A call that ends, from either "
-        "side and with or without `agent_may_end`, before it was seen to reach that outcome is "
-        "NOT CHECKED, never passed. Every outcome but `transferred` and `none` needs "
-        "`hangup_after`: the scripted end is how the call is seen to have got there. "
-        "`transferred` needs a phone leg to be seen at all: on a web-socket leg only the "
-        "attempt is graded, and the outcome says so. `validate` reports a scenario with no "
-        "`proves`, as an error under `--strict`."
+        "`transferred`, or `none` for one that shows no outcome (refused on a scenario whose "
+        "`mutates` writes). The outcome is seen only on evidence of it: the scenario's tool "
+        "(`proves_tool`, else `expect.booking.tool`) succeeded, or `expect.read_back` holds. "
+        "A call the agent ends, or that runs to the time limit, before that is failed (fault "
+        "'ended before its declared outcome'). A call whose script reaches its end without the "
+        "evidence, or whose line dropped, is NOT CHECKED, never passed. Every outcome but "
+        "`transferred` and `none` needs `hangup_after`, and a `mutates` level that can produce "
+        "it. `transferred` needs `transfer_tool` and a phone leg to be seen at all: on a "
+        "web-socket leg only the attempt is graded, and the outcome says so. `validate` reports "
+        "a scenario with no `proves`, as an error under `--strict`."
+    ),
+    "Scenario.proves_tool": (
+        "The tool whose success is the evidence of `proves` (name or fragment). Defaults to "
+        "`expect.booking.tool`. One of them, or `expect.read_back`, is required for `booked`, "
+        "`moved`, `cancelled` and `registered`."
+    ),
+    "Scenario.transfer_tool": (
+        "For `proves: transferred`: the one tool (whole name) that transfers the call; a "
+        "target profile may give it as `transfer_tool`. Only a successful call to it counts. "
+        "`transfer_to_agent` hands the conversation to a sub-agent inside the call and is "
+        "refused here."
     ),
     "Scenario.fixture_faults": (
         "Texts in a tool's reply that mean the system was not in the state this scenario "

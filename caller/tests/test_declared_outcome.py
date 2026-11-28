@@ -14,7 +14,9 @@ import pytest
 from synthiq_caller.batch import regrade
 from synthiq_caller.cli import main
 from synthiq_caller.director import RunRecord, Said
-from synthiq_caller.grading import NOT_CHECKED, grade
+from synthiq_caller.grading import ENDED_BEFORE_OUTCOME, NOT_CHECKED, grade
+from synthiq_caller.jsonio import write_json
+from synthiq_caller.report import summarise
 from synthiq_caller.scenario import Scenario, ScenarioError, parse_scenario
 from synthiq_caller.traces.base import ToolCall, Trace
 
@@ -25,12 +27,14 @@ AGENT_ENDED = "agent ended the call socket closed"
 def scenario(**extra: Any) -> Scenario:
     data: dict[str, Any] = {
         "name": "a call",
-        "mutates": "none",
+        "mutates": "books",
         "persona": {"facts": {"name": "Alice Wonderland"}},
         "steps": [{"when": "how can i help", "clips": ["opener.wav"]}],
         "hangup_after": "goodbye",
         "max_seconds": 20,
-        "expect": {"tools": [{"name_contains": "book"}]},
+        "proves": "booked",
+        "proves_tool": "book_appointment",
+        "expect": {"tools": [{"name": "lookup", "arguments": {"q": "a"}}]},
     }
     data.update(extra)
     return parse_scenario(data)
@@ -62,105 +66,201 @@ def trace(*calls: ToolCall) -> Trace:
     return Trace(call_ref="c1", tool_calls=list(calls), step_path=["ASK_REASON"])
 
 
+LOOKUP = ToolCall("lookup", {"q": "a"}, {"success": True}, True)
 BOOK = ToolCall("book_appointment", {"slot": "x"}, {"success": True}, True)
-TRANSFER = ToolCall("transfer_to_agent", {"agent": "reception"}, {"success": True}, True)
+BOOK_FAILED = ToolCall("book_appointment", {"slot": "x"}, {"success": False}, False)
+TRANSFER = ToolCall("transfer_call", {"to": "reception"}, {"success": True}, True)
 FAILED_TRANSFER = ToolCall("transfer_call", {}, {"success": False}, False)
+SUBAGENT = ToolCall("transfer_to_agent", {"agent": "billing"}, {"success": True}, True)
+POLICY = ToolCall("get_transfer_policy", {}, {"success": True}, True)
 
 
-# --- fault 3: the call ends before the declared outcome ----------------------------------
+# --- the outcome itself must be seen ------------------------------------------------------
 
 
-@pytest.mark.parametrize("extra", [{}, {"agent_may_end": True}])
-def test_a_call_the_agent_ends_early_is_not_checked_even_when_every_check_held(
-    extra: dict[str, Any],
-) -> None:
-    graded = grade(scenario(proves="booked", **extra), record(AGENT_ENDED), trace(BOOK))
+def test_reaching_the_scripted_end_without_the_booking_is_not_checked_not_passed() -> None:
+    graded = grade(scenario(), record(END), trace(LOOKUP))
     assert graded.outcome == "ungraded"
-    assert graded.outcome != "passed"
     outcome = next(c for c in graded.checks if "declared outcome" in c.what)
     assert not outcome.passed and NOT_CHECKED in outcome.what
-    assert "the call ended before it was seen" in graded.reason
-    assert AGENT_ENDED in graded.reason
-    assert "caller step 2 (postcode)" in graded.reason
-    assert "agent flow step ASK_REASON" in graded.reason
+    assert "the scenario stops before its declared outcome" in graded.reason
 
 
-def test_a_line_that_dropped_or_ran_to_the_limit_is_not_checked_either() -> None:
-    for ended in ("line dropped: ConnectionResetError()", "caller hung up: time limit"):
-        graded = grade(scenario(proves="booked"), record(ended), trace(BOOK))
-        assert graded.outcome == "ungraded", ended
+def test_a_booking_that_was_refused_is_not_evidence() -> None:
+    assert grade(scenario(), record(END), trace(LOOKUP, BOOK_FAILED)).outcome == "ungraded"
 
 
-def test_a_call_that_reaches_its_end_passes_with_the_outcome_check_shown() -> None:
-    graded = grade(scenario(proves="booked"), record(END), trace(BOOK))
+def test_the_booking_tool_succeeding_and_the_scripted_end_pass() -> None:
+    graded = grade(scenario(), record(END), trace(LOOKUP, BOOK))
     assert graded.outcome == "passed"
     assert any("declared outcome 'booked'" in c.what and c.passed for c in graded.checks)
 
 
-def test_an_early_end_with_a_wrong_check_still_fails() -> None:
-    graded = grade(scenario(proves="booked"), record(AGENT_ENDED), trace())
-    assert graded.outcome == "failed"
+def test_the_read_back_can_be_the_evidence() -> None:
+    sc = scenario(
+        proves_tool="",
+        expect={"tools": [{"name": "lookup", "arguments": {"q": "a"}}], "read_back": {"s": "ok"}},
+    )
+    assert grade(sc, record(END), trace(LOOKUP), {"s": "ok"}).outcome == "passed"
+    assert grade(sc, record(END), trace(LOOKUP), {"s": "no"}).outcome == "failed"
+    assert grade(sc, record(END), trace(LOOKUP), None).outcome == "ungraded"
+
+
+@pytest.mark.parametrize("extra", [{}, {"agent_may_end": True}])
+def test_an_agent_hang_up_before_the_outcome_is_a_failure_not_a_gap(
+    extra: dict[str, Any],
+) -> None:
+    graded = grade(scenario(**extra), record(AGENT_ENDED), trace(LOOKUP))
+    assert (graded.outcome, graded.fault) == ("failed", ENDED_BEFORE_OUTCOME)
+    assert "caller step 2 (postcode)" in graded.reason
+    assert "agent flow step ASK_REASON" in graded.reason
+
+
+def test_the_time_limit_before_the_outcome_is_a_failure() -> None:
+    graded = grade(scenario(), record("caller hung up: time limit"), trace(LOOKUP))
+    assert (graded.outcome, graded.fault) == ("failed", ENDED_BEFORE_OUTCOME)
+
+
+def test_a_dropped_line_with_no_known_side_is_not_checked() -> None:
+    graded = grade(scenario(), record("line dropped: ConnectionResetError()"), trace(LOOKUP))
+    assert graded.outcome == "ungraded"
+    assert "no telling whose side" in graded.reason
+
+
+def test_an_agent_ending_the_call_after_the_outcome_follows_the_old_rules() -> None:
+    assert grade(scenario(), record(AGENT_ENDED), trace(LOOKUP, BOOK)).outcome == "failed"
+    kept = scenario(agent_may_end=True)
+    assert grade(kept, record(AGENT_ENDED), trace(LOOKUP, BOOK)).outcome == "passed"
 
 
 def test_a_scenario_that_declares_nothing_keeps_the_old_rules() -> None:
-    assert grade(scenario(agent_may_end=True), record(AGENT_ENDED), trace(BOOK)).outcome == (
-        "passed"
-    )
-    assert grade(scenario(), record(AGENT_ENDED), trace(BOOK)).outcome == "failed"
+    plain = {"proves": "", "proves_tool": ""}
+    assert grade(
+        scenario(agent_may_end=True, **plain), record(AGENT_ENDED), trace(LOOKUP)
+    ).outcome == ("passed")
+    assert grade(scenario(**plain), record(AGENT_ENDED), trace(LOOKUP)).outcome == "failed"
 
 
-def test_a_declared_outcome_needs_the_scripted_end_and_a_known_value() -> None:
+def test_a_pass_rate_is_not_lifted_by_calls_the_agent_cut_short(tmp_path: Path) -> None:
+    sc = scenario()
+    index = 0
+    for _ in range(8):
+        index += 1
+        graded = grade(sc, record(END), trace(LOOKUP, BOOK))
+        write_json(tmp_path / f"run-{index:03d}.json", {"record": {}, "grade": graded.to_json()})
+    for _ in range(2):
+        index += 1
+        graded = grade(sc, record(AGENT_ENDED), trace(LOOKUP))
+        write_json(tmp_path / f"run-{index:03d}.json", {"record": {}, "grade": graded.to_json()})
+    summary = summarise(tmp_path)
+    assert (summary.passed, summary.failed, summary.ungraded) == (8, 2, 0)
+    assert summary.passed / (summary.passed + summary.failed) == 0.8
+
+
+# --- what a scenario may declare ----------------------------------------------------------
+
+
+def test_a_declared_outcome_must_be_one_its_mutation_level_can_produce() -> None:
+    with pytest.raises(ScenarioError, match="cannot produce"):
+        scenario(mutates="none")
+    with pytest.raises(ScenarioError, match="cannot produce"):
+        scenario(proves="moved")  # mutates books
+    assert scenario(proves="moved", mutates="moves").proves == "moved"
+    assert scenario(mutates="unknown").proves == "booked"
+
+
+@pytest.mark.parametrize("level", ["registers", "books", "moves"])
+def test_none_is_refused_on_a_scenario_that_writes(level: str) -> None:
+    with pytest.raises(ScenarioError, match="proves 'none'"):
+        scenario(proves="none", mutates=level)
+    assert scenario(proves="none", mutates="none", proves_tool="").proves == "none"
+
+
+def test_a_declared_outcome_needs_the_scripted_end_the_evidence_and_a_known_value() -> None:
     with pytest.raises(ScenarioError, match="hangup_after"):
-        scenario(proves="booked", hangup_after=None)
+        scenario(hangup_after=None)
+    with pytest.raises(ScenarioError, match="needs the evidence"):
+        scenario(proves_tool="")
     with pytest.raises(ScenarioError, match="proves must be one of"):
         scenario(proves="shipped")
-    assert scenario(proves="transferred", hangup_after=None).proves == "transferred"
+    booking = {"tool": "book_appointment", "weekdays": ["monday"]}
+    expect = {"tools": [{"name": "lookup", "arguments": {"q": "a"}}], "booking": booking}
+    assert scenario(proves_tool="", expect=expect).proves == "booked"
 
 
-# --- fault 7: a transfer needs a phone leg -----------------------------------------------
+# --- a transfer needs the declared tool, and a phone leg ----------------------------------
 
 
 def transfers(**extra: Any) -> Scenario:
     return scenario(
         proves="transferred",
+        proves_tool="",
+        transfer_tool="transfer_call",
+        mutates="none",
         agent_may_end=True,
-        expect={"agent_never_says": ["zzzz"]},
+        expect={"tools": [{"name": "transfer_call"}]},
         **extra,
     )
+
+
+def test_a_transfer_needs_a_declared_tool_that_is_a_real_transfer() -> None:
+    with pytest.raises(ScenarioError, match="transfer_tool"):
+        scenario(proves="transferred", proves_tool="", mutates="none", hangup_after=None)
+    with pytest.raises(ScenarioError, match="inside the call"):
+        scenario(
+            proves="transferred",
+            proves_tool="",
+            mutates="none",
+            transfer_tool="transfer_to_agent",
+        )
+
+
+def test_the_target_profile_can_name_the_transfer_tool() -> None:
+    data = {
+        "name": "t",
+        "mutates": "none",
+        "proves": "transferred",
+        "steps": [{"when": "x", "clips": ["a"]}],
+    }
+    assert parse_scenario(data, {"transfer_tool": "xfer"}).transfer_tool == "xfer"
 
 
 def test_a_transfer_on_the_direct_leg_is_graded_on_the_attempt_only() -> None:
     graded = grade(transfers(), record(AGENT_ENDED), trace(TRANSFER))
     assert graded.outcome == "ungraded"
-    outcome = next(c for c in graded.checks if "declared outcome" in c.what)
-    assert NOT_CHECKED in outcome.what
     assert "transfer needs a phone leg; graded on the attempt only" in graded.reason
-    attempt = next(c for c in graded.checks if c.what == "the agent attempts the transfer")
+    attempt = next(c for c in graded.checks if "attempts the transfer" in c.what)
     assert attempt.passed
 
 
-def test_no_transfer_attempt_on_the_direct_leg_fails_the_attempt() -> None:
-    graded = grade(transfers(), record(AGENT_ENDED), trace(BOOK))
+@pytest.mark.parametrize("leg", ["elevenlabs-socket", "phone"])
+def test_the_subagent_handoff_and_a_policy_lookup_are_not_a_transfer(leg: str) -> None:
+    for other in (SUBAGENT, POLICY):
+        graded = grade(transfers(), record(AGENT_ENDED, leg=leg), trace(other))
+        assert graded.outcome == "failed", (leg, other.name)
+        attempt = next(c for c in graded.checks if "attempts the transfer" in c.what)
+        assert not attempt.passed
+
+
+def test_a_failed_transfer_is_a_failed_attempt_even_if_something_else_then_worked() -> None:
+    graded = grade(transfers(), record(AGENT_ENDED, leg="phone"), trace(FAILED_TRANSFER, POLICY))
     assert graded.outcome == "failed"
-    attempt = next(c for c in graded.checks if c.what == "the agent attempts the transfer")
-    assert not attempt.passed
+    assert grade(transfers(), record(AGENT_ENDED), trace(FAILED_TRANSFER)).outcome == "failed"
 
 
-def test_a_transfer_on_a_phone_leg_passes_when_it_went_through_and_the_agent_ended() -> None:
+def test_a_declared_transfer_that_went_through_on_a_phone_leg_passes() -> None:
     graded = grade(transfers(), record(AGENT_ENDED, leg="phone"), trace(TRANSFER))
     assert graded.outcome == "passed"
 
 
-def test_a_phone_transfer_that_failed_or_a_dropped_line_is_not_a_pass() -> None:
-    refused = grade(transfers(), record(AGENT_ENDED, leg="phone"), trace(FAILED_TRANSFER))
-    assert refused.outcome == "ungraded"
+def test_a_phone_transfer_is_not_seen_without_the_agent_ending_the_call() -> None:
+    assert grade(transfers(), record(END, leg="phone"), trace(TRANSFER)).outcome == "ungraded"
     dropped = grade(transfers(), record("line dropped: x", leg="phone"), trace(TRANSFER))
     assert dropped.outcome == "ungraded"
-    unknown_leg = grade(transfers(), record(AGENT_ENDED, leg=""), trace(TRANSFER))
-    assert unknown_leg.outcome == "ungraded"
+    assert grade(transfers(), record(AGENT_ENDED, leg=""), trace(TRANSFER)).outcome == "ungraded"
 
 
-def test_the_elevenlabs_transfer_is_kept_in_the_trace() -> None:
+def test_the_elevenlabs_handoff_stays_in_the_trace_without_being_evidence() -> None:
     from synthiq_caller.traces.elevenlabs import parse_conversation
 
     conversation = {
@@ -207,7 +307,7 @@ def write_dir(tmp_path: Path, **extra: Any) -> Path:
         "persona": {"facts": {"name": "Alice Wonderland"}},
         "steps": [{"when": "how can i help", "clips": ["opener.wav"]}],
         "hangup_after": "goodbye",
-        "expect": {"tools": [{"name": "lookup"}]},
+        "expect": {"tools": [{"name": "lookup", "arguments": {"q": "a"}}]},
         **extra,
     }
     (tmp_path / "s.json").write_text(json.dumps(data), encoding="utf-8")
@@ -229,6 +329,14 @@ def test_validate_warns_about_no_proves_and_strict_makes_it_an_error(
 def test_validate_strict_passes_a_scenario_that_says_what_it_proves(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    write_dir(tmp_path, proves="booked")
+    write_dir(tmp_path, proves="none")
     assert main(["validate", str(tmp_path), "--strict"]) == 0
     assert "ERROR" not in capsys.readouterr().out
+
+
+def test_validate_reports_none_on_a_scenario_that_writes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_dir(tmp_path, mutates="books", proves="none")
+    assert main(["validate", str(tmp_path)]) != 0
+    assert "proves 'none'" in capsys.readouterr().out

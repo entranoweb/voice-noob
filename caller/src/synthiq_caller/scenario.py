@@ -206,6 +206,12 @@ class Scenario:
     # side, before it was seen to reach that outcome is NOT CHECKED, never passed, even when
     # every check that ran held. "" says nothing, and ``validate`` reports it.
     proves: str = ""
+    # The tool whose success is the evidence of ``proves`` (booked, moved, cancelled,
+    # registered), by name or fragment. Defaults to ``expect.booking.tool``.
+    proves_tool: str = ""
+    # For ``proves: transferred``: the one tool (whole name) that transfers the call. Only a
+    # successful call to it counts, never a tool that merely has "transfer" in its name.
+    transfer_tool: str = ""
     # Texts in a tool's reply that mean the system under test was not in the
     # state this scenario needs, by tool name or fragment:
     # ``{"register_patient": ["DUPLICATE_FOUND"]}``. A call that goes wrong after
@@ -242,6 +248,17 @@ class ScenarioError(ValueError):
 # deliberately proves no outcome (it checks how the agent behaves); the others are what a call
 # must be seen to reach before it can pass.
 PROVES = ("booked", "moved", "cancelled", "registered", "transferred", "none")
+# The ``mutates`` levels a scenario that proves each outcome may have: one that cannot produce
+# the outcome is a scenario that contradicts itself. "unknown" cannot be ruled out.
+PROVES_LEVELS = {
+    "booked": ("books", "unknown"),
+    "moved": ("moves", "unknown"),
+    "cancelled": ("moves", "unknown"),
+    "registered": ("registers", "books", "unknown"),
+}
+WRITE_LEVELS = ("registers", "books", "moves")
+# Not a call transfer: the platform handing the conversation to a sub-agent within the call.
+NOT_A_TRANSFER = ("transfer_to_agent",)
 
 
 def _pattern(text: str) -> re.Pattern[str]:
@@ -429,13 +446,41 @@ def parse_scenario(
 
     hangup = data.get("hangup_after")
     proves = str(data.get("proves", "") or "")
+    proves_tool = str(data.get("proves_tool", "") or "")
+    transfer_tool = str(data.get("transfer_tool") or target.get("transfer_tool") or "")
     if proves and proves not in PROVES:
         raise ScenarioError(f"proves must be one of {PROVES}, not {proves!r}")
-    if proves not in ("", "none", "transferred") and not hangup:
+    if proves == "none" and mutates in WRITE_LEVELS:
         raise ScenarioError(
-            f"proves {proves!r} needs hangup_after: without the scripted end of the call "
-            "it could never be seen to have reached that outcome"
+            f"proves 'none' on a scenario that mutates {mutates!r}: it writes to the system "
+            "under test, so say which outcome it shows"
         )
+    if proves in PROVES_LEVELS and mutates not in PROVES_LEVELS[proves]:
+        raise ScenarioError(
+            f"proves {proves!r} needs mutates to be one of {PROVES_LEVELS[proves]}, "
+            f"not {mutates!r}: a call of that level cannot produce it"
+        )
+    if proves in PROVES_LEVELS:
+        if not hangup:
+            raise ScenarioError(
+                f"proves {proves!r} needs hangup_after: without the scripted end of the call "
+                "it could never be seen to have reached that outcome"
+            )
+        if not (proves_tool or expect.booking.tool or expect.read_back):
+            raise ScenarioError(
+                f"proves {proves!r} needs the evidence of it: proves_tool, expect.booking.tool "
+                "or expect.read_back. A call is not taken to have got there for ending well"
+            )
+    if proves == "transferred":
+        if not transfer_tool:
+            raise ScenarioError(
+                "proves 'transferred' needs transfer_tool: the one tool that transfers the call"
+            )
+        if transfer_tool.casefold() in NOT_A_TRANSFER:
+            raise ScenarioError(
+                f"{transfer_tool!r} hands the conversation to another agent inside the call; "
+                "it is not a call transfer and no evidence of one"
+            )
     return Scenario(
         name=data["name"],
         steps=tuple(steps),
@@ -457,6 +502,8 @@ def parse_scenario(
         tool_outcomes=outcomes,
         agent_may_end=bool(data.get("agent_may_end", False)),
         proves=proves,
+        proves_tool=proves_tool,
+        transfer_tool=transfer_tool,
         fixture_faults={
             str(tool): tuple(str(text) for text in texts)
             for tool, texts in {
