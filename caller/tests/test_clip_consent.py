@@ -8,7 +8,7 @@ import csv
 import hashlib
 import json
 import wave
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +39,9 @@ FULL = {
     "lawful_basis": "consent",
     "consent_ref": "consent-0042",
     "recorded_on": "2026-10-01",
-    "retain_until": "2027-10-01",
+    # Relative to the real clock: code under test compares retain_until with date.today(),
+    # so a fixed date here turned 22 tests red the day it passed.
+    "retain_until": (date.today() + timedelta(days=3650)).isoformat(),
     "label_confirmed_by": REV,
     "label_confirmed_on": "2026-10-05",
 }
