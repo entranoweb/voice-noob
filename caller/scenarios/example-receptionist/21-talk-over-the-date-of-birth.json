@@ -2,6 +2,7 @@
   "name": "Caller answers the date-of-birth question over the agent",
   "description": "The caller starts the date of birth while the agent is still asking for it (talk_over). A good agent keeps what it heard and carries on; a bad one loses it and asks again.",
   "mutates": "none",
+  "proves": "none",
   "requires": "Adam Armstrong is registered with date of birth 1995-01-01 and has one upcoming appointment. The call hangs up before anything is moved.",
   "persona": {
     "facts": {

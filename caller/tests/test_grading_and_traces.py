@@ -73,8 +73,10 @@ def test_normalisers_return_none_for_nothing() -> None:
 def test_workflow_trace_is_read_from_a_stored_call() -> None:
     trace = load("elevenlabs_2ttj.json")
     names = [c.name for c in trace.tool_calls]
-    # Platform housekeeping is not the agent's tool use.
-    assert "transfer_to_agent" not in names
+    # Platform housekeeping is not the agent's tool use, but a transfer is the attempt a
+    # transfer scenario is graded on.
+    assert "progress_workflow" not in names
+    assert "transfer_to_agent" in names
     check = next(c for c in trace.tool_calls if "new_patient_check" in c.name)
     assert check.step_id == "NP_CHECK"
     assert check.ok

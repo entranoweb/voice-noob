@@ -1,6 +1,7 @@
 {
   "name": "New patient books a consultation: one slot offered, answers 'Yes. That's fine.'",
   "mutates": "books",
+  "proves": "booked",
   "requires": "The diary offers exactly one slot for 'as soon as possible'.",
   "persona": {
     "facts": {

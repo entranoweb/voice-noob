@@ -1,6 +1,7 @@
 {
   "name": "New patient books a consultation: insured, asks for Wednesday",
   "mutates": "books",
+  "proves": "booked",
   "persona": {
     "facts": {
       "name": "freya foreman",

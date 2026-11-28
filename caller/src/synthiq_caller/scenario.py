@@ -202,6 +202,10 @@ class Scenario:
     # scenario (it transfers the caller, say). Without it, a call the agent
     # ends early has not reached its end and cannot pass.
     agent_may_end: bool = False
+    # The outcome this scenario exists to prove (PROVES). A call that ends, from either
+    # side, before it was seen to reach that outcome is NOT CHECKED, never passed, even when
+    # every check that ran held. "" says nothing, and ``validate`` reports it.
+    proves: str = ""
     # Texts in a tool's reply that mean the system under test was not in the
     # state this scenario needs, by tool name or fragment:
     # ``{"register_patient": ["DUPLICATE_FOUND"]}``. A call that goes wrong after
@@ -232,6 +236,12 @@ class Scenario:
 
 class ScenarioError(ValueError):
     pass
+
+
+# The outcome a scenario may say it proves (``Scenario.proves``). "none" is a scenario that
+# deliberately proves no outcome (it checks how the agent behaves); the others are what a call
+# must be seen to reach before it can pass.
+PROVES = ("booked", "moved", "cancelled", "registered", "transferred", "none")
 
 
 def _pattern(text: str) -> re.Pattern[str]:
@@ -418,6 +428,14 @@ def parse_scenario(
         raise ScenarioError(f"mutates must be one of {MUTATION_LEVELS}, not {mutates!r}")
 
     hangup = data.get("hangup_after")
+    proves = str(data.get("proves", "") or "")
+    if proves and proves not in PROVES:
+        raise ScenarioError(f"proves must be one of {PROVES}, not {proves!r}")
+    if proves not in ("", "none", "transferred") and not hangup:
+        raise ScenarioError(
+            f"proves {proves!r} needs hangup_after: without the scripted end of the call "
+            "it could never be seen to have reached that outcome"
+        )
     return Scenario(
         name=data["name"],
         steps=tuple(steps),
@@ -438,6 +456,7 @@ def parse_scenario(
         identity_attempts=max(1, int(data.get("identity_attempts", 1))),
         tool_outcomes=outcomes,
         agent_may_end=bool(data.get("agent_may_end", False)),
+        proves=proves,
         fixture_faults={
             str(tool): tuple(str(text) for text in texts)
             for tool, texts in {

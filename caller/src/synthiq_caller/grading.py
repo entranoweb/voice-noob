@@ -893,6 +893,91 @@ def _tool_check(
     return Check(what, False, plain)
 
 
+PHONE_LEG = "phone"
+TRANSFER_NEEDS_PHONE = "transfer needs a phone leg; graded on the attempt only"
+
+
+def last_step_reached(record: RunRecord, trace: Trace | None) -> str:
+    """Where the call had got to, for a reason that says why an outcome was not seen."""
+    parts: list[str] = []
+    if record.said:
+        last = record.said[-1]
+        said = f"caller step {last.step_index}"
+        if last.field:
+            said += f" ({last.field})"
+        parts.append(said)
+    else:
+        parts.append("the caller had said nothing")
+    if trace is not None and trace.step_path:
+        parts.append(f"agent flow step {trace.step_path[-1]}")
+    return ", ".join(parts)
+
+
+def transfer_attempts(trace: Trace | None) -> list[ToolCall]:
+    """Calls the agent made to hand the caller on, whatever the platform names them."""
+    if trace is None:
+        return []
+    return [c for c in trace.tool_calls if "transfer" in c.name.casefold()]
+
+
+def outcome_checks(
+    scenario: Scenario,
+    record: RunRecord,
+    trace: Trace | None,
+    *,
+    normal: bool,
+    agent_ended: bool,
+) -> list[Check]:
+    """The check that the call reached the outcome the scenario says it proves.
+
+    Seen is never assumed: a call that ends before it (from either side, with or without
+    ``agent_may_end``) leaves the outcome NOT CHECKED, with how it ended and the last step
+    it reached. Every other check may still have held; none of them is this one.
+    """
+    proves = scenario.proves
+    what = f"the call reaches its declared outcome '{proves}'"
+    ended = record.ended or "no ending was recorded"
+    where = last_step_reached(record, trace)
+    if proves != "transferred":
+        if normal:
+            return [Check(what, True, f"call reaches outcome {proves}")]
+        return [
+            Check(
+                f"{what} ({NOT_CHECKED}: the call ended before it was seen, {ended}; "
+                f"last step reached: {where})",
+                False,
+                f"call reaches outcome {proves}",
+            )
+        ]
+    attempts = transfer_attempts(trace)
+    attempt = Check(
+        "the agent attempts the transfer",
+        bool(attempts),
+        "agent attempts the transfer",
+    )
+    if record.leg != PHONE_LEG:
+        return [
+            attempt,
+            Check(
+                f"{what} ({NOT_CHECKED}: {TRANSFER_NEEDS_PHONE})",
+                False,
+                f"call reaches outcome {proves}",
+            ),
+        ]
+    done = any(c.ok for c in attempts) and agent_ended and not record.ended.startswith(LINE_DROPPED)
+    if done:
+        return [attempt, Check(what, True, f"call reaches outcome {proves}")]
+    return [
+        attempt,
+        Check(
+            f"{what} ({NOT_CHECKED}: no completed transfer was seen, {ended}; "
+            f"last step reached: {where})",
+            False,
+            f"call reaches outcome {proves}",
+        ),
+    ]
+
+
 def grade(
     scenario: Scenario,
     record: RunRecord,
@@ -1050,7 +1135,12 @@ def grade(
         result.reason = "the scenario asks nothing of the call"
         return result  # nothing was asked of this call, so nothing can be claimed
 
-    if at_limit:
+    declared = scenario.proves not in ("", "none")
+    if declared:
+        result.checks.extend(
+            outcome_checks(scenario, record, trace, normal=normal, agent_ended=agent_ended)
+        )
+    elif at_limit:
         result.checks.append(
             Check(
                 "the call reaches its end (it ran to the time limit instead)",
@@ -1113,7 +1203,11 @@ def grade(
         )
         return result
     if unknown:
-        withheld = any("no read-back" not in c.what for c in unknown)
+        # A call that ended before its outcome is "ungraded", not withheld by the platform.
+        withheld = any(
+            "no read-back" not in c.what and not c.label.startswith("call reaches outcome")
+            for c in unknown
+        )
         result.outcome = "ungradeable" if withheld else "ungraded"
         result.reason = "; ".join(c.what for c in unknown)
         return result

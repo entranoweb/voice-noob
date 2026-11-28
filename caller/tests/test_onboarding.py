@@ -169,6 +169,7 @@ def test_a_scenario_using_every_key_on_the_page_parses() -> None:
         "identity_attempts": 2,
         "tool_outcomes": {"book": {"path": "outcome", "success": ["BOOKED"]}},
         "agent_may_end": True,
+        "proves": "booked",
         "fixture_faults": {"book": ["DUPLICATE"]},
     }
     parsed = schema.parse_scenario(data)

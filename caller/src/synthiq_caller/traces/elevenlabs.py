@@ -29,8 +29,9 @@ from synthiq_caller.traces.base import ToolCall, Trace
 
 API = GLOBAL_API
 
-# Housekeeping the platform does for itself; not the agent's own tool use.
-_PLATFORM_TOOLS = {"transfer_to_agent", "progress_workflow"}
+# Housekeeping the platform does for itself; not the agent's own tool use. A transfer is not
+# in it: it is the attempt a transfer scenario is graded on.
+_PLATFORM_TOOLS = {"progress_workflow"}
 
 
 def _as_object(value: Any) -> Any:

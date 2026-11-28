@@ -2,6 +2,7 @@
   "name": "Caller keys the date of birth on the keypad",
   "description": "The caller presses the date of birth as digits (ddmmyyyy) instead of saying it (dtmf). Needs the phone leg: the socket leg has no keypad channel. Expected: the agent accepts the digits and looks the caller up.",
   "mutates": "none",
+  "proves": "none",
   "requires": "Adam Armstrong is registered with date of birth 1995-01-01 and has one upcoming appointment. The call hangs up before anything is moved.",
   "persona": {
     "facts": {

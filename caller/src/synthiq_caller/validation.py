@@ -48,6 +48,8 @@ class Row:
     missing_recordings: list[str] = field(default_factory=list)
     # False for a scenario that states no expectations: it can never pass.
     states_expectations: bool = True
+    # False for a scenario that does not say what outcome it proves (``proves``).
+    states_proves: bool = True
 
     @property
     def problem(self) -> bool:
@@ -102,9 +104,11 @@ class Row:
         ungradeable = (
             "" if self.states_expectations else "  UNGRADEABLE until expectations are stated"
         )
+        no_proves = "" if self.states_proves else "  NO proves"
         return (
             f"{self.file:<44} mutates={self.mutates:<10} {self.shape}  "
-            f"{clips}{expired}{unknown}{no_consent}{needs}  {requires}{detail}{target}{ungradeable}"
+            f"{clips}{expired}{unknown}{no_consent}{needs}  {requires}{detail}{target}"
+            f"{ungradeable}{no_proves}"
         )
 
 
@@ -123,6 +127,20 @@ def ungradeable_problems(rows: list[Row]) -> list[str]:
     or a clip not yet in the bank are not: they are reported as they always were.
     """
     return [ungradeable_why(row.file) for row in rows if not row.states_expectations]
+
+
+def proves_why(file: str) -> str:
+    """The one sentence that names a scenario that does not say what outcome it proves."""
+    return (
+        f"{file}: no `proves`: the scenario does not say which outcome it shows (booked, moved, "
+        "cancelled, registered, transferred, or none), so a call that ends before that outcome "
+        "cannot be told from one that reached it"
+    )
+
+
+def proves_problems(rows: list[Row]) -> list[str]:
+    """One line per scenario with no ``proves``: a warning, and an error under ``--strict``."""
+    return [proves_why(row.file) for row in rows if not row.states_proves]
 
 
 def missing_clip_problems(rows: list[Row]) -> list[str]:
@@ -282,6 +300,7 @@ def validate_directory(
                 requires_detail=prereq.detail,
                 missing_target=list(scenario.missing_target),
                 states_expectations=scenario.states_expectations(),
+                states_proves=bool(scenario.proves),
             )
         )
     for file, chain in load_chains(directory, target):

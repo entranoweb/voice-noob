@@ -25,6 +25,12 @@ The report prints the pass rate twice, "of graded" and "of attempted", and lists
 - A stated part of the booking cannot be found in the read-back or in any tool call.
 - A tool expectation depends on a result the platform withheld, or on a field the tool's reply does not carry.
 
+### When a call is `ungraded` for not reaching its outcome
+
+A scenario may say which outcome it proves (`proves`: `booked`, `moved`, `cancelled`, `registered`, `transferred`, or `none`). A call that ends before that outcome was seen is `ungraded` with a `NOT CHECKED` outcome check that gives how it ended and the last step reached. This holds from either side of the call, and `agent_may_end` does not change it: the checks that ran may all have held, and none of them is the outcome. Every outcome but `transferred` needs `hangup_after`, because the caller's scripted end is how the call is seen to have got there.
+
+A transfer cannot happen on a web-socket (direct) leg. A `transferred` scenario there is graded on the attempt only: a separate check that the agent tried to transfer (any tool whose name contains "transfer", ElevenLabs' `transfer_to_agent` included) passes or fails, and the outcome stays `NOT CHECKED` ("transfer needs a phone leg; graded on the attempt only"). On a phone leg the transfer is seen when a transfer call succeeded and the agent then ended the call. `synthiq-caller validate` warns about a scenario with no `proves`, and `--strict` makes that an error.
+
 ### When a call is `void`
 
 The agent asked a question (a line with a question mark) that no step matched and the scenario has no `fallback`, and the call then did not reach the scenario's end. The unmatched line is stored in the run file under `record.unanswered`; widen the step's `when` pattern with it. A line the scenario forbids (`agent_never_says`) is still charged to the agent.

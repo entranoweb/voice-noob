@@ -2,6 +2,7 @@
   "name": "New patient books an MRI: insured, any Wednesday",
   "description": "On the phone this call stored 6 July for a caller who said 5 July. The date-of-birth check is the point of this scenario. Needs the synthetic stand-in clip 'practitioner_no_preference' (a second clip bank, --clips-extra): no recording of a real caller answers 'which doctor'.",
   "mutates": "books",
+  "proves": "booked",
   "persona": {
     "facts": {
       "name": "elliot allen",

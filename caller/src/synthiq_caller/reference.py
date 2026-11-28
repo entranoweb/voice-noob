@@ -95,6 +95,16 @@ MEANING = {
         "The agent ending the call before `hangup_after` is a proper end here (it transfers "
         "the caller, say). Without it, a call the agent ends early cannot pass."
     ),
+    "Scenario.proves": (
+        "The outcome this scenario exists to show: `booked`, `moved`, `cancelled`, `registered`, "
+        "`transferred`, or `none` for one that shows no outcome. A call that ends, from either "
+        "side and with or without `agent_may_end`, before it was seen to reach that outcome is "
+        "NOT CHECKED, never passed. Every outcome but `transferred` and `none` needs "
+        "`hangup_after`: the scripted end is how the call is seen to have got there. "
+        "`transferred` needs a phone leg to be seen at all: on a web-socket leg only the "
+        "attempt is graded, and the outcome says so. `validate` reports a scenario with no "
+        "`proves`, as an error under `--strict`."
+    ),
     "Scenario.fixture_faults": (
         "Texts in a tool's reply that mean the system was not in the state this scenario "
         'needs: `{"register_patient": ["DUPLICATE_FOUND"]}`. A call that goes wrong after '

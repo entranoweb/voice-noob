@@ -2,6 +2,7 @@
   "name": "New patient corrects the date of birth at read-back",
   "description": "On the phone the date was heard as 4 March, the caller corrected it, and the call was handed to reception after a second correction.",
   "mutates": "registers",
+  "proves": "registered",
   "persona": {
     "facts": {
       "name": "natalie norman",
