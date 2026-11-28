@@ -84,6 +84,16 @@ such a pass.
 A tool that answers "booked" is still not proof of a booking. On every platform
 the tool result shows what the agent was told, not what the system stored.
 
+## Agent version
+
+Every adapter's parser also sets `Trace.provider_meta` from the same JSON, with no extra
+request: ElevenLabs `version_id`/`branch_id` (fallback `transcript[].agent_metadata`;
+disagreement is recorded as unknown with `versions_seen`), Retell `agent_version` and
+`agent_id`, Vapi `assistantId`+`assistantVersion` or `squadId`+`squadVersion` (null means
+follows latest, so unknown). The field names for Retell and Vapi come from the
+doc-derived fixtures and the ElevenLabs ones are hand-added to a recorded shape; none
+has been confirmed against a live account. See MANIFEST-AND-ACCEPTANCE.md.
+
 ## Adding another platform
 
 1. Read the platform's reference for a finished call and note the exact field

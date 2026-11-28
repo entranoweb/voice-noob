@@ -41,6 +41,8 @@ from synthiq_caller.report import FieldTally, Summary, failing_step, summarise
 from synthiq_caller.stats import describe, wilson_interval
 from synthiq_caller.timing import TimingTally, describe_timing
 from synthiq_caller.traces.common import UNAVAILABLE, UNAVAILABLE_KEY
+from synthiq_caller.versions import label_lines, operator_labels, spans
+from synthiq_caller.versions import merge as merge_versions
 
 # "unknown": the call was not answered, died or ran out of time; nobody can say whose doing.
 FAULT_CLASSES = ("agent", "scenario", "fixture", "rig", "unknown", "unclassified")
@@ -91,6 +93,7 @@ def merged(summaries: list[Summary]) -> Summary:
             chain = total.chains.setdefault(name, [0, 0, 0])
             for index, value in enumerate(counts):
                 chain[index] += value
+        merge_versions(total.versions, one.versions)
         total.failures += one.failures
         total.chain_failures += one.chain_failures
         total.blocked += one.blocked
@@ -229,6 +232,7 @@ def build(
     for (_, reason), count in not_run.items():
         class_reasons["not_run"][reason] = class_reasons["not_run"].get(reason, 0) + count
     shape = combine([check_completeness(root) for root in roots])
+    labels = sorted({x for root in roots for x in operator_labels(root)})
     baseline = make_baseline(
         summary, source=", ".join(root.name for root in roots), completeness=shape.status
     )
@@ -269,6 +273,13 @@ def build(
             for name, found in class_reasons.items()
         },
         "rehearsals": summary.rehearsals,
+        # Results by the agent version each call reached; unknown is its own group.
+        "versions": [summary.versions[k].to_json() for k in sorted(summary.versions)],
+        "versions_mixed": len(summary.versions) > 1,
+        "versions_mixed_graded": spans(summary.versions),
+        # The operator's own label for the batch, kept apart from what the calls showed.
+        "operator_version_labels": labels,
+        "operator_label_notes": [x.strip() for x in label_lines(labels, summary.versions)],
         "unavailable_calls": unavailable_calls,
         "labels_unverified_calls": unverified_calls,
         "failed_by_fault": dict(sorted(summary.faults.items())),
@@ -607,6 +618,37 @@ def _fields(card: dict[str, Any]) -> list[str]:
     return parts
 
 
+def _versions(card: dict[str, Any]) -> list[str]:
+    """The agent versions the calls reached, as each call's own provider record states."""
+    versions = card.get("versions") or []
+    if not versions:
+        return []
+    parts = ["<h2>Agent version</h2>"]
+    if card.get("versions_mixed"):
+        parts.append(
+            '<p class="bad"><strong>WARNING:</strong> these calls reached more than one '
+            "agent version group. The pooled rate above mixes them; read each row.</p>"
+        )
+    parts.append(
+        _table(
+            [("Agent version", False), ("Calls", True), ("Passed", True), ("Failed", True)],
+            [
+                [
+                    _e(v["label"]),
+                    str(v["calls"]),
+                    str(v["passed"]),
+                    str(v["failed"]),
+                ]
+                for v in versions
+            ],
+        )
+    )
+    notes = "".join(f"<li>{_e(n)}</li>" for n in card.get("operator_label_notes") or [])
+    if notes:
+        parts.append(f"<ul>{notes}</ul>")
+    return parts
+
+
 def render_html(card: dict[str, Any]) -> str:
     graded = card["graded"]
     rate = percent(card["passed"], graded) if graded else "none graded"
@@ -636,6 +678,7 @@ def render_html(card: dict[str, Any]) -> str:
             f'<p class="warn">{card["not_reached"]} of {card["attempted"]} call(s) were not '
             "reached: they are not counted as passed and are not in the graded count.</p>"
         )
+    parts += _versions(card)
     parts += _classes(card)
     if card.get("comparison"):
         parts += _comparison(card)

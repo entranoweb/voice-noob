@@ -115,7 +115,7 @@ def test_a_run_that_meets_the_gate_says_so_with_what_produced_it(tmp_path: Path)
     assert "59 of 59 (100.0%; 95% interval 93.9% to 100.0%)" in text
     # And what it is not: this was not a phone call.
     assert "direct connection to the agent (leg: elevenlabs-socket), not a phone line" in text
-    assert "as stated by whoever ran the batch" in text
+    assert "typed by the operator, not read from the platform" in text
 
 
 def test_a_run_that_fails_the_gate_says_so_and_groups_its_failures(tmp_path: Path) -> None:

@@ -26,6 +26,7 @@ import httpx
 
 from synthiq_caller.regions import GLOBAL_API
 from synthiq_caller.traces.base import ToolCall, Trace
+from synthiq_caller.traces.meta import from_elevenlabs
 
 API = GLOBAL_API
 
@@ -96,6 +97,7 @@ def parse_conversation(conversation: dict[str, Any], call_ref: str = "") -> Trac
             or ""
         ),
         final=conversation.get("status") in ("done", "failed"),
+        provider_meta=from_elevenlabs(conversation),
     )
     for turn in conversation.get("transcript") or []:
         at = turn.get("time_in_call_secs")

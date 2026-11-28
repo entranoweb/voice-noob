@@ -149,3 +149,10 @@ the batch (a rehearsal can never meet it) or run `synthiq-caller gate runs`.
 - The rig cannot see what a live agent did on its own side. A scenario marked
   read-only can still change something if the agent errs, so point a live run
   only at a test agent.
+
+## Mixed agent versions
+
+A gate run over a directory whose calls reached more than one agent version exits 2
+(could not run), not 1, unless `--allow-mixed-versions` is passed. `compare` does not
+refuse (comparing versions is its purpose); it prints each side's version and a mixed
+batch fails `--fail-on`.

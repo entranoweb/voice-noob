@@ -39,6 +39,9 @@ class Trace:
     # What the agent said, as the engine's own transcript has it (not the rig's
     # recogniser's reading of the audio). Empty when the engine kept no agent text.
     agent_lines: list[str] = field(default_factory=list)
+    # Which agent and version the call was made to, read from the same record
+    # (``traces/meta.py``). None for a trace stored before it was read.
+    provider_meta: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -52,6 +55,9 @@ class Trace:
             termination=data.get("termination", ""),
             final=bool(data.get("final", False)),
             agent_lines=[str(x) for x in data.get("agent_lines") or []],
+            provider_meta=dict(data["provider_meta"])
+            if isinstance(data.get("provider_meta"), dict)
+            else None,
         )
 
 

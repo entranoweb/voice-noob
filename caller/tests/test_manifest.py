@@ -84,7 +84,11 @@ def test_a_batch_writes_down_what_it_was_made_of(tmp_path: Path) -> None:
     assert entry["clips"]["played"] == 2 and entry["clips"]["unavailable"] == []
     # The target, as the operator stated it.
     target = entry["target"]
-    assert (target["label"], target["version"], target["leg"]) == ("test target", "build 7", "fake")
+    assert (target["label"], target["version_label"], target["leg"]) == (
+        "test target",
+        "build 7",
+        "fake",
+    )
     # And the run says which entry it belongs to.
     assert stored(out, "run-001.json")["batch"] == "b001"
 

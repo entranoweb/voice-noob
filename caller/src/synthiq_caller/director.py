@@ -137,6 +137,10 @@ class RunRecord:
     # The kind of line the call was made over ("phone", "elevenlabs-socket"...), set by the
     # batch. Empty when unknown, which is never taken for a phone line.
     leg: str = ""
+    # Which agent and version the call reached, as the provider's own record of the
+    # call states it (``traces/meta.py``). None until a trace has been read; the batch
+    # then sets it, to unknown with a reason when there is no trace.
+    provider_meta: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -155,6 +159,9 @@ class RunRecord:
             agent_barge_ins=int(data.get("agent_barge_ins", 0)),
             turn_settings=dict(data.get("turn_settings", {})),
             leg=str(data.get("leg", "")),
+            provider_meta=dict(data["provider_meta"])
+            if isinstance(data.get("provider_meta"), dict)
+            else None,
         )
 
 

@@ -160,3 +160,8 @@ in a `--faults` file:
 Classes: `agent`, `scenario`, `fixture`, `rig`, `unclassified`. A failure
 nobody has classified is shown as `unclassified`, never guessed. The one
 automatic class is `rig`, for a call whose trace could not be read.
+
+## Versions in the scorecard
+
+The scorecard JSON carries `versions` (one entry per group), `versions_mixed`,
+`versions_mixed_graded`, `operator_version_labels` and `operator_label_notes`.
