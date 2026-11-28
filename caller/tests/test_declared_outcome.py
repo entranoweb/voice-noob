@@ -139,6 +139,49 @@ def test_an_ok_flag_alone_is_not_a_booking(result: Any) -> None:
     assert booked_with(call) == "ungraded"
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"status": "error"},
+        {"status": "FAILED"},
+        {"status": "failure"},
+        {"status": "fail"},
+        {"status": "rejected"},
+        {"status": "Denied"},
+        {"status": "declined"},
+        {"status": "unavailable"},
+        {"status": "conflict"},
+        {"status": "not_found"},
+        {"state": "failed"},
+        {"result": "rejected"},
+        {"status_code": 400},
+        {"status_code": 409},
+        {"statusCode": 500},
+        {"statusCode": "404"},
+        '{"status": "error"}',
+    ],
+)
+def test_a_reply_that_reports_failure_in_a_status_field_is_not_a_booking(result: Any) -> None:
+    call = ToolCall("book_appointment", {"slot": "x"}, result, True)
+    assert booked_with(call) == "ungraded"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"status": "booked", "id": "a1"},
+        {"status": "ok"},
+        {"status_code": 200, "id": "a1"},
+        {"statusCode": 201},
+        "Sorry, that slot is taken",
+    ],
+)
+def test_other_replies_are_left_as_they_are(result: Any) -> None:
+    """Prose is not read: a target whose tools answer in prose needs a tool_outcomes rule."""
+    call = ToolCall("book_appointment", {"slot": "x"}, result, True)
+    assert booked_with(call) == "passed"
+
+
 def test_a_good_booking_then_a_failed_retry_is_not_seen() -> None:
     retry = ToolCall("book_appointment", {"slot": "y"}, {"success": False}, True)
     assert booked_with(ToolCall("book_appointment", {}, COMMIT, True), retry) == "ungraded"

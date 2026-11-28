@@ -918,12 +918,42 @@ def last_step_reached(record: RunRecord, trace: Trace | None) -> str:
 ENDED_BEFORE_OUTCOME = "ended before its declared outcome"
 
 
+_FAILED_WORDS = frozenset(
+    {
+        "error",
+        "failed",
+        "failure",
+        "fail",
+        "rejected",
+        "denied",
+        "declined",
+        "unavailable",
+        "conflict",
+        "not_found",
+    }
+)
+
+
 def _error_content(value: Any) -> bool:
     """Whether a tool's reply says, in its own words, that it did not do the thing."""
     if isinstance(value, dict):
         if value.get("success") is False or value.get("ok") is False or value.get("is_error"):
             return True
-        return bool(value.get("error") or value.get("errors"))
+        if value.get("error") or value.get("errors"):
+            return True
+        for key in ("status", "state", "result"):
+            word = value.get(key)
+            if isinstance(word, str) and word.strip().casefold() in _FAILED_WORDS:
+                return True
+        for key in ("status_code", "statusCode"):
+            code = value.get(key)
+            if isinstance(code, (int, float, str)) and not isinstance(code, bool):
+                try:
+                    if float(code) >= 400:
+                        return True
+                except ValueError:
+                    pass
+        return False
     if isinstance(value, str):
         text = value.strip().casefold()
         if text.startswith(("error", "failed", "failure", "exception")):
