@@ -150,7 +150,7 @@ The `expect.booking` object.
 | `status` | text | empty | For a cancellation, or any state with no slot: the status the system must hold. |
 | `timezone` | text | `"Europe/London"` | The zone the day and time are stated in (an IANA name). |
 | `naive_times` | text | empty | The zone the system writes a start time in when it gives no offset. A database that stores UTC without saying so is `"UTC"`. Empty means the same as `timezone`. |
-| `tool` | text | empty | The tool that writes the appointment (whole name or fragment). The booked values are read from that tool's calls only. |
+| `tool` | text | empty | The tool that writes the appointment, by its whole name (a fragment is refused). The booked values come from its last call, and only if that call succeeded; with none they are not checked, and no other tool is used instead. |
 | `start_keys` | list of text | empty | Names the start time travels under, when the defaults do not fit. |
 | `type_keys` | list of text | empty | Names the appointment type travels under, when the defaults do not fit. |
 | `clinician_keys` | list of text | empty | Names the clinician travels under, when the defaults do not fit. |
