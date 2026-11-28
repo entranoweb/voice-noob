@@ -49,9 +49,10 @@ from synthiq_caller.batch import (
     regrade_chains,
     reread_missing_traces,
     run_batch,
+    runs_matching,
 )
 from synthiq_caller.chain import Chain
-from synthiq_caller.cli_guard import guarded
+from synthiq_caller.cli_guard import NothingToRun, guarded, require_runs
 from synthiq_caller.clips import ClipBank
 from synthiq_caller.compare import (
     compare,
@@ -178,10 +179,8 @@ def _print_grade(index: int, payload: dict[str, Any]) -> None:
 
 
 def report(directory: str, *, details: bool = True, fail_under: float | None = None) -> int:
+    require_runs(directory)
     files = sorted(Path(directory).glob("run-*.json"))
-    if not files and not (Path(directory) / "batch.json").exists():
-        print("no runs found")
-        return 1
     shape = completeness.check(directory)  # raises Unreadable before anything is printed
     if details:
         for index, path in enumerate(files, start=1):
@@ -219,7 +218,7 @@ def validate(args: argparse.Namespace) -> int:
         )
     if not Path(args.scenarios).is_dir():
         print(f"ERROR: {args.scenarios}: not a directory of scenarios; nothing was checked")
-        return 1
+        return 2
     try:
         rows = validate_directory(
             args.scenarios, _bank(args) if args.clips else None, checker, _target(args)
@@ -232,7 +231,7 @@ def validate(args: argparse.Namespace) -> int:
     if not rows:
         # Nothing checked is not a check that passed.
         print(f"ERROR: {args.scenarios}: no scenario or chain files; nothing was checked")
-        return 1
+        return 2
     for row in rows:
         print(row.line())
     findings = validate_bank(_bank(args)) if args.clips else []
@@ -288,6 +287,9 @@ def validate(args: argparse.Namespace) -> int:
 def _scorecard(args: argparse.Namespace) -> int:
     from synthiq_caller import scorecard
 
+    for directory in args.directories:  # every named directory, not just one of them
+        if not any(Path(directory).glob("run-*.json")):
+            raise NothingToRun(f"{directory}: no calls were placed; there is no scorecard")
     card = scorecard.build(
         [Path(d) for d in args.directories],
         faults=scorecard.load_faults(args.faults) if args.faults else None,
@@ -316,6 +318,7 @@ def _gate(
     that never ran, a run file removed or edited) and runs made against different
     versions of one scenario. Exit 2 when a file cannot be read.
     """
+    require_runs(directory)
     root = Path(directory)
     summary = summarise(directory)
     shape = completeness.check(directory)
@@ -587,13 +590,15 @@ TARGET_HELP = (
 
 
 def _require_something(args: argparse.Namespace, scenarios: list[Any], chains: list[Any]) -> None:
-    """Nothing to run is not a run that passed."""
+    """Nothing to run is not a run that passed: exit 2, before any leg is opened."""
     if not scenarios and not chains:
-        raise SystemExit(
+        raise NothingToRun(
             f"{args.scenarios}: no scenario or chain files"
             + (f" matching {args.only}" if args.only else "")
             + "; no call was placed"
         )
+    if getattr(args, "repeats", 1) < 1:
+        raise NothingToRun(f"--repeats {args.repeats} plans no call; no call was placed")
 
 
 def _has_graded(scenarios: dict[str, list[int]], chains: dict[str, list[int]]) -> bool:
@@ -681,9 +686,9 @@ def _batch(args: argparse.Namespace) -> int:
         scenarios = shuffled(scenarios, args.shuffle_seed)
         chains = shuffled(chains, args.shuffle_seed)
         print(f"order: shuffled with seed {args.shuffle_seed} (--shuffle --seed N repeats it)")
+    _require_something(args, scenarios, chains)
     hooks = _hooks(args)
     if args.dry_run:
-        _require_something(args, scenarios, chains)
         from synthiq_caller.plan import dry_run
 
         for line in dry_run(
@@ -719,7 +724,6 @@ def _batch(args: argparse.Namespace) -> int:
         from synthiq_caller.phone_batch import environment, open_phone_batch
 
         phone = open_phone_batch(args, environment(args.env_file), out)
-    _require_something(args, scenarios, chains)
     bank = _bank(args)
     batch_id = manifest.open_for(args, out, args.scenarios, scenarios, chains, bank)
 
@@ -1329,6 +1333,14 @@ def _main(argv: list[str] | None = None) -> int:
         except manifest.MixedScenarios as error:
             print(f"regrade refused: {error}")
             return 2
+        require_runs(args.directory, calls_only=True)
+        profile = _target(args)
+        scenarios, chains = _load_set(args.scenarios, profile, "regrade")
+        if not runs_matching(Path(args.directory), scenarios, chains):
+            raise NothingToRun(
+                f"{args.scenarios}: no scenario or chain file matches any run in "
+                f"{args.directory}; nothing was regraded"
+            )
         # Every file is read before any is rewritten: a corrupt one stops the command here.
         before = completeness.check(args.directory)
         if before.bad:
@@ -1344,8 +1356,6 @@ def _main(argv: list[str] | None = None) -> int:
                     reread_missing_traces(Path(args.directory), reader, every=args.reread_all)
                 )
                 print(f"traces fetched again: {fetched}")
-        profile = _target(args)
-        scenarios, chains = _load_set(args.scenarios, profile, "regrade")
         changed = regrade(Path(args.directory), scenarios)
         changed += regrade_chains(Path(args.directory), chains)
         manifest.record_regrade(
@@ -1363,6 +1373,7 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command == "scorecard":
         return _scorecard(args)
     if args.command == "baseline":
+        require_runs(args.directory)
         shape = completeness.check(args.directory)
         if shape.bad:
             # A baseline of part of a run would make every later compare look like a regression
@@ -1406,6 +1417,7 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"baseline of {len(stored.scenarios)} scenario(s), {len(stored.chains)} chain(s)")
         return 0
     if args.command == "compare":
+        require_runs(args.directory)
         baseline = load_baseline(args.baseline)
         if not Path(args.directory).is_dir():
             print(f"ERROR: {args.directory}: not a directory of runs")
@@ -1468,6 +1480,8 @@ def _main(argv: list[str] | None = None) -> int:
         )
 
     # One scenario goes through the same guards as a batch of them.
+    if args.repeats < 1:
+        raise NothingToRun(f"--repeats {args.repeats} plans no call; no call was placed")
     scenario = load_scenario(args.scenario)
     out = Path(args.out)
     one = [(Path(args.scenario).name, scenario)]
