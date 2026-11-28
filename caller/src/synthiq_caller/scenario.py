@@ -255,10 +255,49 @@ PROVES_LEVELS = {
     "moved": ("moves", "unknown"),
     "cancelled": ("moves", "unknown"),
     "registered": ("registers", "books", "unknown"),
+    # A transfer writes nothing to the system under test.
+    "transferred": ("none", "unknown"),
 }
 WRITE_LEVELS = ("registers", "books", "moves")
 # Not a call transfer: the platform handing the conversation to a sub-agent within the call.
 NOT_A_TRANSFER = ("transfer_to_agent",)
+
+
+def _known_tool_names(
+    data: dict[str, Any], target: dict[str, Any], expect: Expectations
+) -> set[str]:
+    """Whole tool names the scenario and target profile already spell out."""
+    names: set[str] = set()
+    for source in (data.get("tool_outcomes"), target.get("tool_outcomes")):
+        if isinstance(source, dict):
+            names.update(str(k) for k in source)
+    for listed in (target.get("write_tools"), data.get("write_tools")):
+        if isinstance(listed, list):
+            names.update(str(t) for t in listed)
+    if expect.booking.tool:
+        names.add(expect.booking.tool)
+    return names
+
+
+def _fragment_problem(tool: str, known: set[str]) -> str:
+    """Why a tool name is not a whole name, or "" when it can be one.
+
+    A name is matched whole at grading, so a fragment would never match anything. It cannot
+    be known for certain at load which names the agent has; what can be caught is a value
+    that is part of a longer tool name this scenario or profile already gives, or that is
+    not a name at all (spaces, wildcards).
+    """
+    if not tool:
+        return ""
+    if re.search(r"[\s*?\[\](){}|^$\\]", tool):
+        return "is not a tool name (it must be the whole name, with no pattern characters)"
+    longer = sorted(n for n in known if n != tool and tool.casefold() in n.casefold())
+    if longer:
+        return (
+            f"is only part of the tool name {longer[0]!r}: give the whole name of the tool "
+            "that commits the write"
+        )
+    return ""
 
 
 def _pattern(text: str) -> re.Pattern[str]:
@@ -460,7 +499,12 @@ def parse_scenario(
             f"proves {proves!r} needs mutates to be one of {PROVES_LEVELS[proves]}, "
             f"not {mutates!r}: a call of that level cannot produce it"
         )
-    if proves in PROVES_LEVELS:
+    known = _known_tool_names(data, target, expect)
+    for key, tool in (("proves_tool", proves_tool), ("transfer_tool", transfer_tool)):
+        problem = _fragment_problem(tool, known)
+        if problem:
+            raise ScenarioError(f"{key} {tool!r} {problem}")
+    if proves in PROVES_LEVELS and proves != "transferred":
         if not hangup:
             raise ScenarioError(
                 f"proves {proves!r} needs hangup_after: without the scripted end of the call "

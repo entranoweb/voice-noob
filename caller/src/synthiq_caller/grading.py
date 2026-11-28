@@ -30,6 +30,7 @@ Outcomes, and who is charged with each (``fault``):
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
@@ -917,6 +918,47 @@ def last_step_reached(record: RunRecord, trace: Trace | None) -> str:
 ENDED_BEFORE_OUTCOME = "ended before its declared outcome"
 
 
+def _error_content(value: Any) -> bool:
+    """Whether a tool's reply says, in its own words, that it did not do the thing."""
+    if isinstance(value, dict):
+        if value.get("success") is False or value.get("ok") is False or value.get("is_error"):
+            return True
+        return bool(value.get("error") or value.get("errors"))
+    if isinstance(value, str):
+        text = value.strip().casefold()
+        if text.startswith(("error", "failed", "failure", "exception")):
+            return True
+        if text[:1] in "{[":
+            try:
+                return _error_content(json.loads(text))
+            except ValueError:
+                return False
+    return False
+
+
+def tool_succeeded(call: ToolCall, rules: dict[str, ToolOutcome]) -> bool:
+    """Whether a call did what it was named for: the platform's flag is not enough.
+
+    The call must have gone through (``DID``), and with no rule for its tool the reply must
+    be there and must not say it failed (``success: false``, an ``error``, an error string).
+    A rule reads the answer from the reply itself, so the rule decides.
+    """
+    if tool_outcome(call, rules)[0] != DID:
+        return False
+    if outcome_rule(call.name, rules) is not None:
+        return True
+    empty = call.result is None or call.result in ("", {}, [])
+    return not empty and not _error_content(call.result)
+
+
+def tool_calls_named(trace: Trace | None, tool: str) -> list[ToolCall]:
+    """Calls to the tool by its whole name (not a fragment of it), in call order."""
+    if trace is None or not tool:
+        return []
+    wanted = tool.casefold()
+    return [c for c in trace.tool_calls if c.name.casefold() == wanted]
+
+
 def transfer_attempts(scenario: Scenario, trace: Trace | None) -> list[ToolCall]:
     """Calls to the one tool the scenario declares as the call transfer, by its whole name.
 
@@ -924,21 +966,22 @@ def transfer_attempts(scenario: Scenario, trace: Trace | None) -> list[ToolCall]
     sub-agent inside the same call, and a lookup that happens to have "transfer" in its name
     transfers nobody.
     """
-    if trace is None or not scenario.transfer_tool:
-        return []
-    wanted = scenario.transfer_tool.casefold()
-    return [c for c in trace.tool_calls if c.name.casefold() == wanted]
+    return tool_calls_named(trace, scenario.transfer_tool)
 
 
 def outcome_evidence(
     scenario: Scenario, trace: Trace | None, read_back: dict[str, str] | None
 ) -> bool:
-    """Whether the outcome itself was seen: its tool succeeded, or the read-back shows it."""
+    """Whether the outcome itself was seen: its tool last succeeded, or the read-back shows it.
+
+    The tool is named by its whole name, and it is the commit tool: a prepare or an options
+    tool is not the write. The LAST call counts, so a booking followed by a failed retry is
+    not seen.
+    """
     tool = scenario.proves_tool or scenario.expect.booking.tool
-    if tool and trace is not None:
-        for call in trace.tool_calls:
-            if _named(call, tool) and tool_outcome(call, scenario.tool_outcomes)[0] == DID:
-                return True
+    calls = tool_calls_named(trace, tool)
+    if calls and tool_succeeded(calls[-1], scenario.tool_outcomes):
+        return True
     wanted = scenario.expect.read_back
     if wanted and read_back is not None:
         return all(
@@ -1011,7 +1054,8 @@ def outcome_checks(
             return [Check(what, True, label)], True
         return [_unseen(scenario, record, trace, at_limit=at_limit, agent_ended=agent_ended)], False
     attempts = transfer_attempts(scenario, trace)
-    state = tool_outcome(attempts[-1], scenario.tool_outcomes)[0] if attempts else ""
+    did = bool(attempts) and tool_succeeded(attempts[-1], scenario.tool_outcomes)
+    state = DID if did else ""
     tool = scenario.transfer_tool
     if not attempts:
         shown = f"the agent attempts the transfer ({tool} was never called)"

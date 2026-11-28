@@ -6,6 +6,8 @@ scenario there can only be graded on the attempt.
 """
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +123,63 @@ def test_the_time_limit_before_the_outcome_is_a_failure() -> None:
     assert (graded.outcome, graded.fault) == ("failed", ENDED_BEFORE_OUTCOME)
 
 
+COMMIT = {"success": True, "id": "a1"}
+
+
+def booked_with(*calls: ToolCall) -> str:
+    return grade(scenario(), record(END), trace(LOOKUP, *calls)).outcome
+
+
+@pytest.mark.parametrize(
+    "result",
+    [{"success": False}, "Error: slot taken", "", None, {}, {"error": "slot taken"}, "failed"],
+)
+def test_an_ok_flag_alone_is_not_a_booking(result: Any) -> None:
+    call = ToolCall("book_appointment", {"slot": "x"}, result, True)
+    assert booked_with(call) == "ungraded"
+
+
+def test_a_good_booking_then_a_failed_retry_is_not_seen() -> None:
+    retry = ToolCall("book_appointment", {"slot": "y"}, {"success": False}, True)
+    assert booked_with(ToolCall("book_appointment", {}, COMMIT, True), retry) == "ungraded"
+    assert booked_with(retry, ToolCall("book_appointment", {}, COMMIT, True)) == "passed"
+
+
+@pytest.mark.parametrize("other", ["prepare_booking", "get_booking_options", "book_appointment_x"])
+def test_a_tool_whose_name_only_contains_the_name_is_not_the_commit(other: str) -> None:
+    sc = scenario(
+        proves_tool="book", expect={"tools": [{"name": "lookup", "arguments": {"q": "a"}}]}
+    )
+    done = grade(sc, record(END), trace(LOOKUP, ToolCall(other, {}, COMMIT, True)))
+    assert done.outcome == "ungraded"
+
+
+def test_cancel_is_not_proved_by_a_policy_lookup() -> None:
+    sc = scenario(proves="cancelled", mutates="moves", proves_tool="cancel_appointment")
+    policy = ToolCall("get_cancellation_policy", {}, COMMIT, True)
+    assert grade(sc, record(END), trace(LOOKUP, policy)).outcome == "ungraded"
+
+
+def test_a_fragment_of_a_known_tool_name_is_refused_at_load() -> None:
+    names = {"tool_outcomes": {"example_v2_book": {"path": "ok", "success": ["true"]}}}
+    with pytest.raises(ScenarioError, match="only part of the tool name"):
+        scenario(proves_tool="book", **names)
+    with pytest.raises(ScenarioError, match="not a tool name"):
+        scenario(proves_tool="book.*")
+    assert scenario(proves_tool="example_v2_book", **names).proves_tool == "example_v2_book"
+    with pytest.raises(ScenarioError, match="only part of the tool name"):
+        parse_scenario(
+            {
+                "name": "t",
+                "mutates": "none",
+                "proves": "transferred",
+                "transfer_tool": "transfer",
+                "steps": [{"when": "x", "clips": ["a"]}],
+            },
+            {"write_tools": ["transfer_call"]},
+        )
+
+
 def test_a_dropped_line_with_no_known_side_is_not_checked() -> None:
     graded = grade(scenario(), record("line dropped: ConnectionResetError()"), trace(LOOKUP))
     assert graded.outcome == "ungraded"
@@ -192,11 +251,11 @@ def test_a_declared_outcome_needs_the_scripted_end_the_evidence_and_a_known_valu
 
 
 def transfers(**extra: Any) -> Scenario:
+    extra = {"mutates": "none", **extra}
     return scenario(
         proves="transferred",
         proves_tool="",
         transfer_tool="transfer_call",
-        mutates="none",
         agent_may_end=True,
         expect={"tools": [{"name": "transfer_call"}]},
         **extra,
@@ -223,6 +282,19 @@ def test_the_target_profile_can_name_the_transfer_tool() -> None:
         "steps": [{"when": "x", "clips": ["a"]}],
     }
     assert parse_scenario(data, {"transfer_tool": "xfer"}).transfer_tool == "xfer"
+
+
+def test_a_transfer_cannot_be_proved_by_a_scenario_that_books() -> None:
+    with pytest.raises(ScenarioError, match="cannot produce"):
+        transfers(mutates="books")
+    assert transfers(mutates="unknown").proves == "transferred"
+
+
+def test_a_failed_transfer_then_a_successful_retry_passes_on_the_phone_leg() -> None:
+    graded = grade(transfers(), record(AGENT_ENDED, leg="phone"), trace(FAILED_TRANSFER, TRANSFER))
+    assert graded.outcome == "passed"
+    empty = ToolCall("transfer_call", {}, "", True)
+    assert grade(transfers(), record(AGENT_ENDED, leg="phone"), trace(empty)).outcome == "failed"
 
 
 def test_a_transfer_on_the_direct_leg_is_graded_on_the_attempt_only() -> None:
@@ -260,8 +332,12 @@ def test_a_phone_transfer_is_not_seen_without_the_agent_ending_the_call() -> Non
     assert grade(transfers(), record(AGENT_ENDED, leg=""), trace(TRANSFER)).outcome == "ungraded"
 
 
-def test_the_elevenlabs_handoff_stays_in_the_trace_without_being_evidence() -> None:
+def test_elevenlabs_reader_shows_exactly_what_it_shows_on_main() -> None:
+    """The sub-agent hand-off stays hidden from generic expectations and the write watch."""
     from synthiq_caller.traces.elevenlabs import parse_conversation
+
+    def call(name: str) -> dict[str, Any]:
+        return {"tool_name": name, "params_as_json": "{}"}
 
     conversation = {
         "conversation_id": "c1",
@@ -269,12 +345,16 @@ def test_the_elevenlabs_handoff_stays_in_the_trace_without_being_evidence() -> N
             {
                 "role": "agent",
                 "message": "Putting you through.",
-                "tool_calls": [{"tool_name": "transfer_to_agent", "params_as_json": "{}"}],
-                "tool_results": [{"tool_name": "transfer_to_agent", "result_value": "{}"}],
+                "tool_calls": [call("transfer_to_agent"), call("transfer_to_number")],
+                "tool_results": [
+                    {"tool_name": "transfer_to_agent", "result_value": "{}"},
+                    {"tool_name": "transfer_to_number", "result_value": "{}"},
+                ],
             }
         ],
     }
-    assert [c.name for c in parse_conversation(conversation).tool_calls] == ["transfer_to_agent"]
+    seen = [c.name for c in parse_conversation(conversation).tool_calls]
+    assert seen == ["transfer_to_number"]
 
 
 # --- the leg is kept in the stored run so that regrade knows it --------------------------
@@ -301,6 +381,7 @@ def test_regrade_reads_the_leg_from_the_stored_run(tmp_path: Path) -> None:
 
 
 def write_dir(tmp_path: Path, **extra: Any) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     data = {
         "name": "a call",
         "mutates": "none",
@@ -340,3 +421,30 @@ def test_validate_reports_none_on_a_scenario_that_writes(
     write_dir(tmp_path, mutates="books", proves="none")
     assert main(["validate", str(tmp_path)]) != 0
     assert "proves 'none'" in capsys.readouterr().out
+
+
+ENTRY = "import sys; from synthiq_caller.cli import main; sys.exit(main(sys.argv[1:]))"
+
+
+def run_validate(
+    tmp_path: Path, *, strict: bool = False, **extra: Any
+) -> "subprocess.CompletedProcess[str]":
+    write_dir(tmp_path, **extra)
+    argv = [sys.executable, "-c", ENTRY, "validate", str(tmp_path)]
+    return subprocess.run(
+        [*argv, *(["--strict"] if strict else [])], capture_output=True, text=True, check=False
+    )
+
+
+def test_validate_exit_codes_are_the_real_process_codes(tmp_path: Path) -> None:
+    """The process exit status itself, not a pipe's."""
+    assert run_validate(tmp_path / "a").returncode == 0  # no proves: a warning only
+    no_proves = run_validate(tmp_path / "b", strict=True)
+    assert no_proves.returncode == 1 and "no `proves`" in no_proves.stdout
+    for strict in (False, True):
+        bad = run_validate(tmp_path / f"c{strict}", strict=strict, mutates="books", proves="none")
+        assert bad.returncode == 1 and "proves 'none'" in bad.stdout
+    books = run_validate(
+        tmp_path / "d", mutates="books", proves="transferred", transfer_tool="transfer_call"
+    )
+    assert books.returncode == 1 and "cannot produce" in books.stdout

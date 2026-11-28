@@ -49,8 +49,7 @@ def test_a_lookup_that_answers_only_success_still_says_not_found() -> None:
     """The stored result body is ``{"success": true}``; the answer is in the variables it set."""
     trace = parse_conversation(stored_lookup())
 
-    # The platform's hand-over is kept: a transfer scenario is graded on the attempt.
-    assert [c.name for c in trace.tool_calls] == [LOOKUP, "transfer_to_agent", "transfer_to_agent"]
+    assert [c.name for c in trace.tool_calls] == [LOOKUP]
     call = trace.tool_calls[0]
     assert call.arguments == {"fullName": "Mark Marshall", "intent": "mri"}
     assert call.result == {"success": True}
