@@ -260,6 +260,11 @@ counted as a pass.
 error (exit 2) that names the flag, never a rate of 9500 per cent.
 `batch --fail-under` is the one exception: it takes a percent, as step 7 says.
 
+**Nothing to run is exit 2.** A `--only` filter, a scenario directory, a `--repeats 0`, a
+`regrade --scenarios` set that matches no stored run, or a runs directory with no runs makes
+the command stop with an `ERROR:` line and exit 2, before any call or leg is opened. It is
+neither a pass (0) nor a gate result (1).
+
 ### Step 8. `gate`: is the claim met?
 
 ```

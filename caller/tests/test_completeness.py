@@ -79,7 +79,17 @@ def baseline_of(directory: Path, tmp_path: Path) -> Path:
 # --- A: compare --fail-on any over nothing -------------------------------------------------
 
 
-@pytest.mark.parametrize("shape", ["empty", "batch-json-only"])
+def test_compare_of_a_directory_with_nothing_in_it_could_not_run(tmp_path: Path) -> None:
+    stored = baseline_of(planned(tmp_path / "good", ["passed"] * 4), tmp_path)
+    nothing = tmp_path / "nothing"
+    nothing.mkdir()
+    for mode in ("any", "beyond-noise", "never"):  # "never" does not make nothing a result
+        assert (
+            cli.main(["compare", str(nothing), "--baseline", str(stored), "--fail-on", mode]) == 2
+        )
+
+
+@pytest.mark.parametrize("shape", ["batch-json-only"])
 def test_compare_fails_on_any_when_nothing_of_the_baseline_ran(tmp_path: Path, shape: str) -> None:
     good = planned(tmp_path / "good", ["passed"] * 4)
     stored = baseline_of(good, tmp_path)
@@ -276,27 +286,31 @@ def test_validate_of_an_empty_or_missing_directory_is_not_a_pass(
     tmp_path: Path, strict: list[str]
 ) -> None:
     (tmp_path / "empty").mkdir()
-    assert cli.main(["validate", str(tmp_path / "empty"), *strict]) == 1
-    assert cli.main(["validate", str(tmp_path / "missing"), *strict]) == 1
+    assert cli.main(["validate", str(tmp_path / "empty"), *strict]) == 2
+    assert cli.main(["validate", str(tmp_path / "missing"), *strict]) == 2
 
 
-def test_batch_of_nothing_stops_and_places_no_call(tmp_path: Path) -> None:
+def test_batch_of_nothing_stops_and_places_no_call(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     (tmp_path / "empty").mkdir()
     (tmp_path / "agent.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(SystemExit, match="no scenario or chain files"):
-        cli.main(
-            [
-                "batch",
-                str(tmp_path / "empty"),
-                "--leg",
-                "fake",
-                "--fake-agent",
-                str(tmp_path / "agent.json"),
-                "--clips",
-                str(write_clips(tmp_path / "bank")),
-            ]
-            + ["--out", str(tmp_path / "out")]
-        )
+    code = cli.main(
+        [
+            "batch",
+            str(tmp_path / "empty"),
+            "--leg",
+            "fake",
+            "--fake-agent",
+            str(tmp_path / "agent.json"),
+            "--clips",
+            str(write_clips(tmp_path / "bank")),
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert code == 2  # could not run: neither a pass (0) nor a gate result (1)
+    assert "ERROR:" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 
 

@@ -891,6 +891,23 @@ async def reread_missing_traces(out: Path, reader: TraceReader, *, every: bool =
     return fetched
 
 
+def runs_matching(
+    out: Path, scenarios: list[tuple[str, Scenario]], chains: list[tuple[str, Chain]]
+) -> int:
+    """How many stored runs belong to one of these scenario or chain files."""
+    files = {file for file, _ in scenarios}
+    chain_files = {file for file, _ in chains}
+    found = 0
+    for path in sorted(out.glob("run-*.json")):
+        payload = read_run(path)
+        link = payload.get("chain")
+        if link:
+            found += link.get("file") in chain_files
+        else:
+            found += payload.get("scenario_file", "") in files
+    return found
+
+
 def regrade(out: Path, scenarios: list[tuple[str, Scenario]]) -> int:
     """Grade stored runs again against the scenarios as they are now. Places no calls.
 

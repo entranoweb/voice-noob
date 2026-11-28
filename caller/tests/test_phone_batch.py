@@ -518,6 +518,10 @@ async def test_a_number_not_on_the_list_is_never_sent_to_the_carrier() -> None:
 def batch_arguments(tmp_path: Path, bank: ClipBank, *extra: str) -> list[str]:
     scenarios = tmp_path / "scenarios"
     scenarios.mkdir(exist_ok=True)
+    # Something to select: an empty selection stops (exit 2) before the numbers are looked at.
+    (scenarios / "x.json").write_text(
+        json.dumps({"name": "x", "steps": [{"when": "help", "clips": ["opener.wav"]}]})
+    )
     return [
         "batch",
         str(scenarios),
