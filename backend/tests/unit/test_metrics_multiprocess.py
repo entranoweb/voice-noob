@@ -95,6 +95,29 @@ def test_two_processes_sum_counters(multiproc_dir: Path, workers: _Workers) -> N
     assert _total(samples, "synthiq_calls_refused_total") == 3
 
 
+def test_metrics_route_reports_the_sum_across_workers(
+    multiproc_dir: Path, workers: _Workers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the real route: auth, content type and the summed count."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    workers.start(initiated=3, completed=0, refused=1)
+    workers.start(initiated=4, completed=0, refused=2)
+    monkeypatch.setattr(metrics.settings, "METRICS_TOKEN", "scrape-secret")
+    monkeypatch.setattr(metrics.settings, "ENABLE_PROMETHEUS_METRICS", True)
+    app = FastAPI()
+    app.include_router(metrics.get_metrics_router())
+
+    response = TestClient(app).get("/metrics", headers={"Authorization": "Bearer scrape-secret"})
+
+    assert response.status_code == 200
+    assert "text/plain" in response.headers["content-type"]
+    samples = _samples(response.content)
+    assert _total(samples, "synthiq_calls_initiated_total") == 7
+    assert _total(samples, "synthiq_calls_refused_total") == 3
+
+
 def test_active_calls_gauge_sums_live_workers_and_drops_dead_ones(
     multiproc_dir: Path, workers: _Workers
 ) -> None:

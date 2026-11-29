@@ -91,7 +91,7 @@ services:
     # an earlier run would be summed into this one. gunicorn also empties it at
     # start. uid/gid are the app user's (backend/Dockerfile).
     tmpfs:
-      - /tmp/prometheus-multiproc:uid=10001,gid=10001,mode=0755
+      - /tmp/prometheus-multiproc:uid=10001,gid=10001,mode=0755,size=64m
     environment:
       # Makes /metrics add up all gunicorn workers instead of showing one.
       PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus-multiproc
