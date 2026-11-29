@@ -460,6 +460,11 @@ class CalendlyTools:
         """The event's invitees, or None when they could not be read."""
         response = await self.client.get(f"/scheduled_events/{safe_event_uuid}/invitees")
         if response.status_code != HTTPStatus.OK:
+            logger.warning(
+                "tool_upstream_non_success",
+                service="scheduling system",
+                status_code=response.status_code,
+            )
             return None
         return list(response.json().get("collection", []))
 
@@ -477,7 +482,13 @@ class CalendlyTools:
         if response.status_code == HTTPStatus.NOT_FOUND:
             return None, [], _not_found()
         if response.status_code != HTTPStatus.OK:
-            return None, [], _check_failed()
+            return (
+                None,
+                [],
+                upstream_failure(
+                    "scheduling system", response.status_code, message=CHECK_FAILED_TEXT
+                ),
+            )
         invitees = await self._invitees(safe_event_uuid)
         if invitees is None:
             return None, [], _check_failed()
@@ -526,7 +537,7 @@ class CalendlyTools:
             log_exception(logger, "calendly_get_event_error", e)
             return tool_failure(e, "scheduling system")
 
-    async def cancel_event(
+    async def cancel_event(  # noqa: PLR0911
         self,
         event_uuid: str,
         reason: str | None = None,

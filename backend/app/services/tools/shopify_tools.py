@@ -344,7 +344,7 @@ class ShopifyTools:
             log_exception(logger, "shopify_search_orders_error", e)
             return tool_failure(e, "store system")
 
-    async def get_order(  # noqa: PLR0911
+    async def get_order(  # noqa: PLR0911, PLR0912
         self, order_id: str, *, call_context: CallContext | None = None
     ) -> dict[str, Any]:
         """Get one of the caller's own orders; anyone else's is "not found"."""
