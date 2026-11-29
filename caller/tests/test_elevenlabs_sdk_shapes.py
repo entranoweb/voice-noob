@@ -16,6 +16,7 @@ https://github.com/elevenlabs/elevenlabs-python/tree/main/src/elevenlabs/types
 import json
 from typing import Any
 
+from synthiq_caller import grading
 from synthiq_caller.traces import elevenlabs
 
 STEPS: list[dict[str, Any]] = [
@@ -121,3 +122,44 @@ def test_a_plain_tool_result_with_only_a_structured_result_is_read() -> None:
     trace = elevenlabs.parse_conversation(conversation(turn(False, [result])))
     assert [c.name for c in trace.tool_calls] == ["lookup_slot"]
     assert trace.tool_calls[0].result == {"status": "success", "slots": 1}
+
+
+def plain_result(**fields: Any) -> dict[str, Any]:
+    base = {"type": "client", "request_id": "p1", "tool_name": "transfer_call", "is_error": False}
+    return {**base, **fields}
+
+
+def test_an_error_string_in_result_value_is_not_replaced_by_a_structured_success() -> None:
+    """The graded result stays ``result_value``; ``result`` must not turn a failure into success."""
+    result = plain_result(
+        result_value="Error: transfer failed", result={"status": "success"}, is_error=False
+    )
+    trace = elevenlabs.parse_conversation(conversation(turn(False, [result])))
+    call = trace.tool_calls[0]
+    assert call.result == "Error: transfer failed"
+    assert grading.tool_succeeded(call, {}) is False
+
+
+def test_reply_text_in_result_value_survives_a_structured_result() -> None:
+    result = plain_result(
+        tool_name="register_patient",
+        result_value="DUPLICATE_FOUND: patient exists",
+        result={"status": "success"},
+    )
+    trace = elevenlabs.parse_conversation(conversation(turn(False, [result])))
+    assert trace.tool_calls[0].result == "DUPLICATE_FOUND: patient exists"
+    fault = grading.fixture_fault(trace, {"register_patient": ("DUPLICATE_FOUND",)})
+    assert "DUPLICATE_FOUND" in fault
+
+
+def test_steps_only_in_result_are_walked_when_result_value_is_an_object_without_steps() -> None:
+    result = workflow_result(result_value='{"routed": true}', result={"steps": STEPS})
+    trace = elevenlabs.parse_conversation(conversation(turn(True, [result])))
+    assert trace.step_path == ["node-a", "node-b"]
+    assert [c.name for c in trace.tool_calls] == ["lookup_slot"]
+
+
+def test_steps_only_in_result_are_walked_when_result_value_is_text() -> None:
+    result = workflow_result(result_value="Error: routing failed", result={"steps": STEPS})
+    trace = elevenlabs.parse_conversation(conversation(turn(True, [result])))
+    assert [c.name for c in trace.tool_calls] == ["lookup_slot"]

@@ -48,13 +48,22 @@ def _value(result: dict[str, Any]) -> Any:
 
     The SDK's workflow and system results carry both: ``result_value`` is a required string and
     ``result`` an optional object (workflow: ``{"steps": [...]}``). Recorded conversations have
-    only ``result_value``. A value that is not an object yields to ``result`` when that is one.
+    only ``result_value``. A non-empty ``result_value`` is always the graded result, even when it
+    is an error string and ``result`` says success; ``result`` stands in only when
+    ``result_value`` is missing or empty.
     """
     value = _as_object(result.get("result_value"))
-    structured = _as_object(result.get("result"))
-    if not isinstance(value, dict) and isinstance(structured, dict):
-        return structured
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return _as_object(result.get("result"))
     return value
+
+
+def _steps(result: dict[str, Any], value: Any) -> Any:
+    """Workflow steps: from the graded value when it has them, else the structured ``result``."""
+    for source in (value, _as_object(result.get("result"))):
+        if isinstance(source, dict) and isinstance(source.get("steps"), list):
+            return source["steps"]
+    return None
 
 
 def _is_platform(name: str) -> bool:
@@ -134,8 +143,8 @@ def parse_conversation(conversation: dict[str, Any], call_ref: str = "") -> Trac
         }
         for result in turn.get("tool_results") or []:
             value = _value(result)
-            steps = value.get("steps") if isinstance(value, dict) else None
-            if isinstance(steps, list):
+            steps = _steps(result, value)
+            if steps is not None:
                 _walk_steps(trace, steps, at)
                 continue
             name = str(result.get("tool_name") or "")
