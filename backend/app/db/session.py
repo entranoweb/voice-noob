@@ -1,7 +1,7 @@
 """Database session management with async SQLAlchemy."""
 
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -47,3 +47,17 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             raise
         finally:
             await session.close()
+
+
+# A way to open a short-lived session: ``async with scope() as db:``. Long-lived
+# handlers (a media stream lasts minutes) take one of these instead of a
+# request-scoped session, because a session that has run a statement holds its
+# pooled connection until it commits or closes, and a call that holds one for
+# its whole length takes a connection from every other request for that long.
+DbScope = Callable[[], AsyncSession]
+
+
+def get_db_scope() -> DbScope:
+    """Dependency for handlers that must not hold a connection for their lifetime."""
+    # Looked up at each use, so a replaced ``AsyncSessionLocal`` is honoured.
+    return lambda: AsyncSessionLocal()  # noqa: PLW0108

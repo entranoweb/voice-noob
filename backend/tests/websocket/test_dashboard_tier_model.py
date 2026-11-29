@@ -21,9 +21,9 @@ from app.models.agent import Agent
 from app.services import gpt_realtime
 from tests.websocket.asgi_ws import ASGIWebSocketClient
 from tests.websocket.test_browser_socket_auth import (
-    _access_token,
     _dashboard_path,
     _dashboard_query,
+    _ticket,
     env,  # noqa: F401
 )
 
@@ -42,6 +42,9 @@ class _RefusingConnect:
 @pytest.fixture
 def connected_models(monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]) -> list[str]:  # noqa: F811
     models: list[str] = []
+    # These tests count connect calls; the refusal is a ConnectionError, which
+    # the handshake retry would otherwise try again.
+    monkeypatch.setattr("app.core.config.settings.REALTIME_CONNECT_RETRY_BUDGET_S", 0.0)
 
     def connect(*, model: str, **_: Any) -> _RefusingConnect:
         models.append(model)
@@ -77,7 +80,7 @@ async def test_the_dashboard_session_connects_with_the_agents_tier_model(
     async with ASGIWebSocketClient(
         app,
         _dashboard_path(env),
-        query_string=_dashboard_query(env, _access_token(env["owner"].id)),
+        query_string=_dashboard_query(env, await _ticket(env, env["owner"].id)),
     ) as ws:
         assert ws.accepted
         for _ in range(300):

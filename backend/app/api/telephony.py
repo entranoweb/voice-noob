@@ -9,6 +9,7 @@ This module provides:
 """
 
 import asyncio
+import contextlib
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -17,7 +18,7 @@ from urllib.parse import quote
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,7 +28,7 @@ from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.config import settings
 from app.core.limiter import limiter
-from app.core.log_redaction import redact_phone
+from app.core.log_redaction import log_exception, redact_phone
 from app.core.ownership import parse_uuid
 from app.core.public_url import public_base_url, public_ws_base_url
 from app.core.stream_token import mint_stream_token
@@ -57,10 +58,15 @@ from app.models.phone_number import PhoneNumber as PhoneNumberRecord
 from app.models.phone_number import PhoneNumberStatus
 from app.models.privacy_settings import PrivacySettings
 from app.models.workspace import AgentWorkspace
+from app.monitoring.metrics import record_call_refused
+from app.services.call_admission import BUSY_DOCUMENT, webhook_at_capacity
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
 from app.services.telephony.telnyx_service import TelnyxService
-from app.services.telephony.twilio_service import TwilioService
+from app.services.telephony.twilio_service import (
+    TwilioService,
+    TwilioTimeoutError,
+)
 
 if TYPE_CHECKING:
     from app.models.contact import Contact
@@ -86,6 +92,8 @@ class PhoneNumberResponse(BaseModel):
     provider: str
     capabilities: dict[str, bool] | None = None
     assigned_agent_id: str | None = None
+    webhook_configured: bool = True
+    webhook_warning: str | None = None
 
 
 class SearchPhoneNumbersRequest(BaseModel):
@@ -128,6 +136,15 @@ class CallResponse(BaseModel):
 # =============================================================================
 # Helper Functions
 # =============================================================================
+
+
+async def twilio_timeout_handler(_request: Request, exc: Exception) -> JSONResponse:
+    """Tell the caller a Twilio request timed out, and whether it may still have happened."""
+    assert isinstance(exc, TwilioTimeoutError)
+    return JSONResponse(
+        status_code=504,
+        content={"detail": str(exc), "ambiguous": exc.ambiguous},
+    )
 
 
 async def get_twilio_service(
@@ -647,21 +664,31 @@ async def _configure_webhook_for_provider(
     number_id: str,
     provider: str,
     log: structlog.stdlib.BoundLogger,
-) -> None:
-    """Configure webhook for a purchased phone number."""
+) -> bool:
+    """Configure webhook for a purchased phone number.
+
+    Returns False when configuring was attempted and did not succeed. It never
+    raises for a Twilio timeout: the number is already bought, and failing the
+    request would invite the user to buy a second one.
+    """
     public_url = settings.PUBLIC_URL
     if not public_url or not number_id:
-        return
+        return True
 
     voice_url = f"{public_url}/webhooks/{provider}/voice"
-    webhook_success = await service.configure_phone_number_webhook(
-        phone_number_id=number_id,
-        voice_url=voice_url,
-    )
+    try:
+        webhook_success = await service.configure_phone_number_webhook(
+            phone_number_id=number_id,
+            voice_url=voice_url,
+        )
+    except TwilioTimeoutError:
+        log.warning("webhook_config_timed_out", provider=provider, phone_number_id=number_id)
+        return False
     if webhook_success:
         log.info("webhook_configured", provider=provider, voice_url=voice_url)
     else:
         log.warning("webhook_config_failed", provider=provider, phone_number_id=number_id)
+    return bool(webhook_success)
 
 
 @router.post("/phone-numbers/purchase", response_model=PhoneNumberResponse)
@@ -697,6 +724,7 @@ async def purchase_phone_number(
         raise HTTPException(status_code=400, detail="Invalid workspace_id format") from e
 
     number: PhoneNumber
+    webhook_ok = True
 
     # Get public URL for webhook configuration
     if not settings.PUBLIC_URL:
@@ -710,7 +738,7 @@ async def purchase_phone_number(
                 detail="Twilio credentials not configured. Please add them in Settings.",
             )
         number = await twilio_service.purchase_phone_number(purchase_request.phone_number)
-        await _configure_webhook_for_provider(twilio_service, number.id, "twilio", log)
+        webhook_ok = await _configure_webhook_for_provider(twilio_service, number.id, "twilio", log)
 
     elif purchase_request.provider == "telnyx":
         telnyx_service = await get_telnyx_service(current_user.id, db, workspace_id=workspace_uuid)
@@ -720,7 +748,7 @@ async def purchase_phone_number(
                 detail="Telnyx credentials not configured. Please add them in Settings.",
             )
         number = await telnyx_service.purchase_phone_number(purchase_request.phone_number)
-        await _configure_webhook_for_provider(telnyx_service, number.id, "telnyx", log)
+        webhook_ok = await _configure_webhook_for_provider(telnyx_service, number.id, "telnyx", log)
 
     else:
         raise HTTPException(status_code=400, detail="Invalid provider. Use 'twilio' or 'telnyx'.")
@@ -731,6 +759,11 @@ async def purchase_phone_number(
         friendly_name=number.friendly_name,
         provider=number.provider,
         capabilities=number.capabilities,
+        webhook_configured=webhook_ok,
+        webhook_warning=None
+        if webhook_ok
+        else "The number was purchased, but its webhook could not be configured. "
+        "Do not buy it again: configure the webhook for this number instead.",
     )
 
 
@@ -1185,15 +1218,25 @@ async def finish_call_from_stream(
     if not await _finish_call(db, call_record, status, duration_seconds):
         return False
     await db.commit()
-    await update_campaign_contact_from_call(
-        call_record=call_record,
-        call_status=call_record.status,
-        duration_seconds=call_record.duration_seconds or 0,
-        db=db,
-    )
-    await db.commit()
-    if call_record.status == CallStatus.COMPLETED.value:
-        task = asyncio.create_task(trigger_qa_evaluation(call_record.id), name="call_qa")
+    call_id = call_record.id
+    completed = call_record.status == CallStatus.COMPLETED.value
+    # The row is already terminal, so nothing will run this again: a campaign
+    # update that raises must not take the QA evaluation down with it, and must
+    # not vanish. It is logged with the call's id and QA still runs.
+    try:
+        await update_campaign_contact_from_call(
+            call_record=call_record,
+            call_status=call_record.status,
+            duration_seconds=call_record.duration_seconds or 0,
+            db=db,
+        )
+        await db.commit()
+    except Exception:
+        log_exception(logger, "campaign_update_after_stream_end_failed", None, call_id=str(call_id))
+        with contextlib.suppress(Exception):
+            await db.rollback()
+    if completed:
+        task = asyncio.create_task(trigger_qa_evaluation(call_id), name="call_qa")
         _qa_tasks.add(task)
         task.add_done_callback(_qa_tasks.discard)
     return True
@@ -1331,6 +1374,13 @@ async def twilio_voice_webhook(
     if existing_age is not None:
         log.warning("answer_webhook_for_existing_call", call_sid=call_sid)
         return _refuse_answer(existing_age)
+
+    # At the cap: say so and hang up, before any row is written, so a refused
+    # call never looks like a conversation.
+    if await webhook_at_capacity():
+        record_call_refused("twilio", "webhook")
+        log.warning("call_refused_at_capacity", stage="webhook", call_sid=call_sid)
+        return await _answer_response(request, BUSY_DOCUMENT)
 
     # Get workspace for the agent
     agent_workspace_id = await get_agent_workspace_id(agent.id, db)
@@ -1574,6 +1624,13 @@ async def telnyx_voice_webhook(
     if existing_age is not None:
         log.warning("answer_webhook_for_existing_call", call_control_id=event.call_id)
         return _refuse_answer(existing_age)
+
+    # At the cap: say so and hang up, before any row is written, so a refused
+    # call never looks like a conversation.
+    if await webhook_at_capacity():
+        record_call_refused("telnyx", "webhook")
+        log.warning("call_refused_at_capacity", stage="webhook", call_control_id=event.call_id)
+        return await _answer_response(request, BUSY_DOCUMENT)
 
     # Get workspace for the agent
     agent_workspace_id = await get_agent_workspace_id(agent.id, db)

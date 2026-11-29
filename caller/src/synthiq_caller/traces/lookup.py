@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
@@ -27,6 +28,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from synthiq_caller.backoff import RetryPolicy, Sleep, send_with_backoff
 from synthiq_caller.numbers import same_number
 from synthiq_caller.regions import GLOBAL_API
 from synthiq_caller.traces.base import Trace, TraceReader
@@ -106,7 +108,13 @@ class ElevenLabsNumberTimeFinder:
         api: str = ELEVENLABS_API,
         client: httpx.AsyncClient | None = None,
         claimed: Iterable[str] = (),
+        policy: RetryPolicy = RetryPolicy(),  # noqa: B008 - frozen
+        sleep: Sleep = asyncio.sleep,
+        jitter: Callable[[], float] = random.random,
     ) -> None:
+        self._policy = policy
+        self._sleep = sleep
+        self._jitter = jitter
         self._key = api_key
         self._agent_id = agent_id
         self._window_s = window_s
@@ -120,8 +128,15 @@ class ElevenLabsNumberTimeFinder:
         self._claimed.update(c for c in conversation_ids if c)
 
     async def _get(self, client: httpx.AsyncClient, path: str, **params: Any) -> dict[str, Any]:
-        response = await client.get(
-            f"{self._api}{path}", params=params or None, headers={"xi-api-key": self._key}
+        # 429 and 5xx: Retry-After, else backoff, bounded. A give-up raises the status error,
+        # which is not TraceNotFound: the lookup could not run, it did not find nothing.
+        response = await send_with_backoff(
+            lambda: client.get(
+                f"{self._api}{path}", params=params or None, headers={"xi-api-key": self._key}
+            ),
+            policy=self._policy,
+            sleep=self._sleep,
+            jitter=self._jitter,
         )
         response.raise_for_status()
         body: dict[str, Any] = response.json()

@@ -103,7 +103,12 @@ def pre_fork(server, worker):
 
 
 def post_fork(server, worker):
-    """Called just after a worker has been forked."""
+    """Called just after a worker has been forked.
+
+    Tells the app how many workers there are (gunicorn's own resolved number,
+    including the default), which the admission cap multiplies by.
+    """
+    os.environ["WEB_CONCURRENCY"] = str(server.num_workers)
 
 
 def post_worker_init(worker):

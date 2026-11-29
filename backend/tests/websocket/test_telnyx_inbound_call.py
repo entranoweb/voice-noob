@@ -44,7 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import settings
 from app.core.stream_token import STREAM_TOKEN_REJECTED, mint_stream_token
 from app.db.redis import get_redis
-from app.db.session import get_db
+from app.db.session import get_db, get_db_scope
 from app.main import app
 from app.models.agent import Agent
 from app.models.call_record import CallRecord, CallStatus
@@ -116,6 +116,13 @@ class _FakeRealtimeSession:
     # How many sessions were opened. A refused connection must open none: a
     # realtime session is the paid, tool-bearing thing the token protects.
     opened: ClassVar[int] = 0
+
+    # What the bridge reads off the real session for its logs and metrics.
+    openai_session_id: str | None = None
+    agent_config: ClassVar[dict[str, Any]] = {"pricing_tier": "premium"}
+
+    def note_session_created(self, event: Any) -> None:
+        self.openai_session_id = getattr(getattr(event, "session", None), "id", None)
 
     def __init__(self, **_: Any) -> None:
         type(self).opened += 1
@@ -241,6 +248,7 @@ async def inbound_call_env(test_engine: Any, monkeypatch: pytest.MonkeyPatch) ->
         return redis
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_scope] = lambda: session_maker
     app.dependency_overrides[get_redis] = override_get_redis
 
     try:

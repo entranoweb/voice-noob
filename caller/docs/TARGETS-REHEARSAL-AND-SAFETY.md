@@ -91,6 +91,13 @@ Anything that uploads or displays runs must show that mark.
   that was placed and could not be graded counts against.
 - The gate is refused, whatever the numbers, when more than `--max-unjudged` of what was
   attempted went unjudged (void, ungraded, ungradeable, unscripted, not run). Calls never reached are left out of the count and named, not judged. The default is 10%.
+- Not met (exit 1) when fewer than `--min-reached` of the placed calls were reached
+  (connected, and the agent spoke). Default 80% for `gate` and `--fail-under`, 100% for
+  `acceptance`. Not-reached calls are in no graded count, so without this a batch that was
+  mostly dead air could meet a pass rate on the few that were answered.
+- A call the rig could not place (no public address, a number it may not dial, no
+  credentials, the carrier refusing the request) is "could not run", exit 2, whatever the
+  share: it is not a line that rang out, and it is never left out of a count quietly.
 - A rehearsal never meets a gate.
 
 ## Commands the rig runs

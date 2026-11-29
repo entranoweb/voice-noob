@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from synthiq_caller.completeness import Completeness, read_object, read_runs
-from synthiq_caller.grading import NOT_REACHED, UNSCRIPTED
+from synthiq_caller.grading import NOT_REACHED, RIG_CONNECT_FAILED, UNSCRIPTED
 from synthiq_caller.mutation_watch import describe as describe_writes
 from synthiq_caller.mutation_watch import tally as tally_writes
 from synthiq_caller.stats import describe, gate, wilson_interval
@@ -67,9 +67,27 @@ class Unscripted:
 
 
 # The share of attempted calls that may not be reached before every summary says so loudly.
-# It warns; it does not fail the gate: a call that never connected says nothing against the
-# agent, but a batch that mostly did not connect says little for it either.
 NOT_REACHED_WARN = 0.2
+# The least share of placed calls that must be reached (connected, the agent spoke) for a gate
+# to be met. A not-reached call is in no graded count, so without this a batch that was mostly
+# dead air could meet a pass rate on the few calls that were answered. ``gate`` and
+# ``--fail-under`` default to the complement of the warning share above; ``acceptance``, which
+# makes a claim about every call placed, defaults to all of them.
+DEFAULT_MIN_REACHED = 1 - NOT_REACHED_WARN
+ACCEPTANCE_MIN_REACHED = 1.0
+# Float slack for "8 of 10 is exactly 0.8".
+_SHARE_SLACK = 1e-9
+
+
+def reached_short(reached: int, placed: int, min_reached: float) -> str:
+    """Why too few calls were reached, or "" when enough were (also when nothing was placed)."""
+    if placed <= 0 or reached / placed >= min_reached - _SHARE_SLACK:
+        return ""
+    return (
+        f"only {reached} of {placed} calls were reached ({reached / placed:.0%}), fewer than "
+        f"the {min_reached:.0%} required (--min-reached): the rest never connected or the "
+        "agent never spoke, so the pass rate describes the minority that were answered"
+    )
 
 
 @dataclass
@@ -88,6 +106,9 @@ class Summary:
     not_reached_calls: list[Excluded] = field(default_factory=list)
     # name -> calls of that scenario that were not reached.
     not_reached_by_scenario: dict[str, int] = field(default_factory=dict)
+    # Calls the rig could not place or connect (void, cause "rig could not place the call").
+    # Not "the line rang and nobody spoke": a gate cannot run over these (exit 2).
+    rig_failed: int = 0
     # The agent asked something the scenario has no answer to: never a pass, never a re-run.
     unscripted: int = 0
     unscripted_calls: list[Unscripted] = field(default_factory=list)
@@ -180,8 +201,22 @@ def ungraded_reason(payload: dict[str, Any]) -> str:
     return "nothing to check, or the system was not read back"
 
 
+def rig_failed_line(rig_failed: int, placed: int) -> str:
+    return (
+        f"could not run: the rig could not place {rig_failed} of {placed} call(s) (no public "
+        "address, a number it may not dial, no credentials, or the carrier refused the request). "
+        "That is not a call that rang out; no gate is judged over it (exit 2). Fix the rig and "
+        "run those calls again."
+    )
+
+
 def fail_under_exit(
-    summary: Summary, fail_under: float | None, completeness: Completeness | None = None
+    summary: Summary,
+    fail_under: float | None,
+    completeness: Completeness | None = None,
+    min_reached: float = DEFAULT_MIN_REACHED,
+    max_unjudged: float = 0.1,
+    allow_held_back: bool = False,
 ) -> tuple[int, str]:
     """An exit code for a pipeline: 1 when the pass rate is under ``fail_under`` percent.
 
@@ -194,6 +229,8 @@ def fail_under_exit(
     """
     if fail_under is None:
         return 0, ""
+    if summary.rig_failed:
+        return 2, rig_failed_line(summary.rig_failed, summary.runs)
     if completeness is not None and completeness.bad:
         return 1, (
             f"threshold: NOT met: the directory is {completeness.status.upper()}; the calls "
@@ -204,6 +241,17 @@ def fail_under_exit(
             f"threshold: NOT met: {summary.rehearsals} call(s) are rehearsals against a "
             "scripted stand-in, not an agent"
         )
+    short = reached_short(summary.reached, summary.runs, min_reached)
+    if short:
+        return 1, f"threshold: NOT met: {short}"
+    counted_now = summary.runs - summary.void - summary.not_reached
+    held = completeness.held_back if completeness is not None else 0
+    # The refusals ``gate`` has: calls the rig held back, and too large a share unjudged.
+    refusals = held_back_refusal(held, allow_held_back) + unjudged_refusal(
+        unjudged_share(summary, held), max_unjudged, counted_now
+    )
+    if refusals:
+        return 1, "threshold: NOT met: " + "; ".join(refusals)
     counted = summary.runs - summary.void - summary.not_reached
     gone = [
         f"{n} {what} left out"
@@ -309,6 +357,8 @@ def summarise(directory: str | Path, only: Key | None = None) -> Summary:
                 summary.unscripted_calls.append(Unscripted(path.name, name, words))
             elif outcome == "void":
                 summary.void += 1
+                if graded.get("cause") == RIG_CONNECT_FAILED:
+                    summary.rig_failed += 1
             elif outcome == "ungradeable":
                 summary.ungradeable += 1
             else:
@@ -417,6 +467,10 @@ class GateReading:
     void: int
     ungraded: int
     ungradeable: int
+    # Calls the rig could not place (a gate cannot run over them: exit 2), and the least share of
+    # placed calls that must be reached.
+    rig_failed: int = 0
+    min_reached: float = DEFAULT_MIN_REACHED
     # Calls that never connected or in which the agent never spoke: in neither ``counted`` nor
     # ``unjudged``, and always shown. ``reached`` is the placed calls less these.
     not_reached: int = 0
@@ -442,8 +496,42 @@ class GateReading:
         return self.met_scenarios and not self.refused and not self.not_enough
 
     @property
+    def could_not_run(self) -> bool:
+        """The rig could not place some call: no verdict of any kind, exit 2."""
+        return self.rig_failed > 0
+
+    @property
     def not_reached_share(self) -> float:
         return self.not_reached / self.attempted if self.attempted else 0.0
+
+
+def held_back_refusal(held_back: int, allow_held_back: bool) -> list[str]:
+    """The refusal for planned calls the rig held back, shared by ``gate`` and ``--fail-under``."""
+    if held_back and not allow_held_back:
+        return [
+            f"{held_back} planned call(s) were held back and did not run: the claim is about "
+            "every planned call (--allow-held-back judges only the calls that ran)"
+        ]
+    return []
+
+
+def unjudged_refusal(share: float, max_unjudged: float, counted: int) -> list[str]:
+    """The refusal for too large a share left unjudged, shared by ``gate`` and ``--fail-under``."""
+    if share > max_unjudged and counted > 0:
+        return [
+            f"{share:.0%} of what was attempted was not judged, more than the "
+            f"{max_unjudged:.0%} allowed (--max-unjudged); the numbers above describe only "
+            "the part that was"
+        ]
+    return []
+
+
+def unjudged_share(summary: Summary, held_back: int) -> float:
+    """Unjudged calls (void, ungraded, ungradeable, unscripted, not run) over the reached."""
+    not_run = max(len(summary.blocked), held_back)
+    unjudged = summary.void + summary.ungraded + summary.ungradeable + summary.unscripted + not_run
+    reachable = summary.runs + not_run - summary.not_reached
+    return unjudged / reachable if reachable > 0 else 1.0
 
 
 def gate_reading(
@@ -453,6 +541,7 @@ def gate_reading(
     max_unjudged: float = 0.1,
     completeness: Completeness | None = None,
     allow_held_back: bool = False,
+    min_reached: float = DEFAULT_MIN_REACHED,
 ) -> GateReading:
     """Judge a summary against a claimed pass rate.
 
@@ -497,11 +586,7 @@ def gate_reading(
             + "; ".join(completeness.problems[:2])
             + "): the calls here are not the calls that were planned"
         )
-    if held_back and not allow_held_back:
-        refused.append(
-            f"{held_back} planned call(s) were held back and did not run: the claim is about "
-            "every planned call (--allow-held-back judges only the calls that ran)"
-        )
+    refused.extend(held_back_refusal(held_back, allow_held_back))
     if summary.rehearsals:
         refused.append(
             f"{summary.rehearsals} call(s) are rehearsals against a scripted stand-in, not an agent"
@@ -530,12 +615,11 @@ def gate_reading(
                 "calls are not connecting before trusting the rest"
             )
         warnings.append(note)
-    if share > max_unjudged and counted > 0:
-        refused.append(
-            f"{share:.0%} of what was attempted was not judged, more than the "
-            f"{max_unjudged:.0%} allowed (--max-unjudged); the numbers above describe only "
-            "the part that was"
-        )
+    short = reached_short(summary.reached, summary.runs, min_reached)
+    if short and summary.reached:
+        # (None reached is said, once, as "not enough calls".)
+        refused.append(short)
+    refused.extend(unjudged_refusal(share, max_unjudged, counted))
     return GateReading(
         rate=rate,
         confidence=confidence,
@@ -561,6 +645,8 @@ def gate_reading(
         not_reached=summary.not_reached,
         reached=summary.reached,
         unscripted=summary.unscripted,
+        rig_failed=summary.rig_failed,
+        min_reached=min_reached,
         warnings=warnings,
         refused=refused,
         held_back=held_back,
@@ -580,7 +666,8 @@ def render(summary: Summary, labels: list[str] | None = None) -> str:
     lines += [
         f"calls: {summary.runs}",
         f"reached {summary.reached}, graded {graded}, passed {summary.passed}  "
-        f"(not reached {summary.not_reached}, never counted as passed or in graded)",
+        f"(not reached {summary.not_reached}, never counted as passed or in graded; "
+        f"rig could not place {summary.rig_failed})",
         f"passed: {describe(summary.passed, graded)}",
         f"  of graded:    {describe(summary.passed, graded)}",
         f"  of attempted: {describe(summary.passed, summary.runs)}",

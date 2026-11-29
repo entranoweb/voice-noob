@@ -383,7 +383,7 @@ async def test_an_unanswered_phone_call_is_a_recorded_failure_and_the_batch_goes
     summary = summarise(line.out)
     assert (summary.passed, summary.failed, summary.not_reached, summary.runs) == (1, 0, 1, 2)
     # The call nobody answered is in no count, but it is said: the rate is of the one reached.
-    code, text = fail_under_exit(summary, 95)
+    code, text = fail_under_exit(summary, 95, min_reached=0.5)
     assert code == 0 and "1 of 1" in text and "1 not reached left out" in text
 
 

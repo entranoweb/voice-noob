@@ -30,6 +30,15 @@ The row of a call whose stream ends is closed here when no carrier status
 callback has closed it first (``finish_call_from_stream``): ``failed`` when our
 side ended the call, ``completed`` otherwise. A callback arriving afterwards
 finds the call ended and changes nothing.
+
+No database session lives as long as a call. A call lasts minutes, and a
+session that has run a statement holds its pooled connection until it commits or
+closes, so one held across the audio loop took a connection from every other
+request for the whole call: with the pool's size in concurrent calls, webhooks
+and the dashboard waited for a call to end. The handlers take a ``DbScope`` and
+open a session only for each read or write (loading the agent, the model
+session's key lookup, each tool call, each write at teardown), and close it
+before awaiting the model or the carrier again.
 """
 
 import asyncio
@@ -53,7 +62,7 @@ from app.core.limits import TRANSCRIPT_MAX_CHARS, truncate_with_marker
 from app.core.log_redaction import log_exception
 from app.core.stream_token import STREAM_TOKEN_REJECTED, verify_stream_token
 from app.core.stream_token_use import claim_stream_token
-from app.db.session import get_db
+from app.db.session import DbScope, get_db_scope
 from app.models.agent import Agent
 from app.models.call_record import CallRecord
 from app.models.workspace import AgentWorkspace
@@ -66,10 +75,23 @@ from app.monitoring.metrics import (
     record_call_completed,
     record_call_failed,
     record_call_initiated,
+    record_call_refused,
+    record_fatal_provider_error,
+    record_first_audio,
 )
+from app.services.call_admission import SOCKET_CAPACITY_CLOSE, SocketSlot
 from app.services.call_context import load_call_context
-from app.services.call_registry import is_shutting_down, register_call, unregister_call
-from app.services.gpt_realtime import GPTRealtimeSession
+from app.services.call_registry import (
+    heartbeat_call,
+    is_shutting_down,
+    register_call,
+    unregister_call,
+)
+from app.services.gpt_realtime import (
+    GPTRealtimeSession,
+    RealtimeConnectError,
+    provider_error_fields,
+)
 
 router = APIRouter(prefix="/ws/telephony", tags=["telephony-ws"])
 logger = structlog.get_logger()
@@ -97,6 +119,125 @@ ACTIVITY_EVENTS = frozenset(
 )
 
 
+# Both carriers play 8 kHz µ-law: one byte per sample, 8 samples per millisecond.
+ULAW_BYTES_PER_MS = 8
+
+
+def _playback_now() -> float:
+    """The clock playback is measured on. A function so tests can drive it."""
+    return time.monotonic()
+
+
+@dataclass
+class _Playback:
+    """How much of the assistant item now playing the caller can have heard.
+
+    The model produces audio faster than real time, so when the caller cuts in
+    the bridge has forwarded more than they heard (30 s of audio in 3 s, caller
+    cuts in at 5 s). ``conversation.item.truncate`` takes the point to cut the
+    item at, and the carrier plays at wall-clock speed from the first byte, so
+    the cut point is the smaller of what was sent and the time since the item's
+    first byte went out. Never past what was sent: the model rejects that.
+
+    An item that was cut is remembered: deltas of it still in flight when the
+    caller spoke are dropped, not forwarded after the clear or counted afresh.
+    """
+
+    item_id: str | None = None
+    content_index: int = 0
+    sent_bytes: int = 0
+    first_sent_at: float = 0.0
+    response_finished: bool = False
+    truncated_items: set[str] = field(default_factory=set)
+
+    def is_cut(self, item_id: str | None) -> bool:
+        return item_id is not None and item_id in self.truncated_items
+
+    def sent(self, item_id: str | None, content_index: int, byte_count: int) -> None:
+        if not item_id or byte_count <= 0 or self.is_cut(item_id):
+            return
+        if item_id != self.item_id or content_index != self.content_index:
+            self.item_id, self.content_index, self.sent_bytes = item_id, content_index, 0
+            self.first_sent_at = _playback_now()
+        self.response_finished = False
+        self.sent_bytes += byte_count
+
+    def response_done(self) -> None:
+        self.response_finished = True
+
+    def _sent_ms(self) -> int:
+        return self.sent_bytes // ULAW_BYTES_PER_MS
+
+    def _played_ms(self) -> int:
+        return int((_playback_now() - self.first_sent_at) * 1000)
+
+    @property
+    def active(self) -> bool:
+        """Whether the carrier may still be playing this item's audio.
+
+        Not once the response is done and wall-clock playback has caught up with
+        everything sent: the caller then heard it all and speaking is a normal
+        turn, not an interruption.
+        """
+        if self.item_id is None or self.sent_bytes <= 0:
+            return False
+        return not (self.response_finished and self._played_ms() >= self._sent_ms())
+
+    def interrupt(self) -> tuple[str, int, int] | None:
+        """(item_id, content_index, audio_end_ms) to truncate at, or None.
+
+        Consumes the playback and remembers the item as cut, so the same
+        interruption cannot truncate twice and its late deltas are dropped.
+        """
+        if not self.active or self.item_id is None:
+            return None
+        item_id, content_index = self.item_id, self.content_index
+        audio_end_ms = min(self._sent_ms(), self._played_ms())
+        self.truncated_items.add(item_id)
+        self.item_id, self.content_index, self.sent_bytes = None, 0, 0
+        return (item_id, content_index, audio_end_ms) if audio_end_ms > 0 else None
+
+
+async def _truncate_to_playback(
+    realtime_session: GPTRealtimeSession, playback: _Playback, log: Any
+) -> None:
+    """Tell the model where the caller cut in on the assistant item that was playing."""
+    cut = playback.interrupt()
+    if cut is None or not realtime_session.connection:
+        return
+    item_id, content_index, audio_end_ms = cut
+    try:
+        await realtime_session.connection.conversation.item.truncate(
+            item_id=item_id, content_index=content_index, audio_end_ms=audio_end_ms
+        )
+        log.info("barge_in_truncated", item_id=item_id, audio_end_ms=audio_end_ms)
+    except Exception as err:
+        log_exception(log, "barge_in_truncate_failed", err)
+
+
+class _CallClock:
+    """How long the call lasted, from the carrier's start frame.
+
+    The frame is when the call began for the caller; the handler's entry is
+    earlier by the agent lookup and the model connect, and the wall clock can
+    step. Elapsed time is read off the monotonic clock, never negative, and is 0
+    for a stream that never announced itself.
+    """
+
+    def __init__(self, now: Callable[[], float] = time.monotonic) -> None:
+        self._now = now
+        self._started: float | None = None
+
+    def start(self) -> None:
+        if self._started is None:
+            self._started = self._now()
+
+    def elapsed(self) -> float:
+        if self._started is None:
+            return 0.0
+        return max(0.0, self._now() - self._started)
+
+
 @dataclass
 class _BridgeState:
     """What the two directions of one call share.
@@ -119,6 +260,10 @@ class _BridgeState:
     # The last ``error`` event the provider sent, benign or not, so a session
     # that never became ready can say what the provider last complained about.
     last_provider_error: dict[str, Any] | None = None
+    # When the carrier's ``start`` frame arrived, and whether the first
+    # assistant audio sent back has been timed (once per call).
+    stream_started_at: float | None = None
+    first_audio_timed: bool = False
 
     def __post_init__(self) -> None:
         self.tools_idle.set()
@@ -129,6 +274,17 @@ class _BridgeState:
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
+
+    def stream_started(self) -> None:
+        if self.stream_started_at is None:
+            self.stream_started_at = time.monotonic()
+
+    def first_audio_sent(self, carrier: str, tier: object) -> None:
+        """Time stream start to the first assistant audio handed to the carrier."""
+        if self.first_audio_timed or self.stream_started_at is None:
+            return
+        self.first_audio_timed = True
+        record_first_audio(carrier, tier, time.monotonic() - self.stream_started_at)
 
     @contextlib.asynccontextmanager
     async def tool_call(self, name: str = "") -> AsyncIterator[None]:
@@ -180,33 +336,30 @@ async def _close_call_record(
     agent_id: str,
     failed: bool,
     duration_seconds: float,
-    db: AsyncSession,
+    db_scope: DbScope,
     log: Any,
 ) -> None:
     """End the call's row now that its stream has ended, unless a callback did.
 
     Never raises: the call is over, and a database that fails here must not
-    change how the socket is torn down. A session left unusable by whatever
-    ended the call is rolled back first.
+    change how the socket is torn down. It runs on a session of its own, so
+    nothing a tool or a cancelled write left behind can poison it.
     """
     if not record_key:
         return
     try:
-        with contextlib.suppress(Exception):
-            await db.rollback()
-        closed = await finish_call_from_stream(
-            db,
-            provider=provider,
-            provider_call_id=record_key,
-            agent_id=uuid.UUID(agent_id),
-            failed=failed,
-            duration_seconds=int(duration_seconds),
-        )
+        async with db_scope() as db:
+            closed = await finish_call_from_stream(
+                db,
+                provider=provider,
+                provider_call_id=record_key,
+                agent_id=uuid.UUID(agent_id),
+                failed=failed,
+                duration_seconds=max(0, round(duration_seconds)),
+            )
         log.info("call_record_closed_on_stream_end", closed=closed, failed=failed)
     except Exception:
         log_exception(log, "call_record_close_failed", None)
-        with contextlib.suppress(Exception):
-            await db.rollback()
 
 
 @dataclass
@@ -223,11 +376,30 @@ class _CallRegistration:
     """
 
     task: asyncio.Task[bool] | None = None
+    heartbeat: asyncio.Task[None] | None = None
 
     async def start(self, **call: Any) -> bool:
-        """Register; whether the registry took the call (``register_call``'s answer)."""
+        """Register; whether the registry took the call (``register_call``'s answer).
+
+        On success a heartbeat keeps the entry alive; ``stop_heartbeat`` ends it.
+        """
         self.task = asyncio.create_task(register_call(**call), name="call_registration")
-        return await asyncio.shield(self.task)
+        registered = await asyncio.shield(self.task)
+        if registered:
+            self.heartbeat = asyncio.create_task(
+                heartbeat_call(call["call_id"]), name="call_heartbeat"
+            )
+        return registered
+
+    async def stop_heartbeat(self) -> None:
+        """Cancel the heartbeat and wait until it has stopped. Idempotent.
+
+        Called before the entry is removed, so no beat can follow the removal.
+        """
+        beat, self.heartbeat = self.heartbeat, None
+        if beat is not None:
+            beat.cancel()
+            await asyncio.wait({beat})
 
     async def settle(self) -> bool:
         """Wait for the write to land; whether the call is in the registry.
@@ -258,22 +430,24 @@ BENIGN_PROVIDER_ERROR_CODES = frozenset(
 )
 
 
-def _provider_error_ends_call(event: Any, log: Any, state: _BridgeState | None = None) -> bool:
+def _provider_error_ends_call(
+    event: Any,
+    log: Any,
+    state: _BridgeState | None = None,
+    openai_session_id: str | None = None,
+) -> bool:
     """Log an OpenAI Realtime ``error`` event and say whether the call must end.
 
-    The payload is ``{"error": {"type", "code", "message", "param"}}``. ``param``
-    is left out: it names the offending field and can quote what was sent.
+    The payload is ``{"error": {"type", "code", "message", "param", "event_id"}}``;
+    see ``provider_error_fields`` for what is logged. ``log`` carries the call id
+    and ``openai_session_id`` is OpenAI's own id for the session, so one line
+    joins both sides.
 
     A code on the benign allowlist is logged at WARNING and counted; anything
     else is logged at ERROR and ends the call.
     """
-    error = getattr(event, "error", None)
-    code = getattr(error, "code", None)
-    fields = {
-        "error_type": getattr(error, "type", None),
-        "error_code": code,
-        "error_message": getattr(error, "message", None),
-    }
+    code = getattr(getattr(event, "error", None), "code", None)
+    fields = provider_error_fields(event, openai_session_id)
     if state is not None:
         state.last_provider_error = fields
     if code in BENIGN_PROVIDER_ERROR_CODES:
@@ -281,6 +455,7 @@ def _provider_error_ends_call(event: Any, log: Any, state: _BridgeState | None =
         record_benign_provider_error(code)
         return False
     log.error("realtime_provider_error", **fields)
+    record_fatal_provider_error(code)
     return True
 
 
@@ -556,6 +731,20 @@ def _record_transcript_event(
     return False
 
 
+async def _close_for_unavailable_model(
+    websocket: WebSocket, log: Any, error: RealtimeConnectError
+) -> None:
+    """End a call whose model could not be reached, without a spoken apology.
+
+    The model is the only thing here that can speak, and it is the thing that
+    is down. Nothing is sent on the stream; it is closed with 1011 and a reason
+    so the carrier ends the leg instead of holding it open and silent.
+    """
+    log.error("realtime_unavailable_call_ended", error_code=error.code, status=error.status)
+    with contextlib.suppress(Exception):
+        await websocket.close(code=1011, reason="Model unavailable")
+
+
 async def _run_tool_call(
     event: Any,
     *,
@@ -568,7 +757,7 @@ async def _run_tool_call(
 
     Returns whether the tool asked for the call to end.
     """
-    log.info("handling_function_call", call_id=event.call_id, name=event.name)
+    log.info("handling_function_call", tool_call_id=event.call_id, name=event.name)
     started_at = time.monotonic()
     if state is None:
         result = await realtime_session.handle_function_call_event(event)
@@ -720,20 +909,24 @@ async def save_termination_reason(
 
 
 async def _persist_step(
-    name: str, write: Callable[[], Coroutine[Any, Any, None]], db: AsyncSession, log: Any
+    name: str,
+    write: Callable[[AsyncSession], Coroutine[Any, Any, None]],
+    db_scope: DbScope,
+    log: Any,
 ) -> None:
-    """Run one write on its own, so a failure here does not skip the others.
+    """Run one write on a session of its own, so a failure does not skip the others.
 
-    A write that fails is rolled back and logged at ERROR. It does not fail the
-    call: the call already happened, and the failure is the database's, not the
-    conversation's.
+    A write that fails is rolled back (its session is closed) and logged at
+    ERROR. It does not fail the call: the call already happened, and the
+    failure is the database's, not the conversation's. A fresh session per step
+    also means a tool cancelled mid-query cannot leave the connection these
+    writes use invalidated.
     """
     try:
-        await write()
+        async with db_scope() as db:
+            await write(db)
     except Exception:
         log_exception(log, "call_persistence_failed", None, step=name)
-        with contextlib.suppress(Exception):
-            await db.rollback()
 
 
 async def _persist_call_artifacts(
@@ -743,7 +936,7 @@ async def _persist_call_artifacts(
     realtime_session: GPTRealtimeSession,
     recorder: AudioTurnRecorder | None,
     termination: TerminationReason,
-    db: AsyncSession,
+    db_scope: DbScope,
     log: Any,
 ) -> None:
     """Write what the call produced onto its record.
@@ -757,44 +950,31 @@ async def _persist_call_artifacts(
         log.warning("no_call_reference_nothing_persisted")
         return
 
-    # Read once, before any write: a rollback expires every loaded object, and a
-    # lazy load on the expired agent would fail the writes that follow.
     agent_id = agent.id
     store_transcript = agent.enable_transcript
-
-    # A tool cancelled mid-query (the grace period ran out) leaves the session's
-    # connection invalidated, and the session refuses every statement with
-    # PendingRollbackError until it is rolled back. The first write, the
-    # transcript, took that error and the rollback that followed only cleared it
-    # for the writes after, so the transcript was the one thing lost. Whatever
-    # that tool had pending is not committed with the call.
-    try:
-        await db.rollback()
-    except Exception:
-        log_exception(log, "pre_persist_rollback_failed", level="warning")
 
     if store_transcript:
         transcript = realtime_session.get_transcript()
         await _persist_step(
             "transcript",
-            lambda: save_transcript_to_call_record(
+            lambda db: save_transcript_to_call_record(
                 record_key, transcript, db, log, agent_id=agent_id
             ),
-            db,
+            db_scope,
             log,
         )
 
     if recorder is not None:
         await _persist_step(
             "turns",
-            lambda: save_turns_to_call_record(record_key, recorder, db, log, agent_id=agent_id),
-            db,
+            lambda db: save_turns_to_call_record(record_key, recorder, db, log, agent_id=agent_id),
+            db_scope,
             log,
         )
     await _persist_step(
         "termination_reason",
-        lambda: save_termination_reason(record_key, termination, db, log, agent_id=agent_id),
-        db,
+        lambda db: save_termination_reason(record_key, termination, db, log, agent_id=agent_id),
+        db_scope,
         log,
     )
 
@@ -844,11 +1024,27 @@ async def save_transcript_to_call_record(
         log.warning("call_record_not_found_for_transcript", call_sid=call_sid)
 
 
+async def _load_agent_for_call(
+    db_scope: DbScope, agent_id: str
+) -> tuple[Agent | None, uuid.UUID | None]:
+    """The agent and its workspace, read on a session that is closed on return.
+
+    The agent comes back detached with its columns loaded, which is all the call
+    reads from it; nothing here is lazy-loaded after the session is gone.
+    """
+    async with db_scope() as db:
+        result = await db.execute(select(Agent).where(Agent.id == uuid.UUID(agent_id)))
+        agent = result.scalar_one_or_none()
+        if agent is None:
+            return None, None
+        return agent, await get_agent_workspace_id(agent.id, db)
+
+
 @router.websocket("/twilio/{agent_id}")
 async def twilio_media_stream(  # noqa: PLR0912, PLR0915
     websocket: WebSocket,
     agent_id: str,
-    db: AsyncSession = Depends(get_db),
+    db_scope: DbScope = Depends(get_db_scope),
 ) -> None:
     """WebSocket endpoint for Twilio Media Streams.
 
@@ -885,16 +1081,27 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
 
     stream_sid: str = ""
     call_sid: str = ""
-    call_start_time: float = time.time()
+    # The authenticated start frame already names the call, so a setup that
+    # fails before the bridge runs can still close this call's row.
+    frame_start = start_frame.get("start")
+    frame_sid = frame_start.get("callSid") if isinstance(frame_start, dict) else None
+    row_key: str = frame_sid if isinstance(frame_sid, str) else ""
+    if row_key:
+        log = log.bind(call_id=row_key)
+    clock = _CallClock()
+    clock.start()  # the start frame has been read: that is when the call began
+    # Same instant, on the clock the first-audio histogram reads. Taken here,
+    # before the model connects, so a slow or retried connect is in the number.
+    stream_started_at = time.monotonic()
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
     termination = TerminationReason.UNKNOWN
+    slot = SocketSlot()
 
     try:
         # Load agent configuration
-        result = await db.execute(select(Agent).where(Agent.id == uuid.UUID(agent_id)))
-        agent = result.scalar_one_or_none()
+        agent, workspace_id = await _load_agent_for_call(db_scope, agent_id)
 
         if not agent:
             log.error("agent_not_found")
@@ -906,13 +1113,27 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
             await websocket.close(code=4003, reason="Agent is not active")
             return
 
+        if not slot.acquire():
+            # Past the cap: refuse cleanly. The webhook wrote a ringing row; it
+            # is closed failed, never completed, and no model session is opened.
+            record_call_refused("twilio", "socket")
+            log.warning("call_refused_at_capacity", stage="socket", call_sid=row_key)
+            await websocket.close(code=SOCKET_CAPACITY_CLOSE, reason="At capacity")
+            await _close_call_record(
+                provider="twilio",
+                record_key=row_key,
+                agent_id=agent_id,
+                failed=True,
+                duration_seconds=0,
+                db_scope=db_scope,
+                log=log,
+            )
+            return
+
         log.info("agent_loaded", agent_name=agent.name)
 
         # agent.user_id is now directly the integer user ID
         user_id_int = agent.user_id
-
-        # Get workspace for the agent
-        workspace_id = await get_agent_workspace_id(agent.id, db)
 
         # Build agent config
         agent_config = {
@@ -944,27 +1165,31 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                     log.warning("call_registration_refused", call_sid=sid)
             except Exception:
                 log_exception(log, "call_registration_failed", None, call_sid=sid)
-            await _bind_call_context(
-                realtime_session,
-                db,
-                provider="twilio",
-                call_id=sid,
-                agent_id=agent.id,
-                log=log,
-            )
+            async with db_scope() as db:
+                await _bind_call_context(
+                    realtime_session,
+                    db,
+                    provider="twilio",
+                    call_id=sid,
+                    agent_id=agent.id,
+                    log=log,
+                )
 
         # Initialize GPT Realtime session
         conversation_over = False
         try:
             async with GPTRealtimeSession(
-                db=db,
+                db=None,
+                db_scope=db_scope,
                 user_id=user_id_int,
                 agent_config=agent_config,
                 session_id=session_id,
                 workspace_id=workspace_id,
+                call_id=row_key or None,
             ) as realtime_session:
                 # Handle Twilio media stream and capture call_sid
                 call_sid, termination = await _handle_twilio_stream(
+                    stream_started_at=stream_started_at,
                     websocket=websocket,
                     realtime_session=realtime_session,
                     log=log,
@@ -985,18 +1210,23 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                     realtime_session=realtime_session,
                     recorder=None,
                     termination=termination,
-                    db=db,
+                    db_scope=db_scope,
                     log=log,
                 )
 
     except WebSocketDisconnect:
         log.info("twilio_websocket_disconnected")
+    except RealtimeConnectError as e:
+        call_failed = True
+        await _close_for_unavailable_model(websocket, log, e)
     except Exception as e:
         call_failed = True
         log_exception(log, "twilio_websocket_error", e)
     finally:
+        slot.release()
+        await registration.stop_heartbeat()
         # Unregister call and record metrics
-        call_duration = time.time() - call_start_time
+        call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
             # The carrier task was cancelled while registering; the key is there
             # all the same and is this call's to remove.
@@ -1020,14 +1250,17 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                 log_exception(log, "call_unregistration_failed", None, call_sid=call_sid)
         # After the registry, and independent of it: a Redis that is down must
         # not leave the row ringing.
-        if call_sid:
+        # A setup that raised before the bridge ran has no ``call_sid`` of its
+        # own, but the start frame named the call, so its row is closed failed
+        # rather than left ringing.
+        if call_sid or (call_failed and row_key):
             await _close_call_record(
                 provider="twilio",
-                record_key=call_sid,
+                record_key=call_sid or row_key,
                 agent_id=agent_id,
                 failed=_our_side_failed(call_failed, termination),
                 duration_seconds=call_duration,
-                db=db,
+                db_scope=db_scope,
                 log=log,
             )
         log.info("twilio_websocket_closed", stream_sid=stream_sid, call_sid=call_sid)
@@ -1063,6 +1296,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
     enable_transcript: bool = False,
     on_call_start: Any | None = None,
     initial_start: dict[str, Any] | None = None,
+    stream_started_at: float | None = None,
 ) -> tuple[str, TerminationReason]:
     """Handle Twilio Media Stream messages.
 
@@ -1082,7 +1316,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
     stream_sid = ""
     call_sid = ""
     should_end_call = False  # Flag to signal call should end
-    state = _BridgeState()
+    state = _BridgeState(stream_started_at=stream_started_at)
     already_read: list[dict[str, Any]] = [initial_start] if initial_start else []
 
     async def twilio_to_realtime() -> None:
@@ -1105,6 +1339,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                     start_data = data.get("start", {})
                     stream_sid = start_data.get("streamSid", "")
                     call_sid = start_data.get("callSid", "")
+                    state.stream_started()
                     log.info(
                         "twilio_stream_started",
                         stream_sid=stream_sid,
@@ -1151,6 +1386,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
             event_count = 0
             pending_end_call = False  # True when end_call requested but waiting for AI to finish
             greeting_triggered = False  # Track if we've triggered the greeting
+            playback = _Playback()
 
             async for event in realtime_session.connection:
                 event_type = event.type
@@ -1171,8 +1407,13 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                     if triggered:
                         log.info("initial_greeting_triggered_after_session_update")
 
+                elif event_type == "session.created":
+                    realtime_session.note_session_created(event)
+
                 elif event_type == "error":
-                    if _provider_error_ends_call(event, log, state):
+                    if _provider_error_ends_call(
+                        event, log, state, realtime_session.openai_session_id
+                    ):
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
 
@@ -1188,6 +1429,10 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                             event_attrs=dir(event),
                             has_delta=hasattr(event, "delta"),
                         )
+                        continue
+                    if playback.is_cut(getattr(event, "item_id", None)):
+                        # In flight when the caller spoke: the carrier was told
+                        # to drop this item's audio, so do not send more of it.
                         continue
 
                     try:
@@ -1208,14 +1453,34 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                                 }
                             )
                         )
+                        state.first_audio_sent(
+                            "twilio", realtime_session.agent_config.get("pricing_tier")
+                        )
+                        playback.sent(
+                            getattr(event, "item_id", None),
+                            getattr(event, "content_index", 0),
+                            len(audio_bytes),
+                        )
                     except Exception as audio_err:
                         log_exception(log, "audio_send_error", audio_err)
+
+                elif event_type == "input_audio_buffer.speech_started":
+                    log.debug("realtime_event", event_type=event_type)
+                    if playback.active:
+                        # The model cancels its response, but Twilio has buffered
+                        # what it was sent and keeps playing it over the caller
+                        # until told to drop it.
+                        await websocket.send_text(
+                            json.dumps({"event": "clear", "streamSid": stream_sid})
+                        )
+                        log.info("barge_in_cleared_playback", stream_sid=stream_sid)
+                        await _truncate_to_playback(realtime_session, playback, log)
 
                 # Handle tool calls
                 elif event_type == "response.function_call_arguments.done":
                     log.info(
                         "handling_function_call",
-                        call_id=event.call_id,
+                        tool_call_id=event.call_id,
                         name=event.name,
                     )
                     async with state.tool_call(event.name):
@@ -1246,6 +1511,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
                 # Handle response completion - check if we should end the call
                 elif event_type == "response.done":
+                    playback.response_done()
                     # Log full response details for debugging
                     response_data = getattr(event, "response", None)
                     if response_data:
@@ -1270,7 +1536,6 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                 # Log other events
                 elif event_type in [
                     "response.output_audio.done",
-                    "input_audio_buffer.speech_started",
                     "input_audio_buffer.speech_stopped",
                 ]:
                     log.debug("realtime_event", event_type=event_type)
@@ -1297,7 +1562,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     websocket: WebSocket,
     agent_id: str,
-    db: AsyncSession = Depends(get_db),
+    db_scope: DbScope = Depends(get_db_scope),
 ) -> None:
     """WebSocket endpoint for Telnyx Media Streams.
 
@@ -1328,6 +1593,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         agent_id=agent_id,
         session_id=session_id,
         webhook_call_id=webhook_call_id,
+        call_id=webhook_call_id or None,
         direction=direction.value,
     )
 
@@ -1369,9 +1635,15 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     stream_id: str = ""
     call_control_id: str = ""
     call_start_time: float = time.time()
+    clock = _CallClock()  # started by the stream's start frame
+    # The earliest the carrier is known to be there: the socket is accepted.
+    # Taken before the agent loads and the model connects, so a slow or retried
+    # connect is part of time to first audio (the start frame follows at once).
+    stream_started_at = time.monotonic()
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
+    slot = SocketSlot()
     recorder = AudioTurnRecorder()
     # The recorder times on the monotonic clock and the trace is anchored to the
     # wall clock; both start here, so turn offsets and span timestamps line up
@@ -1384,8 +1656,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
 
     try:
         # Load agent configuration
-        result = await db.execute(select(Agent).where(Agent.id == uuid.UUID(agent_id)))
-        agent = result.scalar_one_or_none()
+        agent, workspace_id = await _load_agent_for_call(db_scope, agent_id)
 
         if not agent:
             log.error("agent_not_found")
@@ -1397,6 +1668,23 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
             await websocket.close(code=4003, reason="Agent is not active")
             return
 
+        if not slot.acquire():
+            # Past the cap: refuse cleanly. The webhook wrote a ringing row; it
+            # is closed failed, never completed, and no model session is opened.
+            record_call_refused("telnyx", "socket")
+            log.warning("call_refused_at_capacity", stage="socket", call_control_id=webhook_call_id)
+            await websocket.close(code=SOCKET_CAPACITY_CLOSE, reason="At capacity")
+            await _close_call_record(
+                provider="telnyx",
+                record_key=webhook_call_id,
+                agent_id=agent_id,
+                failed=True,
+                duration_seconds=0,
+                db_scope=db_scope,
+                log=log,
+            )
+            return
+
         log.info("agent_loaded", agent_name=agent.name)
 
         # An agent with transcripts switched off has had its owner decline to
@@ -1406,9 +1694,6 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
 
         # agent.user_id is now directly the integer user ID
         user_id_int = agent.user_id
-
-        # Get workspace for the agent
-        workspace_id = await get_agent_workspace_id(agent.id, db)
 
         # Build agent config
         agent_config = {
@@ -1440,33 +1725,38 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                     log.warning("call_registration_refused", call_control_id=cid)
             except Exception:
                 log_exception(log, "call_registration_failed", None, call_control_id=cid)
-            await _bind_call_context(
-                realtime_session,
-                db,
-                provider="telnyx",
-                call_id=webhook_call_id or cid,
-                agent_id=agent.id,
-                log=log,
-            )
+            async with db_scope() as db:
+                await _bind_call_context(
+                    realtime_session,
+                    db,
+                    provider="telnyx",
+                    call_id=webhook_call_id or cid,
+                    agent_id=agent.id,
+                    log=log,
+                )
 
         # Initialize GPT Realtime session
         conversation_over = False
         try:
             async with GPTRealtimeSession(
-                db=db,
+                db=None,
+                db_scope=db_scope,
                 user_id=user_id_int,
                 agent_config=agent_config,
                 session_id=session_id,
                 workspace_id=workspace_id,
+                call_id=webhook_call_id or None,
             ) as realtime_session:
                 # Handle Telnyx media stream and capture call_control_id
                 call_control_id, termination = await _handle_telnyx_stream(
+                    stream_started_at=stream_started_at,
                     websocket=websocket,
                     realtime_session=realtime_session,
                     log=log,
                     enable_transcript=agent.enable_transcript,
                     on_call_start=on_call_start,
                     recorder=recorder,
+                    clock=clock,
                 )
                 conversation_over = True
         finally:
@@ -1481,18 +1771,23 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                     realtime_session=realtime_session,
                     recorder=recorder,
                     termination=termination,
-                    db=db,
+                    db_scope=db_scope,
                     log=log,
                 )
 
     except WebSocketDisconnect:
         log.info("telnyx_websocket_disconnected")
+    except RealtimeConnectError as e:
+        call_failed = True
+        await _close_for_unavailable_model(websocket, log, e)
     except Exception as e:
         call_failed = True
         log_exception(log, "telnyx_websocket_error", e)
     finally:
+        slot.release()
+        await registration.stop_heartbeat()
         # Unregister call and record metrics
-        call_duration = time.time() - call_start_time
+        call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
             # The carrier task was cancelled while registering; the key is there
             # all the same and is this call's to remove.
@@ -1520,14 +1815,17 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         # After the registry, and independent of it: a Redis that is down must
         # not leave the row ringing. Only for a stream that announced itself or
         # carried audio: a socket that opened and said nothing is not a call.
-        if call_control_id or recorder.has_audio:
+        # Or one whose setup raised: the token binds the stream to the webhook's
+        # call id, so that row is this stream's to close, failed, even though no
+        # start frame was ever handled (the Realtime connect failing, say).
+        if call_control_id or recorder.has_audio or (call_failed and webhook_call_id):
             await _close_call_record(
                 provider="telnyx",
                 record_key=webhook_call_id or call_control_id,
                 agent_id=agent_id,
                 failed=_our_side_failed(call_failed, termination),
                 duration_seconds=call_duration,
-                db=db,
+                db_scope=db_scope,
                 log=log,
             )
 
@@ -1545,7 +1843,10 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 agent_id=agent_id,
                 recorder=recorder,
                 call_start_time=call_start_time,
-                call_duration_s=call_duration,
+                # The span is anchored at handler entry, like the turn offsets,
+                # so it runs to the end of the handler; the billed duration on
+                # the row and the metrics is from the start frame.
+                call_duration_s=max(0.0, time.time() - call_start_time),
                 failed=call_failed,
                 termination=termination,
                 direction=direction,
@@ -1560,6 +1861,8 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
     enable_transcript: bool = False,
     on_call_start: Any | None = None,
     recorder: AudioTurnRecorder | None = None,
+    clock: _CallClock | None = None,
+    stream_started_at: float | None = None,
 ) -> tuple[str, TerminationReason]:
     """Handle Telnyx Media Stream messages.
 
@@ -1579,7 +1882,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
     stream_id = ""
     call_control_id = ""
     should_end_call = False  # Flag to signal call should end
-    state = _BridgeState()
+    state = _BridgeState(stream_started_at=stream_started_at)
 
     async def telnyx_to_realtime() -> None:
         """Forward audio from Telnyx to GPT Realtime."""
@@ -1592,6 +1895,9 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                 event = data.get("event", "")
 
                 if event == "start":
+                    if clock is not None:
+                        clock.start()
+                    state.stream_started()
                     stream_id = data.get("stream_id", "")
                     start_data = data.get("start", {})
                     call_control_id = start_data.get("call_control_id", "")
@@ -1639,6 +1945,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
             pending_end_call = False  # True when end_call requested but waiting for AI to finish
             greeting_triggered = False  # Track if we've triggered the greeting
+            playback = _Playback()
 
             async for event in realtime_session.connection:
                 event_type = event.type
@@ -1654,13 +1961,20 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                     if triggered:
                         log.info("initial_greeting_triggered_after_session_update")
 
+                elif event_type == "session.created":
+                    realtime_session.note_session_created(event)
+
                 elif event_type == "error":
-                    if _provider_error_ends_call(event, log, state):
+                    if _provider_error_ends_call(
+                        event, log, state, realtime_session.openai_session_id
+                    ):
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
 
                 # Handle audio output
                 elif event_type == "response.output_audio.delta":
+                    if playback.is_cut(getattr(event, "item_id", None)):
+                        continue
                     if hasattr(event, "delta") and event.delta:
                         audio_bytes = base64.b64decode(event.delta)
                         payload = base64.b64encode(audio_bytes).decode("utf-8")
@@ -1673,6 +1987,14 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                                     "media": {"payload": payload},
                                 }
                             )
+                        )
+                        state.first_audio_sent(
+                            "telnyx", realtime_session.agent_config.get("pricing_tier")
+                        )
+                        playback.sent(
+                            getattr(event, "item_id", None),
+                            getattr(event, "content_index", 0),
+                            len(audio_bytes),
                         )
 
                 # Handle tool calls
@@ -1703,6 +2025,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
                 # Handle response completion - check if we should end the call
                 elif event_type == "response.done":
+                    playback.response_done()
                     log.debug("realtime_event", event_type=event_type)
                     turns.agent_turn_ended(interrupted=_response_was_cancelled(event))
                     if pending_end_call:
@@ -1717,7 +2040,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                     # caller's turn closes the agent's.
                     talked_over = turns.agent_is_speaking
                     turns.caller_speech_started()
-                    if talked_over:
+                    if talked_over or playback.active:
                         # Server VAD cancels the response upstream, but Telnyx has
                         # already buffered whatever audio was sent and will keep
                         # playing it over the caller unless the buffer is flushed.
@@ -1725,6 +2048,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                         # interrupted and one that talks through it.
                         await websocket.send_text(json.dumps({"event": "clear"}))
                         log.info("barge_in_cleared_playback")
+                    await _truncate_to_playback(realtime_session, playback, log)
 
                 elif event_type == "input_audio_buffer.speech_stopped":
                     log.debug("realtime_event", event_type=event_type)

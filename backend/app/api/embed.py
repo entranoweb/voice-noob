@@ -65,7 +65,7 @@ from app.core.log_redaction import log_exception
 from app.core.ownership import agent_workspace_id
 from app.core.safe_errors import tool_failure
 from app.core.stream_token_use import claim_stream_token
-from app.db.session import get_db
+from app.db.session import DbScope, get_db, get_db_scope
 from app.models.agent import Agent
 from app.models.workspace import Workspace
 from app.services.gpt_realtime import GPTRealtimeSession
@@ -380,8 +380,15 @@ async def embed_websocket(
     public_id: str,
     session: str | None = None,
     db: AsyncSession = Depends(get_db),
+    db_scope: DbScope = Depends(get_db_scope),
 ) -> None:
-    """Public WebSocket endpoint for embed voice streaming."""
+    """Public WebSocket endpoint for embed voice streaming.
+
+    ``db`` serves the admission checks and the agent load only and is released
+    before the model session opens: a conversation lasts minutes and a session
+    that has run a statement holds a pooled connection until it is closed.
+    ``db_scope`` opens the short sessions the model session itself needs.
+    """
     ws_session_id = str(uuid.uuid4())
     log = logger.bind(endpoint="embed_websocket", public_id=public_id, ws_session_id=ws_session_id)
 
@@ -408,13 +415,19 @@ async def embed_websocket(
             "pricing_tier": agent.pricing_tier,
         }
 
+        # Everything read from the database is in hand. Release the connection
+        # now: the conversation below lasts minutes and must not hold one.
+        await db.close()
+
         if agent.pricing_tier in ("premium", "premium-mini"):
             async with GPTRealtimeSession(
-                db=db,
+                db=None,
+                db_scope=db_scope,
                 user_id=user_id_int,
                 agent_config=agent_config,
                 session_id=ws_session_id,
                 workspace_id=workspace_id,
+                call_id=ws_session_id,
             ) as realtime_session:
                 await websocket.send_json(
                     {
@@ -502,6 +515,7 @@ async def _bridge_embed_streams(
                         logger.info("realtime_event", event_type=event_type)
                     else:
                         logger.debug("audio_delta_received")
+                    realtime_session.observe_event(event)
 
                     # Handle tool calls internally
                     if event_type == "response.function_call_arguments.done":

@@ -17,6 +17,8 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
+from app.core.url_redaction import ACCESS_LOGGERS, redact_query_secrets
+
 _VISIBLE_TAIL = 2
 _PHONE_IN_TEXT = re.compile(r"\+?\d[\d\s().\-]{5,}\d")
 # Digit runs that are not phone numbers and must survive masking: UUIDs, ISO
@@ -134,6 +136,7 @@ def _decoded_view(raw: str) -> tuple[str, list[tuple[int, int]] | None]:
 
 def _scrub_all(raw: str) -> str:
     """Mask phones and emails in ``raw``, raw or percent/unicode-escaped; no cutting."""
+    raw = redact_query_secrets(raw)
     decoded, spans = _decoded_view(raw)
     edits: list[tuple[int, int, str]] = []
     limit = len(decoded)
@@ -300,12 +303,17 @@ def _scrub_record(record: logging.LogRecord) -> None:
     passed as ``%d`` is masked as text too. The traceback is not touched: it
     stays on ``exc_info`` and is scrubbed when a formatter renders it.
     """
-    try:
-        message = record.getMessage()
-    except Exception:
-        message = f"{record.msg} {record.args}"
-    record.msg = scrub_text(message)
-    record.args = None
+    if record.name in ACCESS_LOGGERS and isinstance(record.args, tuple) and record.args:
+        # uvicorn's AccessFormatter unpacks these five arguments; dropping them
+        # makes every request print a logging error instead of an access line.
+        record.args = tuple(scrub_text(a) if isinstance(a, str) else a for a in record.args)
+    else:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = f"{record.msg} {record.args}"
+        record.msg = scrub_text(message)
+        record.args = None
     if record.stack_info:
         record.stack_info = scrub_traceback(record.stack_info)
     for key in [k for k in vars(record) if k not in _STANDARD_RECORD_KEYS]:

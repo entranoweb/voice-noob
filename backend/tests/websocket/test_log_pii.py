@@ -90,10 +90,10 @@ async def test_tool_execution_logs_argument_keys_not_values(
     )
     session.tool_registry = ToolRegistry(test_session, 1)
 
-    async def execute(_name: str, _arguments: dict[str, Any]) -> dict[str, Any]:
+    async def execute(_self: Any, _name: str, _arguments: dict[str, Any]) -> dict[str, Any]:
         return {"success": True}
 
-    monkeypatch.setattr(session.tool_registry, "execute_tool", execute)
+    monkeypatch.setattr(ToolRegistry, "execute_tool", execute)
 
     with capture_logs() as records:
         await session.handle_tool_call(
@@ -244,12 +244,12 @@ async def test_persist_step_database_error_logs_no_bound_parameters() -> None:
 
     from app.api import telephony_ws
 
-    async def write() -> None:
+    async def write(_db: Any) -> None:
         raise _database_error()
 
     db = AsyncMock()
     with capture_logs() as records:
-        await telephony_ws._persist_step("transcript", write, db, structlog.get_logger())
+        await telephony_ws._persist_step("transcript", write, lambda: db, structlog.get_logger())
 
     text = _everything(records)
     assert records, "the failure logged nothing, so this test proves nothing"

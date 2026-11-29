@@ -31,12 +31,14 @@ from app.api import (
     workspaces,
 )
 from app.api import settings as settings_api
+from app.api.telephony import twilio_timeout_handler
 from app.core.config import InsecureDefaultCredentialsError, settings
 from app.core.first_admin import ensure_first_admin
 from app.core.limiter import limiter
 from app.core.log_redaction import install_stdlib_redaction
 from app.core.logging_setup import configure_logging
 from app.core.sentry import init_sentry
+from app.core.url_redaction import install_access_log_redaction
 from app.db.redis import close_redis, get_redis, require_min_redis_version
 from app.db.session import AsyncSessionLocal, engine
 from app.middleware.body_limit import BodySizeLimitMiddleware
@@ -44,14 +46,17 @@ from app.middleware.request_tracing import RequestTracingMiddleware
 from app.middleware.security import SecurityHeadersMiddleware
 from app.monitoring import get_metrics_router, loop_lag
 from app.monitoring.tracing import configure_tracing, shutdown_tracing
+from app.services import call_admission
 from app.services.call_registry import set_shutting_down, wait_for_calls_to_drain
 from app.services.caller_audio import start_audio_expiry_worker, stop_audio_expiry_worker
 from app.services.campaign_worker import start_campaign_worker, stop_campaign_worker
 from app.services.data_protection import start_retention_worker, stop_retention_worker
+from app.services.telephony.twilio_service import TwilioTimeoutError
 
 configure_logging(settings.effective_log_level)
 
 install_stdlib_redaction()
+install_access_log_redaction()
 
 logger = structlog.get_logger()
 
@@ -62,10 +67,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # noqa: PLR0912
     # Startup
     logger.info("Starting application", app_name=settings.APP_NAME)
 
+    # The server applies its own logging config after this module is imported,
+    # which clears filters added then. Query-string credentials (?token=) must
+    # stay out of the access log, so put the filter back now that it has run.
+    install_access_log_redaction()
+
     # Install the tracer provider before anything can emit a span. Without it the
     # OpenTelemetry API hands out non-recording spans and every call trace is
     # created and dropped.
     configure_tracing()
+    call_admission.log_startup()
 
     try:
         # Initialize Redis (fatal if fails)
@@ -211,6 +222,7 @@ app = FastAPI(
 # Add rate limiting
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
+app.add_exception_handler(TwilioTimeoutError, twilio_timeout_handler)
 
 # Add request tracing middleware (runs first, wraps everything)
 app.add_middleware(RequestTracingMiddleware)

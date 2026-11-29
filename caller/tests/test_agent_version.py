@@ -634,7 +634,7 @@ def test_not_reached_calls_in_another_group_never_make_a_batch_mixed(
         extra=tagged([V1] * 59 + [NONE] * 2),
     )
     assert gate(out) == 0
-    code, _ = page(out)
+    code, _ = page(out, "--min-reached", "0.9")
     assert code == 0
 
 

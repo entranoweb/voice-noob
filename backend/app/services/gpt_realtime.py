@@ -1,9 +1,14 @@
 """GPT Realtime API service for Premium tier voice agents."""
 
+import asyncio
+import contextlib
 import json
+import random
+import time
 import types
 import uuid
 from collections import defaultdict
+from collections.abc import AsyncIterator
 from typing import Any, Self
 
 import structlog
@@ -13,18 +18,150 @@ from openai.types.realtime.realtime_session_create_request import (
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from websockets.exceptions import InvalidStatus
 
 from app.api.integrations import get_workspace_integrations
 from app.api.settings import get_user_api_keys
 from app.core.auth import user_id_to_uuid
+from app.core.config import settings
 from app.core.limits import MARKER_RESERVE, TRANSCRIPT_MAX_CHARS, truncation_marker
 from app.core.log_redaction import describe_value, log_exception, redact_arguments, scrub_text
 from app.core.safe_http import assert_public_url
+from app.db.session import DbScope
+from app.monitoring.metrics import record_fatal_provider_error, record_realtime_connect
 from app.services.call_context import CallContext
 from app.services.realtime_models import input_transcription, realtime_model_for_tier
 from app.services.tools.registry import ToolRegistry
 
 logger = structlog.get_logger()
+
+# First backoff between handshake attempts; doubles each time, jittered.
+_CONNECT_BACKOFF_BASE_S = 0.25
+_HTTP_TOO_MANY_REQUESTS = 429
+_HTTP_SERVER_ERROR = 500
+# Least time an attempt is given even when the budget is nearly spent.
+_MIN_ATTEMPT_S = 0.5
+# A 429 carrying one of these is the account, not a burst: retrying cannot help.
+_NON_RETRYABLE_RATE_LIMIT_CODES = frozenset(
+    {"insufficient_quota", "billing_hard_limit_reached", "billing_not_active", "access_terminated"}
+)
+
+
+class RealtimeConnectError(Exception):
+    """The Realtime websocket handshake failed for good.
+
+    ``code`` is what to count and log it under: the provider's error code from
+    the rejection body when there is one, else ``handshake_http_<status>`` or
+    the exception type for a connect error.
+    """
+
+    def __init__(self, code: str, status: int | None = None) -> None:
+        super().__init__(f"realtime handshake failed: {code}")
+        self.code = code
+        self.status = status
+
+
+def _handshake_status(exc: BaseException) -> int | None:
+    """HTTP status of a rejected handshake, or None for any other error.
+
+    ``client.realtime.connect(...)`` does not go through the SDK's HTTP client:
+    ``AsyncRealtimeConnectionManager._connect_ws`` (openai/resources/realtime/
+    realtime.py) awaits ``websockets.asyncio.client.connect`` (via
+    openai/lib/_websocket.py), and a rejected upgrade surfaces as
+    ``websockets.exceptions.InvalidStatus`` carrying the response, not as an
+    ``openai.RateLimitError``.
+    """
+    if isinstance(exc, InvalidStatus):
+        return int(exc.response.status_code)
+    return None
+
+
+def _handshake_error_code(exc: InvalidStatus) -> str:
+    """The provider's error code from a rejection body, else the HTTP status."""
+    with contextlib.suppress(ValueError, AttributeError, TypeError):
+        body = json.loads(exc.response.body or b"")
+        code = body["error"]["code"]
+        if isinstance(code, str) and code:
+            return code[:64]
+    return f"handshake_http_{exc.response.status_code}"
+
+
+def _is_retryable_handshake_error(exc: BaseException) -> bool:
+    """429, 5xx and connect-level failures are worth another try; other 4xx are not."""
+    status = _handshake_status(exc)
+    if status is not None:
+        if isinstance(exc, InvalidStatus) and _handshake_error_code(exc) in (
+            _NON_RETRYABLE_RATE_LIMIT_CODES
+        ):
+            return False
+        return status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR
+    return isinstance(exc, OSError | TimeoutError)
+
+
+# Longest provider error message that is logged. The message is scrubbed first.
+_PROVIDER_ERROR_MESSAGE_MAX_CHARS = 300
+_PROVIDER_ERROR_FIELD_MAX_CHARS = 100
+
+
+def _bounded(value: object, limit: int) -> str | None:
+    """``value`` scrubbed (phones, emails, URL query secrets) and cut to ``limit``."""
+    if value is None:
+        return None
+    text = scrub_text(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def provider_error_fields(event: Any, openai_session_id: str | None = None) -> dict[str, Any]:
+    """The fields every log line about an OpenAI ``error`` event carries.
+
+    ``error_event_id`` is the id of the *client* event that caused the error
+    (the one this process sent), ``error_param`` the field it objected to.
+    The message can echo what was sent, so it is scrubbed and bounded; the
+    other strings are provider-controlled and are bounded too.
+    """
+    error = getattr(event, "error", None)
+    return {
+        "openai_session_id": openai_session_id,
+        "error_type": _bounded(getattr(error, "type", None), _PROVIDER_ERROR_FIELD_MAX_CHARS),
+        "error_code": _bounded(getattr(error, "code", None), _PROVIDER_ERROR_FIELD_MAX_CHARS),
+        "error_event_id": _bounded(
+            getattr(error, "event_id", None), _PROVIDER_ERROR_FIELD_MAX_CHARS
+        ),
+        "error_param": _bounded(getattr(error, "param", None), _PROVIDER_ERROR_FIELD_MAX_CHARS),
+        "error_message": _bounded(
+            getattr(error, "message", None), _PROVIDER_ERROR_MESSAGE_MAX_CHARS
+        ),
+    }
+
+
+def _handshake_request_id(headers: Any) -> str | None:
+    """OpenAI's ``x-request-id`` from handshake response headers, if present."""
+    with contextlib.suppress(Exception):  # diagnostics only
+        value = headers.get("x-request-id")
+        if value:
+            return str(value)[:100]
+    return None
+
+
+def _connection_request_id(connection: Any) -> str | None:
+    """``x-request-id`` of the handshake that opened ``connection``, if OpenAI sent one.
+
+    ``AsyncRealtimeConnection._connection`` is the websockets connection and its
+    ``response`` the handshake response (a private SDK attribute, so every step
+    tolerates its absence).
+    """
+    try:
+        response = getattr(getattr(connection, "_connection", None), "response", None)
+        return _handshake_request_id(getattr(response, "headers", None))
+    except Exception:  # diagnostics only: a private attribute must never break a connect
+        return None
+
+
+def _failed_handshake_request_id(exc: BaseException) -> str | None:
+    if isinstance(exc, InvalidStatus):
+        return _handshake_request_id(exc.response.headers)
+    return None
+
 
 # Language code to human-readable name mapping
 LANGUAGE_NAMES: dict[str, str] = {
@@ -164,22 +301,43 @@ class GPTRealtimeSession:
 
     def __init__(
         self,
-        db: AsyncSession,
+        db: AsyncSession | None,
         user_id: int,
         agent_config: dict[str, Any],
         session_id: str | None = None,
         workspace_id: uuid.UUID | None = None,
+        *,
+        db_scope: DbScope | None = None,
+        call_id: str | None = None,
     ) -> None:
         """Initialize GPT Realtime session.
 
         Args:
-            db: Database session
+            db: A database session shared by everything this session does, for
+                callers whose own session is short (the embed widget). A phone
+                call or a browser call passes ``db_scope`` instead and ``None``
+                here: the session lasts minutes, and a session held that long
+                keeps a pooled connection for all of them.
+            db_scope: Opens a short-lived session for each read or tool call, so
+                no connection is held while the model or the carrier is awaited.
             user_id: User ID (int, from users.id)
             agent_config: Agent configuration (system prompt, enabled integrations, etc.)
             session_id: Optional session ID
             workspace_id: Workspace UUID (required for API key isolation)
+            call_id: The id the call is known by outside this process: the
+                carrier's call id for a phone call, the conversation id for a
+                browser or embed socket. Bound into every log line.
         """
-        self.db = db
+        if db_scope is None:
+            shared = db
+
+            @contextlib.asynccontextmanager
+            async def _borrowed() -> AsyncIterator[AsyncSession]:
+                yield shared  # type: ignore[misc]
+
+            self._db_scope: Any = _borrowed
+        else:
+            self._db_scope = db_scope
         self.user_id = user_id  # int for ToolRegistry (Contact queries)
         self.user_id_uuid = user_id_to_uuid(user_id)  # UUID for UserSettings queries
         self.workspace_id = workspace_id  # For workspace-isolated API key lookup
@@ -216,9 +374,14 @@ class GPTRealtimeSession:
         self.logger = logger.bind(
             component="gpt_realtime",
             session_id=self.session_id,
+            call_id=call_id,
             user_id=str(user_id),
             workspace_id=str(workspace_id) if workspace_id else None,
         )
+        # OpenAI's own ids for this session, learned from ``session.created``
+        # and the handshake response.
+        self.openai_session_id: str | None = None
+        self.openai_request_id: str | None = None
 
     async def initialize(self) -> None:
         """Initialize the Realtime session with internal tools."""
@@ -226,9 +389,23 @@ class GPTRealtimeSession:
 
         # Get user's API keys from settings (uses UUID)
         # Workspace isolation: only use workspace-specific API keys, no fallback
-        user_settings = await get_user_api_keys(
-            self.user_id_uuid, self.db, workspace_id=self.workspace_id
-        )
+        # One short session for everything read here, released before the
+        # key checks (which may resolve a hostname) and before the model is
+        # connected to.
+        async with self._db_scope() as db:
+            user_settings = await get_user_api_keys(
+                self.user_id_uuid, db, workspace_id=self.workspace_id
+            )
+            integrations: dict[str, Any] = {}
+            if user_settings and self.workspace_id:
+                integrations = await get_workspace_integrations(
+                    self.user_id_uuid, self.workspace_id, db
+                )
+            # The registry is only asked for tool definitions; every tool call
+            # runs on a registry bound to its own session (``handle_tool_call``).
+            self.tool_registry = ToolRegistry(
+                db, self.user_id, integrations=integrations, workspace_id=self.workspace_id
+            )
 
         if not user_settings:
             self.logger.warning("workspace_missing_settings", workspace_id=str(self.workspace_id))
@@ -274,18 +451,6 @@ class GPTRealtimeSession:
             self._azure_deployment_name = None
             self.logger.info("using_openai_direct")
 
-        # Get integration credentials for the workspace
-        integrations: dict[str, Any] = {}
-        if self.workspace_id:
-            integrations = await get_workspace_integrations(
-                self.user_id_uuid, self.workspace_id, self.db
-            )
-
-        # Initialize tool registry with enabled tools and workspace context
-        self.tool_registry = ToolRegistry(
-            self.db, self.user_id, integrations=integrations, workspace_id=self.workspace_id
-        )
-
         self.tool_registry.set_call_context(self.call_context)
 
         # Connect to OpenAI Realtime API
@@ -313,13 +478,17 @@ class GPTRealtimeSession:
             model = self._realtime_model
             self.logger.info("connecting_to_openai_realtime", model=model)
 
+        connect_started = time.monotonic()
         try:
-            # GA realtime namespace (client.realtime), not client.beta.realtime.
-            # The two namespaces emit different event names for the same events:
-            # beta sends response.audio.delta, GA sends response.output_audio.delta.
-            # Event handlers across gpt_realtime/telephony_ws/embed are on the GA
-            # names, so this must stay on the GA namespace or nothing will match.
-            self.connection = await self.client.realtime.connect(model=model).__aenter__()
+            try:
+                self.connection = await self._open_connection_with_retry(model)
+            except BaseException:
+                self._observe_connect(connect_started, ok=False)
+                raise
+            self._observe_connect(connect_started, ok=True)
+            self.openai_request_id = _connection_request_id(self.connection)
+            if self.openai_request_id:
+                self.logger = self.logger.bind(openai_request_id=self.openai_request_id)
 
             self.logger.info("realtime_connection_established")
 
@@ -330,7 +499,81 @@ class GPTRealtimeSession:
 
         except Exception as e:
             log_exception(self.logger, "realtime_connection_failed", e)
+            # ``initialize`` failing means ``cleanup`` never runs: a socket that
+            # opened but could not be configured would otherwise leak.
+            if self.connection is not None:
+                connection, self.connection = self.connection, None
+                with contextlib.suppress(Exception):
+                    await connection.close()
             raise
+
+    def _observe_connect(self, started: float, *, ok: bool) -> None:
+        """Total connect time, retries and backoff included, by outcome."""
+        record_realtime_connect(
+            provider=self._openai_provider,
+            tier=self.agent_config.get("pricing_tier"),
+            seconds=time.monotonic() - started,
+            ok=ok,
+        )
+
+    async def _open_connection_with_retry(self, model: str) -> Any:
+        """Open the Realtime websocket, retrying a refused handshake briefly.
+
+        A 429, a 5xx or a connect error is retried with jittered exponential
+        backoff until ``REALTIME_CONNECT_RETRY_BUDGET_S`` is spent; any other
+        failure stops at once. Each attempt is bounded by the remaining budget,
+        with a floor of ``_MIN_ATTEMPT_S`` (0.5 s), so a hung connect cannot
+        outlast it. Every failure ends as :class:`RealtimeConnectError`,
+        counted by code.
+        """
+        assert self.client is not None
+        budget = settings.REALTIME_CONNECT_RETRY_BUDGET_S
+        started = time.monotonic()
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                # GA realtime namespace (client.realtime), not client.beta.realtime.
+                # The two namespaces emit different event names for the same events:
+                # beta sends response.audio.delta, GA sends response.output_audio.delta.
+                # Event handlers across gpt_realtime/telephony_ws/embed are on the GA
+                # names, so this must stay on the GA namespace or nothing will match.
+                # Each attempt is bounded by what is left of the budget (websockets'
+                # own open timeout is 10 s), so a hung connect cannot outlast it.
+                left = budget - (time.monotonic() - started)
+                async with asyncio.timeout(max(left, _MIN_ATTEMPT_S)):
+                    return await self.client.realtime.connect(model=model).__aenter__()
+            except Exception as exc:
+                if isinstance(exc, InvalidStatus):
+                    code = _handshake_error_code(exc)
+                elif isinstance(exc, TimeoutError):
+                    code = "handshake_timeout"
+                else:
+                    code = "connect_error"
+                retryable = _is_retryable_handshake_error(exc)
+                delay = _CONNECT_BACKOFF_BASE_S * 2 ** (attempt - 1)
+                delay *= random.uniform(0.5, 1.0)  # noqa: S311 - jitter, not security
+                left = budget - (time.monotonic() - started)
+                if not retryable or delay >= left:
+                    record_fatal_provider_error(code)
+                    self.logger.error(  # noqa: TRY400 - the message can quote the request
+                        "realtime_handshake_failed",
+                        openai_request_id=_failed_handshake_request_id(exc),
+                        error_code=code,
+                        status=_handshake_status(exc),
+                        attempts=attempt,
+                        retryable=retryable,
+                    )
+                    raise RealtimeConnectError(code, _handshake_status(exc)) from exc
+                self.logger.warning(
+                    "realtime_handshake_retry",
+                    openai_request_id=_failed_handshake_request_id(exc),
+                    error_code=code,
+                    status=_handshake_status(exc),
+                    attempt=attempt,
+                    delay_s=round(delay, 3),
+                )
+                await asyncio.sleep(delay)
 
     async def _configure_session(self) -> None:
         """Configure Realtime API session with agent settings and internal tools."""
@@ -358,10 +601,11 @@ class GPTRealtimeSession:
         if self.workspace_id:
             from app.models.workspace import Workspace
 
-            result = await self.db.execute(
-                select(Workspace).where(Workspace.id == self.workspace_id)
-            )
-            workspace = result.scalar_one_or_none()
+            async with self._db_scope() as db:
+                result = await db.execute(
+                    select(Workspace).where(Workspace.id == self.workspace_id)
+                )
+                workspace = result.scalar_one_or_none()
             if workspace and workspace.settings:
                 workspace_timezone = workspace.settings.get("timezone", "UTC")
 
@@ -479,7 +723,17 @@ class GPTRealtimeSession:
             return {"success": False, "error": "That tool is not available on this call"}
 
         # Execute tool via internal tool registry
-        result = await self.tool_registry.execute_tool(tool_name, arguments)
+        # On its own short session: the call's other tools and the audio loop
+        # share nothing with it, and the connection goes back to the pool when
+        # the tool is done instead of when the call is.
+        async with self._db_scope() as db:
+            registry = self.tool_registry.with_db(db)
+            try:
+                result = await registry.execute_tool(tool_name, arguments)
+            finally:
+                # The bound registry builds its integration clients lazily and
+                # is discarded with this call: close what it opened.
+                await registry.close()
 
         return result
 
@@ -515,15 +769,9 @@ class GPTRealtimeSession:
                         # Transcription available in event.transcript
                         pass
 
-                    # Handle errors
-                    elif event_type == "error":
-                        err = event.error
-                        self.logger.error(
-                            "realtime_api_error",
-                            error_type=getattr(err, "type", None),
-                            error_code=getattr(err, "code", None),
-                            error=scrub_text(getattr(err, "message", "")),
-                        )
+                    # Handle errors, and learn OpenAI's session id
+                    elif event_type in ("error", "session.created"):
+                        self.observe_event(event)
 
                 except Exception as e:
                     log_exception(self.logger, "event_processing_error", e)
@@ -531,6 +779,31 @@ class GPTRealtimeSession:
         except Exception as e:
             log_exception(self.logger, "realtime_event_loop_error", e)
             raise
+
+    def note_session_created(self, event: Any) -> None:
+        """Record OpenAI's id for this session and bind it into every later log line."""
+        session = getattr(event, "session", None)
+        session_id = getattr(session, "id", None)
+        if self.openai_session_id or not isinstance(session_id, str) or not session_id:
+            return
+        self.openai_session_id = session_id[:100]
+        self.logger = self.logger.bind(openai_session_id=self.openai_session_id)
+        self.logger.info("realtime_session_created", model=getattr(session, "model", None))
+
+    def observe_event(self, event: Any) -> None:
+        """Log what a server event says about the session (``session.created``, ``error``).
+
+        For the loops that forward events and do not judge errors themselves;
+        the phone bridge calls ``note_session_created`` and logs its own errors.
+        """
+        event_type = getattr(event, "type", None)
+        if event_type == "session.created":
+            self.note_session_created(event)
+        elif event_type == "error":
+            self.logger.error(
+                "realtime_api_error",
+                **provider_error_fields(event, self.openai_session_id),
+            )
 
     async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
         """Handle function call from GPT Realtime.
@@ -552,7 +825,7 @@ class GPTRealtimeSession:
         except json.JSONDecodeError as e:
             self.logger.warning(
                 "function_call_json_parse_error",
-                call_id=call_id,
+                tool_call_id=call_id,
                 tool_name=name,
                 raw_arguments=describe_value(event.arguments),
                 error=str(e),
@@ -569,7 +842,29 @@ class GPTRealtimeSession:
             return {"success": False, "error": "Invalid JSON arguments"}
 
         # Execute tool via internal tool registry
-        result = await self.handle_tool_call({"name": name, "arguments": arguments})
+        # The tool as a whole: a stuck CRM must not leave the caller in dead air, and a
+        # result the model never got is a result it cannot tell them about.
+        try:
+            result = await asyncio.wait_for(
+                self.handle_tool_call({"name": name, "arguments": arguments}),
+                timeout=settings.TOOL_CALL_TIMEOUT_S,
+            )
+        except TimeoutError:
+            self.logger.error(  # noqa: TRY400 - a timeout has no traceback worth keeping
+                "tool_call_timeout",
+                tool_call_id=call_id,
+                tool_name=name,
+                timeout_s=settings.TOOL_CALL_TIMEOUT_S,
+            )
+            # Never success: the tool was cancelled part-way, so whether it
+            # took effect is unknown and the model must not say it did.
+            result = {
+                "success": False,
+                "error": (
+                    "The action timed out and may not have completed. Tell the caller "
+                    "you could not complete it; do not say it was done."
+                ),
+            }
 
         # Send result back using SDK
         if self.connection:
@@ -585,7 +880,7 @@ class GPTRealtimeSession:
 
         self.logger.info(
             "function_call_completed",
-            call_id=call_id,
+            tool_call_id=call_id,
             tool_name=name,
             success=result.get("success"),
             action=result.get("action"),

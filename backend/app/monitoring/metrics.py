@@ -7,6 +7,7 @@ Feature-flagged via ENABLE_PROMETHEUS_METRICS.
 from __future__ import annotations
 
 import hmac
+import re
 
 import structlog
 from fastapi import APIRouter, Request, Response
@@ -48,9 +49,23 @@ CALLS_FAILED = Counter(
     registry=REGISTRY,
 )
 
+CALLS_REFUSED = Counter(
+    "synthiq_calls_refused_total",
+    "Calls turned away because the active-call cap was reached",
+    ["provider", "stage"],
+    registry=REGISTRY,
+)
+
 PROVIDER_ERRORS_IGNORED = Counter(
     "synthiq_realtime_provider_errors_ignored_total",
     "Realtime provider error events that did not end the call",
+    ["error_code"],
+    registry=REGISTRY,
+)
+
+PROVIDER_ERRORS_FATAL = Counter(
+    "synthiq_realtime_provider_errors_fatal_total",
+    "Realtime provider errors that ended the call, by error code",
     ["error_code"],
     registry=REGISTRY,
 )
@@ -61,6 +76,24 @@ CALLS_DURATION = Histogram(
     "Call duration in seconds",
     ["agent_id"],
     buckets=(5, 15, 30, 60, 120, 300, 600, 1800),
+    registry=REGISTRY,
+)
+
+# Latency to OpenAI and to the caller's first words. Labels are fixed sets
+# (see _provider_label, _tier_label), never ids.
+REALTIME_CONNECT_SECONDS = Histogram(
+    "synthiq_realtime_connect_seconds",
+    "Time to open the OpenAI Realtime connection, retries and backoff included",
+    ["provider", "tier", "outcome"],
+    buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 20),
+    registry=REGISTRY,
+)
+
+REALTIME_FIRST_AUDIO_SECONDS = Histogram(
+    "synthiq_realtime_first_audio_seconds",
+    "Time from the carrier's stream start to the first assistant audio sent to it",
+    ["provider", "tier"],
+    buckets=(0.25, 0.5, 1, 2, 3, 5, 8, 12, 20, 30, 60),
     registry=REGISTRY,
 )
 
@@ -106,12 +139,108 @@ def record_call_completed(agent_id: str, duration_seconds: float) -> None:
     )
 
 
+def record_call_refused(provider: str, stage: str) -> None:
+    """Count a call refused at the admission cap.
+
+    Args:
+        provider: ``telnyx`` or ``twilio``.
+        stage: ``webhook`` (answered with a busy message) or ``socket`` (media
+            stream closed after the webhook let it through).
+    """
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    CALLS_REFUSED.labels(provider=provider, stage=stage).inc()
+
+
 def record_benign_provider_error(error_code: str) -> None:
     """Count a provider error event the call carried on through."""
     if not settings.ENABLE_PROMETHEUS_METRICS:
         return
 
     PROVIDER_ERRORS_IGNORED.labels(error_code=error_code).inc()
+
+
+# The only labels the fatal-error counter ever takes. A code from the provider
+# that is not here is counted as ``other``; the raw code stays in the log.
+FATAL_ERROR_LABELS = frozenset(
+    {
+        "rate_limit_exceeded",
+        "insufficient_quota",
+        "billing_hard_limit_reached",
+        "billing_not_active",
+        "server_error",
+        "session_expired",
+        "invalid_request_error",
+        "invalid_api_key",
+        "model_not_found",
+        "handshake_timeout",
+        "connect_error",
+    }
+)
+_HANDSHAKE_STATUS = re.compile(r"^handshake_http_(\d)\d\d$")
+
+
+def _fatal_error_label(error_code: str | None) -> str:
+    if not error_code:
+        return "other"
+    if error_code in FATAL_ERROR_LABELS:
+        return error_code
+    match = _HANDSHAKE_STATUS.match(error_code)
+    return f"handshake_{match.group(1)}xx" if match else "other"
+
+
+def record_fatal_provider_error(error_code: str | None) -> None:
+    """Count a provider error that ended the call (or refused the handshake).
+
+    The code comes from the provider, so it is mapped to a fixed set of labels
+    (``FATAL_ERROR_LABELS``, ``handshake_<class>xx``, else ``other``).
+    """
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    PROVIDER_ERRORS_FATAL.labels(error_code=_fatal_error_label(error_code)).inc()
+
+
+_KNOWN_TIERS = frozenset({"budget", "balanced", "premium-mini", "premium"})
+_KNOWN_PROVIDERS = frozenset({"openai", "azure", "telnyx", "twilio"})
+
+
+def _tier_label(tier: object) -> str:
+    return tier if isinstance(tier, str) and tier in _KNOWN_TIERS else "other"
+
+
+def _provider_label(provider: object) -> str:
+    return provider if isinstance(provider, str) and provider in _KNOWN_PROVIDERS else "other"
+
+
+def record_realtime_connect(
+    provider: object, tier: object, seconds: float, *, ok: bool = True
+) -> None:
+    """Observe how long opening the Realtime connection took, retries included.
+
+    ``outcome`` is ``ok`` or ``failed``: a call that gave up after 20 s of
+    retries is the slow case this exists to show. A refusal is also counted by
+    code in ``record_fatal_provider_error``.
+    """
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    REALTIME_CONNECT_SECONDS.labels(
+        provider=_provider_label(provider),
+        tier=_tier_label(tier),
+        outcome="ok" if ok else "failed",
+    ).observe(seconds)
+
+
+def record_first_audio(carrier: object, tier: object, seconds: float) -> None:
+    """Observe carrier stream start (before the model connects) to first audio sent."""
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    REALTIME_FIRST_AUDIO_SECONDS.labels(
+        provider=_provider_label(carrier), tier=_tier_label(tier)
+    ).observe(seconds)
 
 
 def record_call_failed(agent_id: str, error_type: str) -> None:
