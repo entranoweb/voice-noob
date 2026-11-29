@@ -176,12 +176,15 @@ def test_scorecard_splits_the_lumped_ungraded_key(tmp_path: Path) -> None:
     card = build([batch_of(tmp_path, MIXED)])
     assert (card["reached"], card["graded"], card["passed"], card["not_reached"]) == (6, 3, 2, 2)
     assert card["attempted"] == 8
-    assert (card["ungraded"], card["void"], card["unscripted"]) == (1, 1, 1)
+    # "ungraded" keeps its old meaning (ungraded + void + ungradeable); the split is new keys.
+    assert (card["ungraded"], card["ungraded_only"], card["void"], card["unscripted"]) == (
+        2, 1, 1, 1,
+    )  # fmt: skip
     assert card["classes"]["not_reached"] == 2 and card["classes"]["unscripted"] == 1
     assert card["unscripted_words"] == {"c": [WORDS]}
     by = {s["scenario"]: s for s in card["scenarios"]}
     assert by["b"]["not_reached"] == 2 and by["b"]["graded"] == 0 and by["b"]["ungraded"] == 0
-    assert by["c"]["unscripted"] == 1 and by["d"]["void"] == 1 and by["e"]["ungraded"] == 1
+    assert by["c"]["unscripted"] == 1 and by["d"]["void"] == 1 and by["e"]["ungraded_only"] == 1
     page = render_html(card)
     assert "2 of 3 graded" in page and "Not reached" in page and WORDS in page
 
