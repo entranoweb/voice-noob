@@ -253,6 +253,8 @@ class TestProductionComposeFile:
             # Read by gunicorn.conf.py, not by Settings.
             "GUNICORN_WORKERS",
             "GUNICORN_MAX_REQUESTS",
+            # Read by prometheus_client and gunicorn.conf.py (multiprocess /metrics).
+            "PROMETHEUS_MULTIPROC_DIR",
         }
         backend = compose["services"]["backend"]["environment"]
 
