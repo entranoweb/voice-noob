@@ -122,7 +122,7 @@ def parse_conversation(conversation: dict[str, Any], call_ref: str = "") -> Trac
             or conversation.get("termination_reason")
             or ""
         ),
-        final=conversation.get("status") in ("done", "failed"),
+        final=conversation.get("status") == "done",
         provider_meta=from_elevenlabs(conversation),
     )
     for turn in conversation.get("transcript") or []:
@@ -235,20 +235,22 @@ class ElevenLabsTraceReader:
     async def read(self, call_ref: str) -> Trace:
         """Fetch the conversation, waiting until the platform has finished writing it.
 
-        A conversation is final when its status is ``done`` or ``failed``. Until
-        then its transcript can be missing the last turns and every tool result,
-        so one that never becomes final is an error, not a short trace.
+        A conversation is final when its status is ``done``, the one value the API
+        reference names as finished. ``failed`` stops the wait and is returned as it
+        stands, not final: the docs do not say what a failed record holds. A
+        conversation still ``processing`` (or anything else) when the wait runs out is
+        an error, not a short trace.
         """
         return parse_conversation(await self.fetch_raw(call_ref), call_ref)
 
     async def fetch_raw(self, call_ref: str) -> dict[str, Any]:
-        """The conversation exactly as the platform returned it, once it is final.
+        """The conversation exactly as the platform returned it, once it is ``done`` or ``failed``.
 
         ``read`` parses this; ``capture`` keeps it. Same wait, same refusals.
         """
         deadline = asyncio.get_running_loop().time() + self._wait_s
         last: dict[str, Any] = {}
-        final = False
+        stopped = False
         async with httpx.AsyncClient(timeout=30, transport=self._transport) as client:
             while True:
                 # 429 and 5xx wait (Retry-After, else backoff) and retry within bounds; when
@@ -266,7 +268,7 @@ class ElevenLabsTraceReader:
                 if response.status_code == 200:
                     last = response.json()
                     if last.get("status") in ("done", "failed"):
-                        final = True
+                        stopped = True
                         break
                 elif response.status_code not in (404, 425):
                     response.raise_for_status()
@@ -275,7 +277,7 @@ class ElevenLabsTraceReader:
                 await self._sleep(self._poll_s)
         if not last:
             raise RuntimeError(f"conversation {call_ref} could not be read")
-        if not final:
+        if not stopped:
             raise TraceNotFinal(
                 f"conversation {call_ref} was still {last.get('status')!r} "
                 f"after {self._wait_s:.0f}s"
