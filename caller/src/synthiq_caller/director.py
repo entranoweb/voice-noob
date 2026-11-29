@@ -256,6 +256,12 @@ class Director:
         with contextlib.suppress(Exception):
             await self.leg.close()
         self.record.call_ref = self.leg.call_ref
+        # A leg that lost its ears (a dead transcriber) saw no agent words for some or
+        # all of the call: whatever ended it, no check on the agent's words can count.
+        fault = str(getattr(self.leg, "rig_fault", "") or "")
+        if fault and not (self.record.ended or "").startswith("rig error"):
+            self._note("rig_fault", text=fault)
+            self.record.ended = fault
         self.record.duration_s = round(self._now(), 2)
         return self.record
 
@@ -280,8 +286,11 @@ class Director:
                 self.tracker.interrupted(now)
                 self._note("interrupted")
             elif isinstance(event, Closed):
-                self.record.ended = (
-                    self.record.ended or f"agent ended the call {event.reason}".strip()
+                # A leg that closes the call for a fault of the rig says so itself.
+                self.record.ended = self.record.ended or (
+                    event.reason
+                    if event.reason.startswith("rig error")
+                    else f"agent ended the call {event.reason}".strip()
                 )
                 self._note("closed", reason=event.reason)
                 return
