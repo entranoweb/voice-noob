@@ -627,7 +627,11 @@ def plan_resume(
                 "continue from the middle; move those run files out and start the chain again "
                 "in a new directory. Nothing was placed."
             )
-    tried = attempts.read_all(root)
+    # Only this batch's own notes count. A directory can hold earlier batches, and their notes
+    # are keyed by the same slots; a slot an earlier batch placed says nothing about this one.
+    tried = {
+        key: note for key, note in attempts.read_all(root).items() if note.get("batch") == batch
+    }
     remaining: list[dict[str, Any]] = []
     unrecorded: list[dict[str, Any]] = []
     redialled: list[dict[str, Any]] = []

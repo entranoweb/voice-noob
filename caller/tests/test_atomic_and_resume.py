@@ -572,6 +572,28 @@ def test_resume_does_not_redial_a_call_that_was_started_but_never_stored(
     assert [b["scenario_file"] for b in blocked] == [NAMES[2]]  # counted in the summary
 
 
+def test_another_batchs_attempt_note_is_not_this_batchs(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Batch b001 placed every slot in this directory; b002 began here and stopped before any.
+
+    The old notes are keyed by the same slots, but they belong to b001: resuming b002 must
+    place its three calls, not skip them as "placed, outcome not recorded".
+    """
+    out = work / "runs"
+    (out / "batch.json").unlink()
+    document = stored(out, "manifest.json")
+    second = json.loads(json.dumps(document["entries"][0]))
+    second["id"], second["status"], second["ended"] = "b002", "running", None
+    document["entries"].append(second)
+    write_json(out / "manifest.json", document)
+    dialled = counted_legs(monkeypatch)
+    assert resume(work, out) == 0
+    assert sorted(dialled) == sorted(NAMES[:3])  # none skipped on b001's notes
+    blocked = stored(out, "batch.json").get("blocked", [])
+    assert blocked == []
+
+
 def test_redial_unrecorded_dials_it_again_when_asked(
     work: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
