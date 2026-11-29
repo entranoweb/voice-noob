@@ -161,8 +161,8 @@ def open_phone_batch(args: argparse.Namespace, env: Mapping[str, str], out: Path
             window_s=args.trace_window,
             match_caller_number=not args.trace_ignore_caller_number,
             api=api,
+            claimed=claimed_in(out),
         )
-        finder.claim(claimed_in(out))
         inner = ElevenLabsTraceReader(key, api=api)
 
     rest = TwilioRest(credentials)

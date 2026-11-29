@@ -103,6 +103,7 @@ class ElevenLabsNumberTimeFinder:
         match_caller_number: bool = True,
         api: str = ELEVENLABS_API,
         client: httpx.AsyncClient | None = None,
+        claimed: Iterable[str] = (),
     ) -> None:
         self._key = api_key
         self._agent_id = agent_id
@@ -110,7 +111,7 @@ class ElevenLabsNumberTimeFinder:
         self._match_caller = match_caller_number
         self._api = api
         self._client = client
-        self._claimed: set[str] = set()
+        self._claimed: set[str] = {c for c in claimed if c}
 
     def claim(self, conversation_ids: Iterable[str]) -> None:
         """Conversations that belong to calls already placed; none can be this call's."""

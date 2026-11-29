@@ -158,7 +158,7 @@ platform files the call under another id, for the inbound leg it answered, so
 the trace has to be looked for.
 
 For ElevenLabs the lookup lists conversations that started within
-`--trace-window` seconds (default 120) either side of the call, limited to
+`--trace-window` seconds (default 15, a clock-skew allowance) either side of the call's own dial and hang-up times, so the call before it on the same pair of numbers is outside the window; conversations an earlier call of the batch (or an earlier run in the directory) already took are left out. A lookup that finds nothing is repeated with growing pauses for a bounded time (about 45 s, lookups included); one that finds two stops at once. It is limited to
 `--agent` when given, and keeps those whose `metadata.phone_call` shows an
 inbound call to the dialled number (`agent_number`) from the caller's number
 (`external_number`). `--trace-ignore-caller-number` drops the last condition,
