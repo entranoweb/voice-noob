@@ -1066,8 +1066,9 @@ def _main(argv: list[str] | None = None) -> int:
     bat.add_argument(
         "--trace-window",
         type=float,
-        default=120.0,
-        help="phone: seconds either side of the call in which to look for its trace",
+        default=15.0,
+        help="phone: clock-skew seconds around the call's own dial and hang-up times "
+        "in which to look for its trace",
     )
     bat.add_argument(
         "--trace-ignore-caller-number",
@@ -1208,7 +1209,7 @@ def _main(argv: list[str] | None = None) -> int:
         help="fetch every trace again, for runs stored by an older version of the reader",
     )
     reg.add_argument("--leg", choices=["elevenlabs-socket", "phone"], default="elevenlabs-socket")
-    reg.add_argument("--trace-window", type=float, default=120.0, help="phone: seconds")
+    reg.add_argument("--trace-window", type=float, default=15.0, help="phone: skew seconds")
     reg.add_argument("--agent", default="-")
     reg.add_argument("--trace", choices=TRACES, default="elevenlabs", help="where the trace is")
     reg.add_argument("--env-file", default=None)

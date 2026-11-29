@@ -151,7 +151,7 @@ def open_phone_batch(args: argparse.Namespace, env: Mapping[str, str], out: Path
                 "Pass --no-trace to place calls that will not be graded"
             )
         from synthiq_caller.traces.elevenlabs import ElevenLabsTraceReader
-        from synthiq_caller.traces.lookup import ElevenLabsNumberTimeFinder
+        from synthiq_caller.traces.lookup import ElevenLabsNumberTimeFinder, claimed_in
 
         api = api_from_args(args, env)
 
@@ -162,6 +162,7 @@ def open_phone_batch(args: argparse.Namespace, env: Mapping[str, str], out: Path
             match_caller_number=not args.trace_ignore_caller_number,
             api=api,
         )
+        finder.claim(claimed_in(out))
         inner = ElevenLabsTraceReader(key, api=api)
 
     rest = TwilioRest(credentials)
