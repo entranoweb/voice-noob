@@ -129,24 +129,42 @@ def _playback_now() -> float:
 
 
 @dataclass
+class _PlayedItem:
+    """One assistant audio item (and content part) queued on the carrier."""
+
+    item_id: str
+    content_index: int
+    first_sent_at: float
+    sent_bytes: int = 0
+
+    @property
+    def sent_ms(self) -> int:
+        return self.sent_bytes // ULAW_BYTES_PER_MS
+
+
+@dataclass
 class _Playback:
-    """How much of the assistant item now playing the caller can have heard.
+    """How much of each assistant item the caller can have heard.
 
     The model produces audio faster than real time, so when the caller cuts in
     the bridge has forwarded more than they heard (30 s of audio in 3 s, caller
-    cuts in at 5 s). ``conversation.item.truncate`` takes the point to cut the
+    cuts in at 5 s). ``conversation.item.truncate`` takes the point to cut an
     item at, and the carrier plays at wall-clock speed from the first byte, so
-    the cut point is the smaller of what was sent and the time since the item's
-    first byte went out. Never past what was sent: the model rejects that.
+    the cut point is the smaller of what was sent and the time elapsed on the
+    carrier's playback timeline. Never past what was sent: the model rejects that.
+
+    One response can produce several audio items (A, then B). The carrier plays
+    them back to back, so B starts when A's audio ends, not when B's first byte
+    was sent. On an interruption the item audible at that moment is cut at its
+    played position, items queued behind it that were never heard are cut to 0,
+    and items already played in full are left alone: the model's context must
+    hold no text the caller did not hear.
 
     An item that was cut is remembered: deltas of it still in flight when the
     caller spoke are dropped, not forwarded after the clear or counted afresh.
     """
 
-    item_id: str | None = None
-    content_index: int = 0
-    sent_bytes: int = 0
-    first_sent_at: float = 0.0
+    items: list[_PlayedItem] = field(default_factory=list)
     response_finished: bool = False
     truncated_items: set[str] = field(default_factory=set)
 
@@ -156,63 +174,91 @@ class _Playback:
     def sent(self, item_id: str | None, content_index: int, byte_count: int) -> None:
         if not item_id or byte_count <= 0 or self.is_cut(item_id):
             return
-        if item_id != self.item_id or content_index != self.content_index:
-            self.item_id, self.content_index, self.sent_bytes = item_id, content_index, 0
-            self.first_sent_at = _playback_now()
+        now = _playback_now()
+        if self.items and now >= self._timeline_end():
+            # Everything before this was played in full: nothing left to cut.
+            self.items.clear()
+        current = self.items[-1] if self.items else None
+        if current is None or (current.item_id, current.content_index) != (item_id, content_index):
+            current = _PlayedItem(item_id, content_index, now)
+            self.items.append(current)
         self.response_finished = False
-        self.sent_bytes += byte_count
+        current.sent_bytes += byte_count
 
     def response_done(self) -> None:
         self.response_finished = True
 
-    def _sent_ms(self) -> int:
-        return self.sent_bytes // ULAW_BYTES_PER_MS
+    def _layout(self) -> list[tuple[_PlayedItem, float]]:
+        """Each item with the clock time its audio starts playing, back to back."""
+        out: list[tuple[_PlayedItem, float]] = []
+        cursor = 0.0
+        for entry in self.items:
+            start = max(cursor, entry.first_sent_at)
+            out.append((entry, start))
+            cursor = start + entry.sent_ms / 1000
+        return out
 
-    def _played_ms(self) -> int:
-        return int((_playback_now() - self.first_sent_at) * 1000)
+    def _timeline_end(self) -> float:
+        layout = self._layout()
+        if not layout:
+            return 0.0
+        last, start = layout[-1]
+        return start + last.sent_ms / 1000
 
     @property
     def active(self) -> bool:
-        """Whether the carrier may still be playing this item's audio.
+        """Whether the carrier may still be playing any item's audio.
 
         Not once the response is done and wall-clock playback has caught up with
         everything sent: the caller then heard it all and speaking is a normal
         turn, not an interruption.
         """
-        if self.item_id is None or self.sent_bytes <= 0:
+        if not self.items or all(i.sent_bytes <= 0 for i in self.items):
             return False
-        return not (self.response_finished and self._played_ms() >= self._sent_ms())
+        return not (self.response_finished and _playback_now() >= self._timeline_end())
 
-    def interrupt(self) -> tuple[str, int, int] | None:
-        """(item_id, content_index, audio_end_ms) to truncate at, or None.
+    def interrupt(self) -> list[tuple[str, int, int]]:
+        """(item_id, content_index, audio_end_ms) cuts to send, oldest first.
 
-        Consumes the playback and remembers the item as cut, so the same
+        Consumes the playback and remembers every cut item, so the same
         interruption cannot truncate twice and its late deltas are dropped.
         """
-        if not self.active or self.item_id is None:
-            return None
-        item_id, content_index = self.item_id, self.content_index
-        audio_end_ms = min(self._sent_ms(), self._played_ms())
-        self.truncated_items.add(item_id)
-        self.item_id, self.content_index, self.sent_bytes = None, 0, 0
-        return (item_id, content_index, audio_end_ms) if audio_end_ms > 0 else None
+        if not self.active:
+            return []
+        now = _playback_now()
+        cuts: list[tuple[str, int, int]] = []
+        layout = self._layout()
+        for index, (entry, start) in enumerate(layout):
+            played_ms = int((now - start) * 1000)
+            # An earlier item heard in full stays as it is. The last one is
+            # always cut: the model may still be generating it, and its late
+            # deltas must be dropped.
+            if played_ms >= entry.sent_ms and index < len(layout) - 1:
+                continue
+            self.truncated_items.add(entry.item_id)
+            audio_end_ms = min(max(played_ms, 0), entry.sent_ms)
+            if audio_end_ms == 0 and index == 0:
+                continue  # nothing of the first item was heard and nothing to align
+            cuts.append((entry.item_id, entry.content_index, audio_end_ms))
+        self.items.clear()
+        return cuts
 
 
 async def _truncate_to_playback(
     realtime_session: GPTRealtimeSession, playback: _Playback, log: Any
 ) -> None:
-    """Tell the model where the caller cut in on the assistant item that was playing."""
-    cut = playback.interrupt()
-    if cut is None or not realtime_session.connection:
+    """Tell the model where the caller cut in on the assistant audio that was queued."""
+    cuts = playback.interrupt()
+    if not cuts or not realtime_session.connection:
         return
-    item_id, content_index, audio_end_ms = cut
-    try:
-        await realtime_session.connection.conversation.item.truncate(
-            item_id=item_id, content_index=content_index, audio_end_ms=audio_end_ms
-        )
-        log.info("barge_in_truncated", item_id=item_id, audio_end_ms=audio_end_ms)
-    except Exception as err:
-        log_exception(log, "barge_in_truncate_failed", err)
+    for item_id, content_index, audio_end_ms in cuts:
+        try:
+            await realtime_session.connection.conversation.item.truncate(
+                item_id=item_id, content_index=content_index, audio_end_ms=audio_end_ms
+            )
+            log.info("barge_in_truncated", item_id=item_id, audio_end_ms=audio_end_ms)
+        except Exception as err:
+            log_exception(log, "barge_in_truncate_failed", err)
 
 
 class _CallClock:

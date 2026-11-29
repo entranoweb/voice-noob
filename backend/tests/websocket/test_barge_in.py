@@ -293,3 +293,66 @@ class TestBargeIn:
 
         assert truncates == [{"item_id": "item-a", "content_index": 0, "audio_end_ms": 1500}]
         assert len(_clears(frames)) == 1
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestBargeInSeveralItems:
+    """One response can carry two audio items; the carrier plays them back to back.
+
+    OpenAI ``conversation.item.truncate``: "to ensure there is not text in the
+    context that hasn't been heard by the user", so every item the caller did
+    not fully hear is cut, the unheard ones to 0.
+    """
+
+    @pytest.mark.asyncio
+    async def test_first_item_played_in_full_only_the_second_is_cut_at_its_position(
+        self, open_call: Any, clock: _Clock
+    ) -> None:
+        async with open_call.call() as call:
+            truncates = _watch_truncates()
+            _delta("item-a", 1000)
+            _delta("item-b", 2000)
+            # A plays 0-1000 ms, B plays 1000-3000 ms; the caller cuts in at 1500.
+            await clock.advance_ms(1500)
+            _speech_started()
+            await _settle()
+            await call.ws.drain(deadline_s=0.2)
+
+        assert truncates == [{"item_id": "item-b", "content_index": 0, "audio_end_ms": 500}]
+
+    @pytest.mark.asyncio
+    async def test_interrupting_the_first_item_cuts_it_and_empties_the_queued_second(
+        self, open_call: Any, clock: _Clock
+    ) -> None:
+        async with open_call.call() as call:
+            truncates = _watch_truncates()
+            _delta("item-a", 3000)
+            _delta("item-b", 2000)
+            await clock.advance_ms(1200)
+            _speech_started()
+            await _settle()
+            await call.ws.drain(deadline_s=0.2)
+
+        assert truncates == [
+            {"item_id": "item-a", "content_index": 0, "audio_end_ms": 1200},
+            {"item_id": "item-b", "content_index": 0, "audio_end_ms": 0},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_late_deltas_of_either_item_are_dropped_after_the_cut(
+        self, open_call: Any, clock: _Clock
+    ) -> None:
+        async with open_call.call() as call:
+            _watch_truncates()
+            _delta("item-a", 3000)
+            _delta("item-b", 2000)
+            await clock.advance_ms(1200)
+            _speech_started()
+            await _settle()
+            await call.ws.drain(deadline_s=0.2)
+            _delta("item-a", 50)
+            _delta("item-b", 50)
+            await _settle()
+            late = await call.ws.drain(deadline_s=0.2)
+
+        assert _media(late) == []
