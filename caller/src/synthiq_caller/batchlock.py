@@ -8,6 +8,7 @@ second is refused at once, before it reads or dials anything.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import os
 from collections.abc import Iterator
@@ -38,7 +39,5 @@ def hold(directory: str | Path) -> Iterator[None]:
     finally:
         os.close(descriptor)  # closing the descriptor drops the lock
         if created:
-            try:
-                root.rmdir()  # a batch that stopped before writing anything leaves no directory
-            except OSError:
-                pass
+            with contextlib.suppress(OSError):  # not empty: the batch wrote something
+                root.rmdir()  # one that stopped before writing anything leaves no directory
