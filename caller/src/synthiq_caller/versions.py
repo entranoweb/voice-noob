@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from synthiq_caller.grading import NOT_REACHED
 from synthiq_caller.traces.meta import group_key, is_known, label, unknown
 
 Key = tuple[str, str, str, str]
@@ -47,8 +48,11 @@ class VersionTally:
     runs: int = 0
     passed: int = 0
     failed: int = 0
-    # Placed and neither passed nor failed (void, ungraded, ungradeable).
+    # Placed and neither passed nor failed (void, ungraded, ungradeable, unscripted).
     other: int = 0
+    # Calls that never connected or in which the agent never spoke. In no graded count, and
+    # never what makes a batch "mixed": like an ungraded call they carry no result.
+    not_reached: int = 0
     # Every distinct reason a call in an unknown group gives, with how many calls gave it.
     # The group is one (unknown is one version-less group however it came about), but its
     # label says which causes are in it.
@@ -57,6 +61,10 @@ class VersionTally:
     @property
     def graded(self) -> int:
         return self.passed + self.failed
+
+    @property
+    def reached(self) -> int:
+        return self.runs - self.not_reached
 
     @property
     def known(self) -> bool:
@@ -74,6 +82,8 @@ class VersionTally:
             self.passed += 1
         elif outcome == "failed":
             self.failed += 1
+        elif outcome == NOT_REACHED:
+            self.not_reached += 1
         else:
             self.other += 1
         reason = meta.get("version_unknown_reason")
@@ -107,6 +117,8 @@ class VersionTally:
             else [{"reason": r, "calls": n} for r, n in self.reasons.items()],
             "label": self.label(),
             "calls": self.runs,
+            "reached": self.reached,
+            "not_reached": self.not_reached,
             "passed": self.passed,
             "failed": self.failed,
             "graded": self.graded,
@@ -138,6 +150,7 @@ def merge(into: dict[Key, VersionTally], other: dict[Key, VersionTally]) -> None
         total.passed += one.passed
         total.failed += one.failed
         total.other += one.other
+        total.not_reached += one.not_reached
         for reason, count in one.reasons.items():
             total.note_reason(reason, count)
 
@@ -182,7 +195,9 @@ def lines(versions: dict[Key, VersionTally], labels: list[str] | None = None) ->
     for key in sorted(versions):
         one = versions[key]
         out.append(
-            f"  {one.label()}: {one.runs} call(s), {one.passed} passed of {one.graded} graded"
+            f"  {one.label()}: {one.runs} call(s), {one.reached} reached, "
+            f"{one.passed} passed of {one.graded} graded"
+            + (f", {one.not_reached} not reached" if one.not_reached else "")
             + (f", {one.other} not graded" if one.other else "")
         )
     if len(versions) > 1:

@@ -717,6 +717,7 @@ def _version_section(report: dict[str, Any]) -> list[str]:
             [
                 _e(g["label"]),
                 str(g["calls"]),
+                f"{g['reached']} reached, {g['not_reached']} not reached",
                 f"{g['passed']} of {g['graded']}",
                 (_span("ok", "met") if judged["met"] else _span("bad", "not met"))
                 if judged
@@ -729,6 +730,7 @@ def _version_section(report: dict[str, Any]) -> list[str]:
             [
                 ("Version, as the calls' own records state it", False),
                 ("Calls", True),
+                ("Reached", True),
                 ("Passed of graded", True),
                 ("Judged alone", False),
             ],

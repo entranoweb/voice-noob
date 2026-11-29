@@ -631,11 +631,22 @@ def _versions(card: dict[str, Any]) -> list[str]:
         )
     parts.append(
         _table(
-            [("Agent version", False), ("Calls", True), ("Passed", True), ("Failed", True)],
+            [
+                ("Agent version", False),
+                ("Calls", True),
+                ("Reached", True),
+                ("Not reached", True),
+                ("Graded", True),
+                ("Passed", True),
+                ("Failed", True),
+            ],
             [
                 [
                     _e(v["label"]),
                     str(v["calls"]),
+                    str(v["reached"]),
+                    str(v["not_reached"]),
+                    str(v["graded"]),
                     str(v["passed"]),
                     str(v["failed"]),
                 ]

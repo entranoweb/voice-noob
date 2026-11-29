@@ -275,8 +275,8 @@ def two_versions(root: Path, passed_v1: int = 59, passed_v2: int = 59, failed_v2
 def test_the_report_splits_calls_by_version_and_flags_a_mix(tmp_path: Path) -> None:
     out = two_versions(tmp_path, 3, 2)
     text = render(summarise(out))
-    assert "elevenlabs/agent-a version ver-1: 3 call(s), 3 passed of 3 graded" in text
-    assert "elevenlabs/agent-a version ver-2: 2 call(s), 2 passed of 2 graded" in text
+    assert "elevenlabs/agent-a version ver-1: 3 call(s), 3 reached, 3 passed of 3 graded" in text
+    assert "elevenlabs/agent-a version ver-2: 2 call(s), 2 reached, 2 passed of 2 graded" in text
     assert "WARNING: these calls reached 2 different agent version groups" in text
 
 
@@ -554,3 +554,65 @@ def test_an_unknown_group_lists_every_cause_with_its_count(tmp_path: Path) -> No
     assert "no trace was read for this call" in text and "[2 call(s)]" in text
     (tally,) = summary.versions.values()
     assert [(r["calls"]) for r in tally.to_json()["unknown_reasons"]] == [3, 2]
+
+
+# --- not-reached calls (#91) ------------------------------------------------------------
+
+
+def test_a_version_group_carries_reached_graded_and_passed_counts(tmp_path: Path) -> None:
+    out = run_directory(
+        tmp_path,
+        ["passed", "failed", "not_reached", "not_reached", "passed"],
+        extra=tagged([V1, V1, V1, V1, V2]),
+    )
+    summary = summarise(out)
+    by_version = {t.meta["agent_version"]: t.to_json() for t in summary.versions.values()}
+    one = by_version["ver-1"]
+    assert (one["calls"], one["reached"], one["not_reached"]) == (4, 2, 2)
+    assert (one["graded"], one["passed"], one["failed"]) == (2, 1, 1)
+    two = by_version["ver-2"]
+    assert (two["calls"], two["reached"], two["not_reached"], two["graded"]) == (1, 1, 0, 1)
+    text = render(summary)
+    assert "4 call(s), 2 reached, 1 passed of 2 graded, 2 not reached" in text
+
+
+def test_not_reached_calls_in_another_group_never_make_a_batch_mixed(
+    tmp_path: Path,
+) -> None:
+    # Every graded call is ver-1; the two calls that never connected carry no version.
+    out = run_directory(
+        tmp_path,
+        ["passed"] * 59 + ["not_reached"] * 2,
+        extra=tagged([V1] * 59 + [NONE] * 2),
+    )
+    assert gate(out) == 0
+    code, _ = page(out)
+    assert code == 0
+
+
+def test_a_group_with_only_not_reached_calls_is_not_a_second_version(tmp_path: Path) -> None:
+    out = run_directory(
+        tmp_path,
+        ["passed"] * 59 + ["not_reached"] * 3,
+        name="r2",
+        extra=tagged([V1] * 59 + [V2] * 3),
+    )
+    assert gate(out) == 0
+    from synthiq_caller import scorecard
+
+    card = scorecard.build([out])
+    assert card["versions_mixed_graded"] is False
+    assert {v["agent_version"]: v["not_reached"] for v in card["versions"]} == {
+        "ver-1": 0,
+        "ver-2": 3,
+    }
+
+
+def test_the_scorecard_and_acceptance_pages_show_reached_counts(tmp_path: Path) -> None:
+    from synthiq_caller import scorecard
+
+    out = run_directory(tmp_path, ["passed"] * 59 + ["not_reached"], extra=tagged([V1] * 59 + [V1]))
+    html = scorecard.render_html(scorecard.build([out]))
+    assert "Not reached" in html
+    _, text = page(out)
+    assert "59 reached, 1 not reached" in text

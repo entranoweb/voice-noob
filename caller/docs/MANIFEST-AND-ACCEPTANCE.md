@@ -126,3 +126,7 @@ disagrees with the observed version.
 - `gate` and `acceptance` print `NOTE: agent version not observed for any call: results cannot
   be tied to a version` when graded calls exist and none has a known version; the acceptance
   page carries the same statement. The exit code is unchanged.
+- Each version group carries the same counts as the batch: `calls`, `reached`, `not_reached`,
+  `graded`, `passed`, `failed`, `not_graded`. A call that was not reached (never connected, or
+  the agent never spoke) is in no graded count, so it never makes a batch "mixed": only groups
+  with a passed or failed call are counted when `gate` and `acceptance` decide to refuse.
