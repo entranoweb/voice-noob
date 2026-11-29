@@ -39,6 +39,12 @@ logger = structlog.get_logger()
 _CONNECT_BACKOFF_BASE_S = 0.25
 _HTTP_TOO_MANY_REQUESTS = 429
 _HTTP_SERVER_ERROR = 500
+# Least time an attempt is given even when the budget is nearly spent.
+_MIN_ATTEMPT_S = 0.5
+# A 429 carrying one of these is the account, not a burst: retrying cannot help.
+_NON_RETRYABLE_RATE_LIMIT_CODES = frozenset(
+    {"insufficient_quota", "billing_hard_limit_reached", "billing_not_active", "access_terminated"}
+)
 
 
 class RealtimeConnectError(Exception):
@@ -84,6 +90,10 @@ def _is_retryable_handshake_error(exc: BaseException) -> bool:
     """429, 5xx and connect-level failures are worth another try; other 4xx are not."""
     status = _handshake_status(exc)
     if status is not None:
+        if isinstance(exc, InvalidStatus) and _handshake_error_code(exc) in (
+            _NON_RETRYABLE_RATE_LIMIT_CODES
+        ):
+            return False
         return status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR
     return isinstance(exc, OSError | TimeoutError)
 
@@ -406,6 +416,12 @@ class GPTRealtimeSession:
 
         except Exception as e:
             log_exception(self.logger, "realtime_connection_failed", e)
+            # ``initialize`` failing means ``cleanup`` never runs: a socket that
+            # opened but could not be configured would otherwise leak.
+            if self.connection is not None:
+                connection, self.connection = self.connection, None
+                with contextlib.suppress(Exception):
+                    await connection.close()
             raise
 
     async def _open_connection_with_retry(self, model: str) -> Any:
@@ -429,13 +445,18 @@ class GPTRealtimeSession:
                 # beta sends response.audio.delta, GA sends response.output_audio.delta.
                 # Event handlers across gpt_realtime/telephony_ws/embed are on the GA
                 # names, so this must stay on the GA namespace or nothing will match.
-                return await self.client.realtime.connect(model=model).__aenter__()
+                # Each attempt is bounded by what is left of the budget (websockets'
+                # own open timeout is 10 s), so a hung connect cannot outlast it.
+                left = budget - (time.monotonic() - started)
+                async with asyncio.timeout(max(left, _MIN_ATTEMPT_S)):
+                    return await self.client.realtime.connect(model=model).__aenter__()
             except Exception as exc:
-                code = (
-                    _handshake_error_code(exc)
-                    if isinstance(exc, InvalidStatus)
-                    else type(exc).__name__
-                )
+                if isinstance(exc, InvalidStatus):
+                    code = _handshake_error_code(exc)
+                elif isinstance(exc, TimeoutError):
+                    code = "handshake_timeout"
+                else:
+                    code = "connect_error"
                 retryable = _is_retryable_handshake_error(exc)
                 delay = _CONNECT_BACKOFF_BASE_S * 2 ** (attempt - 1)
                 delay *= random.uniform(0.5, 1.0)  # noqa: S311 - jitter, not security

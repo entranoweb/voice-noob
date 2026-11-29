@@ -7,6 +7,7 @@ Feature-flagged via ENABLE_PROMETHEUS_METRICS.
 from __future__ import annotations
 
 import hmac
+import re
 
 import structlog
 from fastapi import APIRouter, Request, Response
@@ -121,16 +122,45 @@ def record_benign_provider_error(error_code: str) -> None:
     PROVIDER_ERRORS_IGNORED.labels(error_code=error_code).inc()
 
 
+# The only labels the fatal-error counter ever takes. A code from the provider
+# that is not here is counted as ``other``; the raw code stays in the log.
+FATAL_ERROR_LABELS = frozenset(
+    {
+        "rate_limit_exceeded",
+        "insufficient_quota",
+        "billing_hard_limit_reached",
+        "billing_not_active",
+        "server_error",
+        "session_expired",
+        "invalid_request_error",
+        "invalid_api_key",
+        "model_not_found",
+        "handshake_timeout",
+        "connect_error",
+    }
+)
+_HANDSHAKE_STATUS = re.compile(r"^handshake_http_(\d)\d\d$")
+
+
+def _fatal_error_label(error_code: str | None) -> str:
+    if not error_code:
+        return "other"
+    if error_code in FATAL_ERROR_LABELS:
+        return error_code
+    match = _HANDSHAKE_STATUS.match(error_code)
+    return f"handshake_{match.group(1)}xx" if match else "other"
+
+
 def record_fatal_provider_error(error_code: str | None) -> None:
     """Count a provider error that ended the call (or refused the handshake).
 
-    The code comes from the provider, so it is bounded in length and an absent
-    one is ``unknown``, to keep the label set small.
+    The code comes from the provider, so it is mapped to a fixed set of labels
+    (``FATAL_ERROR_LABELS``, ``handshake_<class>xx``, else ``other``).
     """
     if not settings.ENABLE_PROMETHEUS_METRICS:
         return
 
-    PROVIDER_ERRORS_FATAL.labels(error_code=(error_code or "unknown")[:64]).inc()
+    PROVIDER_ERRORS_FATAL.labels(error_code=_fatal_error_label(error_code)).inc()
 
 
 def record_call_failed(agent_id: str, error_type: str) -> None:

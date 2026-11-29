@@ -151,6 +151,63 @@ class TestHandshakeRetry:
         assert failed[0]["log_level"] == "error"
 
 
+class TestPerAttemptBudget:
+    @pytest.mark.asyncio
+    async def test_a_connect_that_hangs_is_cut_off_within_the_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "REALTIME_CONNECT_RETRY_BUDGET_S", 0.2)
+        monkeypatch.setattr("app.services.gpt_realtime._MIN_ATTEMPT_S", 0.05, raising=False)
+
+        class _Hang:
+            async def __aenter__(self) -> Any:
+                await asyncio.sleep(2)
+
+        session = _session(_FakeConnect([None]))
+        session.client = SimpleNamespace(  # type: ignore[assignment]
+            realtime=SimpleNamespace(connect=lambda **_: _Hang())
+        )
+
+        started = time.monotonic()
+        with pytest.raises(RealtimeConnectError) as raised:
+            await session._connect_realtime_api()
+
+        assert time.monotonic() - started < 0.2 + 0.15
+        assert raised.value.code == "handshake_timeout"
+
+
+class TestQuotaIsNotRetried:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "code", ["insufficient_quota", "billing_hard_limit_reached", "billing_not_active"]
+    )
+    async def test_a_429_for_quota_or_billing_is_not_retried(self, code: str) -> None:
+        connect = _FakeConnect([_rejection(429, code), "ok"])
+
+        with pytest.raises(RealtimeConnectError) as raised:
+            await _session(connect)._connect_realtime_api()
+
+        assert connect.attempts == 1
+        assert raised.value.code == code
+
+
+class TestSocketIsNotLeaked:
+    @pytest.mark.asyncio
+    async def test_a_session_that_fails_to_configure_closes_the_socket(self) -> None:
+        connect = _FakeConnect(["ok"])
+        connection = MagicMock()
+        connection.close = AsyncMock()
+        connect.connection = connection
+        session = _session(connect)
+        session._configure_session = AsyncMock(side_effect=RuntimeError("bad session"))  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError, match="bad session"):
+            await session._connect_realtime_api()
+
+        connection.close.assert_awaited_once()
+        assert session.connection is None
+
+
 class TestWholeToolTimeout:
     @pytest.fixture
     def session(self, monkeypatch: pytest.MonkeyPatch) -> GPTRealtimeSession:
@@ -227,6 +284,32 @@ class TestWholeToolTimeout:
         assert state.tools_in_flight == 0
         assert state.tools_idle.is_set()
         assert time.monotonic() - state.last_activity < 1.0, "idle clock not restarted"
+
+
+class TestFatalMetricLabelIsBounded:
+    @pytest.mark.parametrize(
+        ("code", "label"),
+        [
+            ("rate_limit_exceeded", "rate_limit_exceeded"),
+            ("insufficient_quota", "insufficient_quota"),
+            ("handshake_http_418", "handshake_4xx"),
+            ("handshake_http_503", "handshake_5xx"),
+            ("some_new_code_from_the_provider", "other"),
+            (None, "other"),
+            ("", "other"),
+        ],
+    )
+    def test_codes_map_to_a_fixed_set(
+        self, monkeypatch: pytest.MonkeyPatch, code: str | None, label: str
+    ) -> None:
+        monkeypatch.setattr(settings, "ENABLE_PROMETHEUS_METRICS", True)
+        labels = {"error_code": label}
+        name = "synthiq_realtime_provider_errors_fatal_total"
+        before = metrics.REGISTRY.get_sample_value(name, labels) or 0
+
+        metrics.record_fatal_provider_error(code)
+
+        assert (metrics.REGISTRY.get_sample_value(name, labels) or 0) == before + 1
 
 
 class TestFatalProviderErrorMetric:
