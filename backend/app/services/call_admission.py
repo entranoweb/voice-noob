@@ -29,7 +29,12 @@ import structlog
 from app.core.config import settings
 from app.services.call_registry import get_call_count
 
-logger = structlog.get_logger()
+
+# Resolved at call time, not cached at import: the app config caches bound loggers on first
+# use, which would hide these events from structlog.testing.capture_logs in a full run.
+def _log() -> structlog.stdlib.BoundLogger:
+    return structlog.get_logger()  # type: ignore[no-any-return]
+
 
 BUSY_MESSAGE = "All our lines are busy, please call back shortly."
 
@@ -65,7 +70,7 @@ def worker_count() -> int:
             continue
         if raw.isdigit() and int(raw) >= 1:
             return int(raw)
-        logger.error("call_admission_bad_worker_count", variable=name, value=raw, assumed=1)
+        _log().error("call_admission_bad_worker_count", variable=name, value=raw, assumed=1)
         return 1
     return 1
 
@@ -73,18 +78,18 @@ def worker_count() -> int:
 def log_startup() -> None:
     """Say at boot what the cap works out to, and warn when it is guessing."""
     if cap() == 0:
-        logger.info("call_admission_disabled")
+        _log().info("call_admission_disabled")
         return
     if not (
         os.environ.get("GUNICORN_WORKERS", "").strip()
         or os.environ.get("WEB_CONCURRENCY", "").strip()
     ):
-        logger.warning(
+        _log().warning(
             "call_admission_assumes_one_worker",
             per_worker=cap(),
             hint="set GUNICORN_WORKERS or WEB_CONCURRENCY if more than one worker runs",
         )
-    logger.info("call_admission_enabled", per_worker=cap(), workers=worker_count())
+    _log().info("call_admission_enabled", per_worker=cap(), workers=worker_count())
 
 
 async def webhook_at_capacity() -> bool:
@@ -100,7 +105,7 @@ async def webhook_at_capacity() -> bool:
             get_call_count(), timeout=settings.CALL_ADMISSION_COUNT_TIMEOUT_S
         )
     except TimeoutError:
-        logger.warning(
+        _log().warning(
             "call_admission_count_timeout",
             timeout_s=settings.CALL_ADMISSION_COUNT_TIMEOUT_S,
             admitted=True,
