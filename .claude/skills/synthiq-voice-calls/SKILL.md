@@ -138,7 +138,7 @@ is a real close frame, **4401**.
 Two consequences worth knowing before they cost an afternoon. A deployment
 whose instances do not share one `SECRET_KEY` refuses its own calls, because
 the webhook and the socket can land on different instances. And if a carrier
-ever stops passing the query string through, every Telnyx call closes 4401 —
+ever stops passing the query string through, every Telnyx call is refused —
 loudly (HTTP 403 on every upgrade, `telnyx_stream_token_rejected
 reason=missing` in the log), not silently. That the Telnyx TeXML `<Stream>` preserves the query string has
 still only been exercised by the rehearsal, never by the carrier.
