@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 
+from synthiq_caller.backoff import RetryPolicy, Sleep, send_with_backoff
 from synthiq_caller.regions import GLOBAL_API
 from synthiq_caller.traces.base import ToolCall, Trace
 from synthiq_caller.traces.meta import from_elevenlabs
@@ -216,7 +219,13 @@ class ElevenLabsTraceReader:
         wait_s: float = 60.0,
         poll_s: float = 2.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        policy: RetryPolicy = RetryPolicy(),  # noqa: B008 - frozen
+        sleep: Sleep = asyncio.sleep,
+        jitter: Callable[[], float] = random.random,
     ) -> None:
+        self._policy = policy
+        self._sleep = sleep
+        self._jitter = jitter
         self._key = api_key
         self._api = api
         self._wait_s = wait_s
@@ -242,9 +251,17 @@ class ElevenLabsTraceReader:
         final = False
         async with httpx.AsyncClient(timeout=30, transport=self._transport) as client:
             while True:
-                response = await client.get(
-                    f"{self._api}/convai/conversations/{call_ref}",
-                    headers={"xi-api-key": self._key},
+                # 429 and 5xx wait (Retry-After, else backoff) and retry within bounds; when
+                # they run out the status is raised below: an unreadable trace, never an
+                # empty one that grades.
+                response = await send_with_backoff(
+                    lambda: client.get(
+                        f"{self._api}/convai/conversations/{call_ref}",
+                        headers={"xi-api-key": self._key},
+                    ),
+                    policy=self._policy,
+                    sleep=self._sleep,
+                    jitter=self._jitter,
                 )
                 if response.status_code == 200:
                     last = response.json()
@@ -255,7 +272,7 @@ class ElevenLabsTraceReader:
                     response.raise_for_status()
                 if asyncio.get_running_loop().time() >= deadline:
                     break
-                await asyncio.sleep(self._poll_s)
+                await self._sleep(self._poll_s)
         if not last:
             raise RuntimeError(f"conversation {call_ref} could not be read")
         if not final:
