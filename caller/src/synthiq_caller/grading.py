@@ -508,11 +508,6 @@ def _find(value: Any, keys: tuple[str, ...]) -> str | None:
     return next(iter(nested.values())) if len(nested) == 1 else None
 
 
-def _named(call: ToolCall, tool: str) -> bool:
-    """Whether ``call`` is the tool ``tool`` names: its whole name, or a fragment of it."""
-    return tool.casefold() in call.name.casefold()
-
-
 def _held(
     keys: tuple[str, ...],
     trace: Trace,
@@ -525,12 +520,12 @@ def _held(
     The system's own record wins, and a record that names the value and holds
     nothing is an answer ("nothing was written"), not a gap to fill from the
     agent's account. Failing a read-back, the value comes from the call that
-    wrote the appointment: ``tool`` when the scenario names it. A later lookup
-    that happens to carry a start time is not the booking. A value the writing
-    tool does not carry at all (the appointment type, when an earlier tool was
-    given it) is taken from the other tools only when they agree on it; and
-    with no tool named, a value is taken only when every tool that did its job
-    agrees on it. Tools that disagree leave the value unknown, never guessed.
+    wrote the appointment. When the scenario names ``tool``, the value comes only
+    from the last call of that tool, by its whole name, and only if that call
+    succeeded (``tool_succeeded``); with no such call it is unknown, never taken
+    from a prepare or lookup tool. With no tool named, a value is taken only when
+    every tool that did its job agrees on it. Tools that disagree leave the value
+    unknown, never guessed.
     """
     if read_back:
         wanted = {k.casefold() for k in keys}
@@ -543,20 +538,25 @@ def _held(
         nested = _find(read_back, keys)
         if nested is not None:
             return nested, READ_BACK, ""
-    written: list[str] = []  # carried by the tool that writes the appointment
-    carried: list[tuple[str, str]] = []  # carried by any other tool
+    if tool:
+        calls = tool_calls_named(trace, tool)
+        if not calls or not tool_succeeded(calls[-1], rules or {}):
+            return (
+                None,
+                "",
+                f"the booking tool {tool!r} did not succeed; a value from another tool is "
+                "not the booking",
+            )
+        last = calls[-1]
+        got = _find(last.arguments, keys) or _find(last.outputs, keys) or _find(last.result, keys)
+        return (got, TOOL_CALL, "") if got is not None else (None, "", "")
+    carried: list[tuple[str, str]] = []  # carried by any tool that did its job
     for call in trace.tool_calls:
         if tool_outcome(call, rules or {})[0] != DID:
             continue
         got = _find(call.arguments, keys) or _find(call.outputs, keys) or _find(call.result, keys)
-        if got is None:
-            continue
-        if tool and _named(call, tool):
-            written.append(got)
-        else:
+        if got is not None:
             carried.append((call.name.casefold(), got))
-    if written:
-        return written[-1], TOOL_CALL, ""
     if not carried:
         return None, "", ""
     tools = {name for name, _ in carried}

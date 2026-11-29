@@ -151,7 +151,7 @@ def test_a_scenario_using_every_key_on_the_page_parses() -> None:
                 "status": "s",
                 "timezone": "UTC",
                 "naive_times": "UTC",
-                "tool": "book",
+                "tool": "book_appointment",
                 "start_keys": ["s"],
                 "type_keys": ["t"],
                 "clinician_keys": ["c"],

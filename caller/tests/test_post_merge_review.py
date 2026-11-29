@@ -527,7 +527,9 @@ def test_a_time_with_no_offset_is_read_in_the_zone_the_target_writes_it_in() -> 
     assert parse_when("2026-07-01 08:30:00", london)[1:] == ("wednesday", 8 * 60 + 30)
 
     stored_utc = booking_scenario(tool="book", naive_times="UTC", start_keys=["start"])
-    late = ToolCall("book", {"start": "2026-06-30 23:30:00"}, {}, True)  # 00:30 Wednesday in London
+    late = ToolCall(
+        "book", {"start": "2026-06-30 23:30:00"}, {"success": True}, True
+    )  # 00:30 Wednesday in London
     assert grade(stored_utc, record(), trace(late)).outcome == "passed"
     as_written = booking_scenario(tool="book", start_keys=["start"])
     assert grade(as_written, record(), trace(late)).outcome == "failed"  # a Tuesday as written
@@ -546,7 +548,7 @@ def test_a_time_window_across_midnight_is_not_an_empty_window() -> None:
     )
 
     def at(start: str) -> Trace:
-        return trace(ToolCall("book", {"startTime": start}, {}, True))
+        return trace(ToolCall("book", {"startTime": start}, {"success": True}, True))
 
     assert grade(night, record(), at("2026-12-02T23:30:00+00:00")).outcome == "passed"
     assert grade(night, record(), at("2026-12-03T01:15:00+00:00")).outcome == "passed"

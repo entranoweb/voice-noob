@@ -188,8 +188,9 @@ MEANING = {
         'stores UTC without saying so is `"UTC"`. Empty means the same as `timezone`.'
     ),
     "BookingExpectation.tool": (
-        "The tool that writes the appointment (whole name or fragment). The booked values "
-        "are read from that tool's calls only."
+        "The tool that writes the appointment, by its whole name (a fragment is refused). The "
+        "booked values come from its last call, and only if that call succeeded; with none "
+        "they are not checked, and no other tool is used instead."
     ),
     "BookingExpectation.start_keys": (
         "Names the start time travels under, when the defaults do not fit."

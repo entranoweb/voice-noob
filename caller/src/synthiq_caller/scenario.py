@@ -126,9 +126,9 @@ class BookingExpectation:
     # offset ("2026-07-01 08:30:00"). A database that stores UTC without saying
     # so is "UTC". Empty means the same zone as ``timezone``.
     naive_times: str = ""
-    # The tool that writes the appointment (its whole name, or a fragment). The
-    # booked values are read from that tool's calls only, never from a lookup
-    # that happens to carry a start time. Not used when a read-back holds them.
+    # The tool that writes the appointment, by its WHOLE name (a fragment is refused at
+    # load). The booked values are read from its last call, and only if that call
+    # succeeded; never from a prepare or lookup tool. Not used when a read-back holds them.
     tool: str = ""
     # Names the appointment's parts travel under, when the defaults do not fit.
     start_keys: tuple[str, ...] = ()
@@ -500,7 +500,12 @@ def parse_scenario(
             f"not {mutates!r}: a call of that level cannot produce it"
         )
     known = _known_tool_names(data, target, expect)
-    for key, tool in (("proves_tool", proves_tool), ("transfer_tool", transfer_tool)):
+    known |= {t for t in (proves_tool, transfer_tool) if t}
+    for key, tool in (
+        ("expect.booking.tool", expect.booking.tool),
+        ("proves_tool", proves_tool),
+        ("transfer_tool", transfer_tool),
+    ):
         problem = _fragment_problem(tool, known)
         if problem:
             raise ScenarioError(f"{key} {tool!r} {problem}")
