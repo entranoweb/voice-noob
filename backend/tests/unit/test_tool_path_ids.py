@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
+from app.services.call_context import CallContext
 from app.services.tools.calendly_tools import CalendlyTools
 from app.services.tools.gohighlevel_tools import GHL_BASE_URL, GoHighLevelTools
 from app.services.tools.path_ids import encode_path_id
@@ -40,12 +41,40 @@ BAD_IDS = [
     "a\tb",
 ]
 GOOD_ID = "abc123-_XY"
+ENCODED_IDS = [("a b", "a%20b"), ("a@b.com", "a%40b.com"), ("caf\u00e9", "caf%C3%A9")]
+CALLER = "+15550001111"
+CTX = CallContext(provider="twilio", call_id="CApath", direction="inbound", caller_number=CALLER)
 
 
 def _wire(tools: Any, base_url: str, requests: list[httpx.Request]) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         return httpx.Response(404, json={})
+
+    tools._client = httpx.AsyncClient(
+        base_url=base_url, transport=httpx.MockTransport(handler), timeout=5.0
+    )
+
+
+def _wire_owned(tools: Any, base_url: str, requests: list[httpx.Request]) -> None:
+    """Every record the tools may fetch belongs to the caller, so the call goes through."""
+    mine = {"phone": CALLER, "text_reminder_number": CALLER}
+    ids = [GOOD_ID, *(raw for raw, _ in ENCODED_IDS)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "contact": {"id": "c1", **mine},
+                "contacts": [{"id": "c1", **mine}],
+                "events": [{"id": i} for i in ids],
+                "order": {"id": 1, **mine},
+                "customer": {"id": 2, **mine},
+                "resource": {"uri": "u"},
+                "collection": [{"email": "a@b.test", "name": "n", "status": "s", **mine}],
+            },
+        )
 
     tools._client = httpx.AsyncClient(
         base_url=base_url, transport=httpx.MockTransport(handler), timeout=5.0
@@ -62,21 +91,21 @@ CASES: list[tuple[str, Callable[[], Any], str, Callable[[Any, str], Any], str]] 
         "ghl_get_contact",
         _ghl,
         GHL_BASE_URL,
-        lambda t, i: t.ghl_get_contact(i),
+        lambda t, i: t.ghl_get_contact(i, call_context=CTX),
         f"/contacts/{GOOD_ID}",
     ),
     (
         "ghl_update_contact",
         _ghl,
         GHL_BASE_URL,
-        lambda t, i: t.ghl_update_contact(i, first_name="Sam"),
+        lambda t, i: t.ghl_update_contact(i, first_name="Sam", call_context=CTX),
         f"/contacts/{GOOD_ID}",
     ),
     (
         "ghl_add_contact_tags",
         _ghl,
         GHL_BASE_URL,
-        lambda t, i: t.ghl_add_contact_tags(i, ["vip"]),
+        lambda t, i: t.ghl_add_contact_tags(i, ["vip"], call_context=CTX),
         f"/contacts/{GOOD_ID}/tags",
     ),
     (
@@ -90,42 +119,42 @@ CASES: list[tuple[str, Callable[[], Any], str, Callable[[Any, str], Any], str]] 
         "ghl_get_appointments",
         _ghl,
         GHL_BASE_URL,
-        lambda t, i: t.ghl_get_appointments(i),
+        lambda t, i: t.ghl_get_appointments(i, call_context=CTX),
         f"/contacts/{GOOD_ID}/appointments",
     ),
     (
         "ghl_cancel_appointment",
         _ghl,
         GHL_BASE_URL,
-        lambda t, i: t.ghl_cancel_appointment(i),
+        lambda t, i: t.ghl_cancel_appointment(i, call_context=CTX),
         f"/calendars/events/{GOOD_ID}",
     ),
     (
         "calendly_get_event",
         lambda: CalendlyTools("token"),
         CalendlyTools.BASE_URL,
-        lambda t, i: t.get_event(i),
+        lambda t, i: t.get_event(i, call_context=CTX),
         f"/scheduled_events/{GOOD_ID}",
     ),
     (
         "calendly_cancel_event",
         lambda: CalendlyTools("token"),
         CalendlyTools.BASE_URL,
-        lambda t, i: t.cancel_event(i, "reason"),
+        lambda t, i: t.cancel_event(i, "reason", call_context=CTX),
         f"/scheduled_events/{GOOD_ID}/cancellation",
     ),
     (
         "shopify_get_order",
         lambda: ShopifyTools("token", SHOP),
         SHOPIFY_BASE,
-        lambda t, i: t.get_order(i),
+        lambda t, i: t.get_order(i, call_context=CTX),
         f"/orders/{GOOD_ID}.json",
     ),
     (
         "shopify_get_order_tracking",
         lambda: ShopifyTools("token", SHOP),
         SHOPIFY_BASE,
-        lambda t, i: t.get_order_tracking(i),
+        lambda t, i: t.get_order_tracking(i, call_context=CTX),
         f"/orders/{GOOD_ID}/fulfillments.json",
     ),
     (
@@ -184,17 +213,14 @@ async def test_normal_id_hits_the_same_url_as_before(
 ) -> None:
     requests: list[httpx.Request] = []
     tools = factory()
-    _wire(tools, base, requests)
+    _wire_owned(tools, base, requests)
 
     await call(tools, GOOD_ID)
 
     assert requests, f"{label} sent no request"
     base_url = httpx.URL(base)
-    assert requests[0].url.host == base_url.host
-    assert requests[0].url.path == base_url.path.rstrip("/") + expected
-
-
-ENCODED_IDS = [("a b", "a%20b"), ("a@b.com", "a%40b.com"), ("caf\u00e9", "caf%C3%A9")]
+    assert {r.url.host for r in requests} == {base_url.host}
+    assert base_url.path.rstrip("/") + expected in [r.url.path for r in requests]
 
 
 @pytest.mark.parametrize(("raw_id", "encoded"), ENCODED_IDS)
@@ -210,13 +236,13 @@ async def test_legal_id_is_percent_encoded_on_the_wire(
 ) -> None:
     requests: list[httpx.Request] = []
     tools = factory()
-    _wire(tools, base, requests)
+    _wire_owned(tools, base, requests)
 
     await call(tools, raw_id)
 
     assert requests, f"{label} sent no request"
-    sent_path = requests[0].url.raw_path.split(b"?")[0].decode()
-    assert sent_path == httpx.URL(base).path.rstrip("/") + expected.replace(GOOD_ID, encoded)
+    sent_paths = [r.url.raw_path.split(b"?")[0].decode() for r in requests]
+    assert httpx.URL(base).path.rstrip("/") + expected.replace(GOOD_ID, encoded) in sent_paths
 
 
 async def test_shopify_get_order_non_string_id_does_not_crash() -> None:
@@ -224,7 +250,7 @@ async def test_shopify_get_order_non_string_id_does_not_crash() -> None:
     tools = ShopifyTools("token", SHOP)
     _wire(tools, SHOPIFY_BASE, requests)
 
-    result = await tools.get_order(1001)  # type: ignore[arg-type]
+    result = await tools.get_order(1001, call_context=CTX)  # type: ignore[arg-type]
 
     assert requests[0].url.path.endswith("/orders/1001.json")
     assert result["success"] is False
@@ -238,7 +264,7 @@ async def test_shopify_get_order_garbage_id_is_invalid(bad_value: Any) -> None:
     tools = ShopifyTools("token", SHOP)
     _wire(tools, SHOPIFY_BASE, requests)
 
-    result = await tools.get_order(bad_value)
+    result = await tools.get_order(bad_value, call_context=CTX)
 
     assert requests == []
     assert result["success"] is False
@@ -264,7 +290,7 @@ async def test_shopify_get_order_name_search_id_goes_through_the_helper(
         base_url=SHOPIFY_BASE, transport=httpx.MockTransport(handler), timeout=5.0
     )
 
-    result = await tools.get_order("1001")
+    result = await tools.get_order("1001", call_context=CTX)
 
     paths = [r.url.path for r in requests]
     prefix = f"/admin/api/{ShopifyTools.API_VERSION}"
@@ -310,7 +336,7 @@ async def test_shopify_order_hash_prefix_is_still_stripped() -> None:
     tools = ShopifyTools("token", SHOP)
     _wire(tools, SHOPIFY_BASE, requests)
 
-    await tools.get_order("#1001")
+    await tools.get_order("#1001", call_context=CTX)
 
     assert requests[0].url.path == f"/admin/api/{ShopifyTools.API_VERSION}/orders/1001.json"
 

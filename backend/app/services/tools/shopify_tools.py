@@ -9,12 +9,51 @@ import httpx
 import structlog
 
 from app.core.log_redaction import log_exception
-from app.core.safe_errors import tool_failure, upstream_failure
+from app.core.safe_errors import NOT_FOUND, tool_failure, upstream_failure
+from app.services.call_context import CallContext, same_phone
+from app.services.tools.crm_tools import NO_VERIFIED_CALLER
 from app.services.tools.path_ids import encode_path_id, invalid_id_result
 
 logger = structlog.get_logger()
 
 ToolHandler = Callable[..., Awaitable[dict[str, Any]]]
+
+ORDER_NOT_FOUND = "Order not found"
+CUSTOMER_NOT_FOUND = "Customer not found"
+
+# Product search and stock levels are the shop's catalogue, not anyone's record.
+_UNBOUND_TOOLS = frozenset({"shopify_search_products", "shopify_check_inventory"})
+
+
+def _refusal(message: str = NO_VERIFIED_CALLER) -> dict[str, Any]:
+    return {"success": False, "error": message}
+
+
+def _not_found(message: str) -> dict[str, Any]:
+    """The one result for a record that does not exist and one that is not the caller's."""
+    return {"success": False, "error": message, "error_code": NOT_FOUND}
+
+
+def _caller_number(call_context: CallContext | None) -> str | None:
+    return call_context.caller_number if call_context is not None else None
+
+
+def _order_is_callers(order: dict[str, Any], caller: str) -> bool:
+    """Whether any phone on the order or its customer is the caller's."""
+    customer = order.get("customer") or {}
+    phones = [
+        order.get("phone"),
+        customer.get("phone"),
+        (order.get("shipping_address") or {}).get("phone"),
+        (order.get("billing_address") or {}).get("phone"),
+    ]
+    return any(same_phone(phone, caller) for phone in phones)
+
+
+def _customer_is_callers(customer: dict[str, Any], caller: str) -> bool:
+    return same_phone(customer.get("phone"), caller) or same_phone(
+        (customer.get("default_address") or {}).get("phone"), caller
+    )
 
 
 # A shop's admin address is always <name>.myshopify.com. The value is supplied
@@ -87,7 +126,7 @@ class ShopifyTools:
                 "type": "function",
                 "function": {
                     "name": "shopify_search_orders",
-                    "description": "Search for orders by order number, email, or phone number",
+                    "description": "Search for the caller's own orders by order number or email",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -185,20 +224,20 @@ class ShopifyTools:
                 "type": "function",
                 "function": {
                     "name": "shopify_search_customers",
-                    "description": "Search for customers by email, phone, or name",
+                    "description": "Find the caller's own customer record (identified by the number they are calling from)",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "query": {
                                 "type": "string",
-                                "description": "Customer email, phone, or name",
+                                "description": "Ignored: the caller's number is used",
                             },
                             "limit": {
                                 "type": "integer",
                                 "description": "Max results (default 10, max 50)",
                             },
                         },
-                        "required": ["query"],
+                        "required": [],
                     },
                 },
             },
@@ -230,13 +269,23 @@ class ShopifyTools:
         query: str,
         status: str = "any",
         limit: int = 10,
+        *,
+        call_context: CallContext | None = None,
     ) -> dict[str, Any]:
-        """Search for orders."""
+        """Search for the caller's own orders.
+
+        Matches come from the shop by number or email as before, and only those
+        carrying the caller's phone are returned.
+        """
+        caller = _caller_number(call_context)
+        if caller is None:
+            return _refusal()
         try:
             params: dict[str, Any] = {
                 "limit": min(limit, 50),
                 "fields": "id,name,email,phone,created_at,financial_status,"
-                "fulfillment_status,total_price,currency,line_items",
+                "fulfillment_status,total_price,currency,line_items,"
+                "customer,shipping_address,billing_address",
             }
 
             if status != "any":
@@ -265,6 +314,8 @@ class ShopifyTools:
             data = response.json()
             orders = []
             for order in data.get("orders", []):
+                if not _order_is_callers(order, caller):
+                    continue
                 orders.append(
                     {
                         "id": order["id"],
@@ -285,8 +336,13 @@ class ShopifyTools:
             log_exception(logger, "shopify_search_orders_error", e)
             return tool_failure(e, "store system")
 
-    async def get_order(self, order_id: str) -> dict[str, Any]:
-        """Get detailed order information."""
+    async def get_order(  # noqa: PLR0911
+        self, order_id: str, *, call_context: CallContext | None = None
+    ) -> dict[str, Any]:
+        """Get one of the caller's own orders; anyone else's is "not found"."""
+        caller = _caller_number(call_context)
+        if caller is None:
+            return _refusal()
         try:
             # Handle order number vs ID
             if isinstance(order_id, str) and order_id.startswith("#"):
@@ -317,6 +373,8 @@ class ShopifyTools:
                 )
 
             order = response.json()["order"]
+            if not _order_is_callers(order, caller):
+                return _not_found(ORDER_NOT_FOUND)
 
             # Format line items
             items = []
@@ -368,12 +426,25 @@ class ShopifyTools:
             log_exception(logger, "shopify_get_order_error", e)
             return tool_failure(e, "store system")
 
-    async def get_order_tracking(self, order_id: str) -> dict[str, Any]:
-        """Get tracking information for an order."""
+    async def get_order_tracking(  # noqa: PLR0911
+        self, order_id: str, *, call_context: CallContext | None = None
+    ) -> dict[str, Any]:
+        """Get tracking for one of the caller's own orders."""
+        caller = _caller_number(call_context)
+        if caller is None:
+            return _refusal()
         safe_order_id = encode_path_id(order_id)
         if safe_order_id is None:
             return invalid_id_result("order_id")
         try:
+            order_response = await self.client.get(f"/orders/{safe_order_id}.json")
+            if order_response.status_code != HTTPStatus.OK:
+                return upstream_failure(
+                    "store system", order_response.status_code, not_found=ORDER_NOT_FOUND
+                )
+            if not _order_is_callers(order_response.json().get("order") or {}, caller):
+                return _not_found(ORDER_NOT_FOUND)
+
             response = await self.client.get(f"/orders/{safe_order_id}/fulfillments.json")
 
             if response.status_code != HTTPStatus.OK:
@@ -504,13 +575,23 @@ class ShopifyTools:
             log_exception(logger, "shopify_check_inventory_error", e)
             return tool_failure(e, "store system")
 
-    async def search_customers(self, query: str, limit: int = 10) -> dict[str, Any]:
-        """Search for customers."""
+    async def search_customers(
+        self,
+        query: str | None = None,  # noqa: ARG002
+        limit: int = 10,
+        *,
+        call_context: CallContext | None = None,
+    ) -> dict[str, Any]:
+        """Find the caller's own customer record. ``query`` is ignored: the number is the server's."""
+        caller = _caller_number(call_context)
+        if caller is None:
+            return _refusal()
         try:
             params: dict[str, str | int] = {
                 "limit": min(limit, 50),
-                "query": query,
-                "fields": "id,email,phone,first_name,last_name,orders_count,total_spent",
+                "query": f"phone:{caller}",
+                "fields": "id,email,phone,first_name,last_name,orders_count,total_spent,"
+                "default_address",
             }
 
             response = await self.client.get("/customers/search.json", params=params)
@@ -523,6 +604,8 @@ class ShopifyTools:
             data = response.json()
             customers = []
             for customer in data.get("customers", []):
+                if not _customer_is_callers(customer, caller):
+                    continue
                 customers.append(
                     {
                         "id": customer["id"],
@@ -540,9 +623,25 @@ class ShopifyTools:
             log_exception(logger, "shopify_search_customers_error", e)
             return tool_failure(e, "store system")
 
-    async def get_customer_orders(self, customer_id: str, limit: int = 10) -> dict[str, Any]:
-        """Get order history for a customer."""
+    async def get_customer_orders(  # noqa: PLR0911
+        self, customer_id: str, limit: int = 10, *, call_context: CallContext | None = None
+    ) -> dict[str, Any]:
+        """Get the caller's own order history; another customer's id is "not found"."""
+        caller = _caller_number(call_context)
+        if caller is None:
+            return _refusal()
+        safe_customer_id = encode_path_id(customer_id)
+        if safe_customer_id is None:
+            return invalid_id_result("customer_id")
         try:
+            customer_response = await self.client.get(f"/customers/{safe_customer_id}.json")
+            if customer_response.status_code != HTTPStatus.OK:
+                return upstream_failure(
+                    "store system", customer_response.status_code, not_found=CUSTOMER_NOT_FOUND
+                )
+            if not _customer_is_callers(customer_response.json().get("customer") or {}, caller):
+                return _not_found(CUSTOMER_NOT_FOUND)
+
             params: dict[str, str | int] = {
                 "customer_id": customer_id,
                 "limit": min(limit, 50),
@@ -582,7 +681,13 @@ class ShopifyTools:
             log_exception(logger, "shopify_get_customer_orders_error", e)
             return tool_failure(e, "store system")
 
-    async def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        call_context: CallContext | None = None,
+    ) -> dict[str, Any]:
         """Execute a Shopify tool by name."""
         tool_map: dict[str, ToolHandler] = {
             "shopify_search_orders": self.search_orders,
@@ -598,5 +703,8 @@ class ShopifyTools:
         if not handler:
             return {"success": False, "error": f"Unknown tool: {tool_name}"}
 
-        result: dict[str, Any] = await handler(**arguments)
+        if tool_name in _UNBOUND_TOOLS:
+            result: dict[str, Any] = await handler(**arguments)
+        else:
+            result = await handler(**arguments, call_context=call_context)
         return result
