@@ -44,7 +44,7 @@ class TestContactEndpoints:
 
         minimal_data = {
             "first_name": "Jane",
-            "phone_number": "+9876543210",
+            "phone_number": "+15555559876",
         }
 
         response = await client.post("/api/v1/crm/contacts", json=minimal_data)
@@ -52,7 +52,7 @@ class TestContactEndpoints:
         assert response.status_code == 201
         data = response.json()
         assert data["first_name"] == "Jane"
-        assert data["phone_number"] == "+9876543210"
+        assert data["phone_number"] == "+15555559876"
         assert data["last_name"] is None
         assert data["email"] is None
         assert data["status"] == "new"
@@ -136,7 +136,7 @@ class TestContactEndpoints:
         await create_test_contact(
             user_id=user.id,
             first_name="Bob",
-            phone_number="+2222222222",
+            phone_number="+15555552222",
         )
 
         response = await client.get("/api/v1/crm/contacts")
@@ -223,7 +223,7 @@ class TestCRMStatsEndpoint:
         """Test stats endpoint with data."""
         client, user = authenticated_test_client
         contact1 = await create_test_contact(user_id=user.id, phone_number="+1111111111")
-        contact2 = await create_test_contact(user_id=user.id, phone_number="+2222222222")
+        contact2 = await create_test_contact(user_id=user.id, phone_number="+15555552222")
 
         # Create appointments for contacts
         await create_test_appointment(contact_id=contact1.id)

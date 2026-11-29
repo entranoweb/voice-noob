@@ -292,9 +292,28 @@ def test_the_shipped_scenarios_parse_and_say_what_they_change() -> None:
         assert loaded.expect.tools or loaded.expect.agent_says or loaded.expect.fields, file
         by_level[loaded.mutates] = by_level.get(loaded.mutates, 0) + 1
     assert by_level == {"books": 7, "moves": 2, "registers": 3, "none": 12}
-    # The two that need a recording say so, and name no clip that could be mistaken for one.
+    # Those that need a recording say so, and name no clip that could be mistaken for one.
+    # 19 and 20 never had one; the others spoke a phone number that is not an Ofcom drama
+    # number, so the clip was withdrawn until a neutral one is recorded.
     needing = [file for file, loaded in scenarios if loaded.missing_clips]
-    assert needing == ["19-out-of-scope-then-shoulder.json", "20-booking-for-a-son.json"]
+    assert needing == [
+        "01-consultation-self-pay-shoulder.json",
+        "02-consultation-insured-wednesday.json",
+        "03-consultation-single-slot-yes.json",
+        "04-consultation-self-pay-knee.json",
+        "05-mri-insured-from-my-doctor.json",
+        "06-mri-how-to-submit-referral.json",
+        "07-mri-any-wednesday.json",
+        "17-fee-declined.json",
+        "18-date-corrected-at-read-back.json",
+        "19-out-of-scope-then-shoulder.json",
+        "20-booking-for-a-son.json",
+    ]
+    for file, loaded in scenarios:
+        if loaded.missing_clips and file[:2] not in ("19", "20"):
+            assert [c for st in loaded.steps for c in st.clips if c.startswith("missing/")] == [
+                "missing/phone-number"
+            ], file
 
 
 async def test_stored_runs_can_be_graded_again_without_calling(

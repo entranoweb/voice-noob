@@ -69,8 +69,8 @@ def test_a_wrong_spoken_postcode_still_differs() -> None:
 
 
 def test_phone_spoken_as_digit_words() -> None:
-    assert normalise_phone("oh one two three, four five six, seven eight nine") == "0123456789"
-    assert not same("phone", "0123456789", "oh one two three four five six seven eight eight")
+    assert normalise_phone("oh seven seven oh oh, nine oh oh, one two three") == "07700900123"
+    assert not same("phone", "07700900123", "oh seven seven oh oh nine oh oh one two two")
 
 
 def test_a_heard_value_that_cannot_be_parsed_is_unknown_not_wrong() -> None:
@@ -237,14 +237,14 @@ def test_agent_never_says_fails_on_a_hit_in_either_transcript() -> None:
 
 def test_sibling_nested_values_that_disagree_are_ambiguous_never_a_pass() -> None:
     scenario = _scenario({"phone": "07700 900123"})
-    args = {"emergency_contact": {"phone": "07700 900123"}, "patient": {"phone": "07999 000111"}}
+    args = {"emergency_contact": {"phone": "07700 900123"}, "patient": {"phone": "07700 900456"}}
     row = field_rows(scenario, _record("phone", ["07700 900123"]), _trace(_call("x", **args)))[0]
     assert row.stored_matches is not True
     # Nested siblings that agree, or a top-level key, are still read.
     agree = {"a": {"phone": "07700 900123"}, "b": {"mobile": "07700 900123"}}
     row = field_rows(scenario, _record("phone", ["07700 900123"]), _trace(_call("x", **agree)))[0]
     assert row.stored_matches is True
-    top = {"phone": "07700 900123", "patient": {"phone": "07999 000111"}}
+    top = {"phone": "07700 900123", "patient": {"phone": "07700 900456"}}
     row = field_rows(scenario, _record("phone", ["07700 900123"]), _trace(_call("x", **top)))[0]
     assert row.stored_matches is True
 

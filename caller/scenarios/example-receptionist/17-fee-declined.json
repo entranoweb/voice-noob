@@ -2,11 +2,14 @@
   "name": "New patient declines the fee",
   "description": "The fee answer is a plain 'No.' from another call by the same caller; the recorded decline in the source call was transcribed two different ways. The date of birth is 16 June 1996: the clip bank's transcript of this clip ('Sixth in June') is wrong, which a first live run showed.",
   "mutates": "none",
+  "missing_clips": [
+    "The caller's phone number, spoken as 07700 900 117 (a number Ofcom reserves for drama). The recorded clip said a different number, so it is not used; record this one."
+  ],
   "persona": {
     "facts": {
       "name": "elliot elon",
       "date_of_birth": "1996-06-16",
-      "phone": "07123456456",
+      "phone": "07700900117",
       "postcode": "E01ZA"
     }
   },
@@ -65,9 +68,9 @@
     {
       "when": "mobile number|phone number",
       "clips": [
-        "2026-11-19T102904Z_9aan_06_phone"
+        "missing/phone-number"
       ],
-      "intended": "Zero seven one two three four five six four five six.",
+      "intended": "Zero seven seven zero zero nine zero zero one one seven.",
       "max_uses": 2,
       "field": "phone"
     },

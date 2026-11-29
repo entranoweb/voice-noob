@@ -1,12 +1,15 @@
 {
   "name": "New patient books a consultation: one slot offered, answers 'Yes. That's fine.'",
   "mutates": "books",
+  "missing_clips": [
+    "The caller's phone number, spoken as 07700 900 103 (a number Ofcom reserves for drama). The recorded clip said a different number, so it is not used; record this one."
+  ],
   "proves": "booked",
   "requires": "The diary offers exactly one slot for 'as soon as possible'.",
   "persona": {
     "facts": {
       "name": "john black",
-      "phone": "07782298782",
+      "phone": "07700900103",
       "postcode": "B458HT",
       "date_of_birth": "1974-01-01"
     }
@@ -90,9 +93,9 @@
     {
       "when": "mobile number|phone number",
       "clips": [
-        "2026-11-24T095122Z_xecc_08_phone"
+        "missing/phone-number"
       ],
-      "intended": "Zero seven seven eight two two nine eight seven eight two.",
+      "intended": "Zero seven seven zero zero nine zero zero one zero three.",
       "max_uses": 2,
       "field": "phone"
     },

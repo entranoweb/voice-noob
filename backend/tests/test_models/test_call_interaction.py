@@ -247,7 +247,7 @@ class TestCallInteractionModel:
         """Test querying call interactions by contact_id."""
         user = await create_test_user()
         contact1 = await create_test_contact(user_id=user.id, phone_number="+1111111111")
-        contact2 = await create_test_contact(user_id=user.id, phone_number="+2222222222")
+        contact2 = await create_test_contact(user_id=user.id, phone_number="+15555552222")
 
         # Create calls for contact1
         for i in range(3):

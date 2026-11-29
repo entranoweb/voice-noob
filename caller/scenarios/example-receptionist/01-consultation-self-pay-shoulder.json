@@ -1,12 +1,15 @@
 {
   "name": "New patient books a consultation: shoulder, self-pay, as soon as possible",
   "mutates": "books",
+  "missing_clips": [
+    "The caller's phone number, spoken as 07700 900 101 (a number Ofcom reserves for drama). The recorded clip said a different number, so it is not used; record this one."
+  ],
   "proves": "booked",
   "persona": {
     "facts": {
       "name": "claire collins",
       "date_of_birth": "1993-01-04",
-      "phone": "0785251459",
+      "phone": "07700900101",
       "postcode": "C56EF"
     }
   },
@@ -97,9 +100,9 @@
     {
       "when": "mobile number|phone number",
       "clips": [
-        "2026-11-23T110737Z_szz9_06_phone"
+        "missing/phone-number"
       ],
-      "intended": "Zero seven eight five two five one four five nine.",
+      "intended": "Zero seven seven zero zero nine zero zero one zero one.",
       "max_uses": 2,
       "field": "phone"
     },

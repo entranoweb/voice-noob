@@ -2,12 +2,15 @@
   "name": "New patient books an MRI: self-pay, asks how to submit the referral",
   "description": "The source call ended at the referral question; the answers after it are borrowed from another call by the same caller. Needs the synthetic stand-in clip 'practitioner_no_preference' (a second clip bank, --clips-extra): no recording of a real caller answers 'which doctor'.",
   "mutates": "books",
+  "missing_clips": [
+    "The caller's phone number, spoken as 07700 900 106 (a number Ofcom reserves for drama). The recorded clip said a different number, so it is not used; record this one."
+  ],
   "proves": "booked",
   "persona": {
     "facts": {
       "name": "kushal kamble",
       "date_of_birth": "1994-11-05",
-      "phone": "078395395",
+      "phone": "07700900106",
       "postcode": "U161BE"
     }
   },
@@ -98,9 +101,9 @@
     {
       "when": "mobile number|phone number",
       "clips": [
-        "2026-11-13T093013Z_cqfx_06_phone"
+        "missing/phone-number"
       ],
-      "intended": "Zero seven eight three nine five three nine five.",
+      "intended": "Zero seven seven zero zero nine zero zero one zero six.",
       "max_uses": 2,
       "field": "phone"
     },

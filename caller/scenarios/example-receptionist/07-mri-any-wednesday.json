@@ -2,12 +2,15 @@
   "name": "New patient books an MRI: insured, any Wednesday",
   "description": "On the phone this call stored 6 July for a caller who said 5 July. The date-of-birth check is the point of this scenario. Needs the synthetic stand-in clip 'practitioner_no_preference' (a second clip bank, --clips-extra): no recording of a real caller answers 'which doctor'.",
   "mutates": "books",
+  "missing_clips": [
+    "The caller's phone number, spoken as 07700 900 107 (a number Ofcom reserves for drama). The recorded clip said a different number, so it is not used; record this one."
+  ],
   "proves": "booked",
   "persona": {
     "facts": {
       "name": "elliot allen",
       "date_of_birth": "1987-07-05",
-      "phone": "0782293457",
+      "phone": "07700900107",
       "postcode": "E12XY"
     }
   },
@@ -122,9 +125,9 @@
     {
       "when": "mobile number|phone number",
       "clips": [
-        "2026-11-20T112751Z_2ttj_06_phone"
+        "missing/phone-number"
       ],
-      "intended": "Zero seven eight two two nine three four five seven.",
+      "intended": "Zero seven seven zero zero nine zero zero one zero seven.",
       "max_uses": 2,
       "field": "phone"
     },

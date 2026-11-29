@@ -2,6 +2,9 @@
   "name": "New patient corrects the date of birth at read-back",
   "description": "On the phone the date was heard as 4 March, the caller corrected it, and the call was handed to reception after a second correction.",
   "mutates": "registers",
+  "missing_clips": [
+    "The caller's phone number, spoken as 07700 900 118 (a number Ofcom reserves for drama). The recorded clip said a different number, so it is not used; record this one."
+  ],
   "proves": "registered",
   "proves_tool": "example_v2_register_patient",
   "persona": {
@@ -74,9 +77,9 @@
     {
       "when": "mobile number|phone number",
       "clips": [
-        "2026-11-17T103835Z_s9yk_07_phone"
+        "missing/phone-number"
       ],
-      "intended": "Zero three one two three four five six seven.",
+      "intended": "Zero seven seven zero zero nine zero zero one one eight.",
       "max_uses": 2,
       "field": "phone"
     },
