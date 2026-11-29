@@ -63,6 +63,65 @@ by `batch`, not by the single-call command, and not by the leg itself, which
 checks again before it contacts the carrier. Only a dry run (`dry_run=True`, a
 stand-in carrier) goes without a list, and its numbers must still be strict.
 
+### One line, one call at a time
+
+Every number has a lock file, shared by all processes on the machine, so two
+sessions (or two batches) never ring the same line together: the second call is
+refused at once (`LineNotFree`), nothing is sent to the carrier. The lock is a
+kernel `flock`, so a crashed process frees it. The file also records when the
+last call to that number started or ended, and the next call waits until
+`--min-gap` seconds (default 20) have passed, holding the lock while it waits.
+
+Locks live in `--line-lock-dir`, else `$SYNTHIQ_CALLER_LOCK_DIR`, else
+`$XDG_STATE_HOME/synthiq-caller/line-locks` (`~/.local/state/...`), never inside
+a run directory, so runs with different `--out` still meet at one lock.
+
+Every call is created with Twilio's `TimeLimit` set to 600 s, so the carrier
+ends it even if this process is gone (without it Twilio's default is 4 hours:
+https://www.twilio.com/docs/voice/api/call-resource#create-a-call-resource).
+A phone scenario whose `max_seconds` plus the time to answer exceeds 600 s is
+refused before anything is dialled.
+
+An end time is recorded only when the call is known to be over. If the hang-up
+request fails, or a create request fails after the carrier may have placed the
+call (so no call id was obtained), no end is recorded and the reason is logged;
+the next call waits out the crash bound below.
+
+A call that dies without releasing its lock leaves no end time. The next call
+to that number is then refused until the dead call's start + the time to answer
++ 600 s (the longest a call can last) + the gap, because the hang-up may never
+have reached the carrier; the refusal says when. Delete the lock file only after
+confirming that no caller process is running and the carrier shows no live call to
+that number: deleting it while another call holds it breaks the one-call-per-line
+rule.
+
+If `connect()` is cancelled or interrupted while a call exists, it first sends a
+shielded hang-up and records an end only if the carrier confirmed it.
+
+The lock file is a fixed-width record overwritten in place and fsynced (never
+truncated, and never replaced, since the lock lives on that file). A lock file that
+exists but is empty or unreadable counts as a call with no recorded end, started at
+the file's modification time, so it waits out the crash bound; only a file created
+by this very call is treated as never used.
+
+The lock directory must be a real directory owned by you and not group- or
+world-writable (it is created 0700); lock files are opened without following
+symbolic links. A directory that fails either is refused.
+
+Lock directories must be absolute paths (a relative `--line-lock-dir` or
+`$XDG_STATE_HOME` is refused). Times are wall-clock: a clock that jumps is not
+handled, so a jump back can shorten a wait and a jump forward lengthen it.
+
+**Limit:** processes that use different lock directories never meet, so they
+can ring one line together. Every session on a machine must share one
+(`--line-lock-dir`, `$SYNTHIQ_CALLER_LOCK_DIR` or the default).
+
+A batch with `--leg phone` plans at most 20 calls (`--max-calls`, a chain
+counting one per step) and at most 10 repeats of each scenario. `--max-calls`
+only lowers that: any cap above the defaults needs `--allow-many-calls`. The refusal comes
+before anything is dialled. The leg itself refuses to dial without a line
+guard, as it does without a list; only a dry run goes without.
+
 ### Check first, without a call
 
 ```
