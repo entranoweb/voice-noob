@@ -235,7 +235,10 @@ class TwilioMediaLeg:
                     "nothing was sent to the carrier"
                 )
             try:
-                self._line = await self.config.line_guard.acquire(to_number)
+                self._line = await self.config.line_guard.acquire(
+                    to_number,
+                    answer_wait_s=self.config.answer_timeout_s + self.config.stream_grace_s,
+                )
             except LineBusy as error:
                 raise LineNotFree(f"{error}; nothing was sent to the carrier") from error
         try:

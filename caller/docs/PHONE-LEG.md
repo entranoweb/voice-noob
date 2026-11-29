@@ -76,8 +76,23 @@ Locks live in `--line-lock-dir`, else `$SYNTHIQ_CALLER_LOCK_DIR`, else
 `$XDG_STATE_HOME/synthiq-caller/line-locks` (`~/.local/state/...`), never inside
 a run directory, so runs with different `--out` still meet at one lock.
 
-A batch with `--leg phone` plans at most 20 calls (`--max-calls`) and at most 10
-repeats of each scenario; more needs `--allow-many-calls`. The refusal comes
+A call that dies without releasing its lock leaves no end time. The next call
+to that number is then refused until the dead call's start + the time to answer
++ 600 s (the longest a call can last) + the gap, because the hang-up may never
+have reached the carrier; the refusal says when. Delete the lock file only once
+the line is known to be quiet.
+
+The lock directory must be a real directory owned by you and not group- or
+world-writable (it is created 0700); lock files are opened without following
+symbolic links. A directory that fails either is refused.
+
+**Limit:** processes that use different lock directories never meet, so they
+can ring one line together. Every session on a machine must share one
+(`--line-lock-dir`, `$SYNTHIQ_CALLER_LOCK_DIR` or the default).
+
+A batch with `--leg phone` plans at most 20 calls (`--max-calls`, a chain
+counting one per step) and at most 10 repeats of each scenario. `--max-calls`
+only lowers that: any cap above the defaults needs `--allow-many-calls`. The refusal comes
 before anything is dialled. The leg itself refuses to dial without a line
 guard, as it does without a list; only a dry run goes without.
 

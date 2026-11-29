@@ -825,7 +825,7 @@ def _batch(args: argparse.Namespace) -> int:
         from synthiq_caller.phone_batch import environment, open_phone_batch
 
         line_guard.check_call_cap(
-            len(manifest.plan_units(scenarios, chains, args.repeats)),
+            line_guard.planned_calls(scenarios, chains, args.repeats),
             args.repeats,
             max_calls=args.max_calls,
             allow_many=args.allow_many_calls,
@@ -1104,8 +1104,9 @@ def _main(argv: list[str] | None = None) -> int:
         "--max-calls",
         type=int,
         default=line_guard.DEFAULT_MAX_CALLS,
-        help="with --leg phone: the most calls the batch may place "
-        f"(default {line_guard.DEFAULT_MAX_CALLS}); more needs --allow-many-calls",
+        help="with --leg phone: the most calls the batch may place, a chain counting one per "
+        f"step (default {line_guard.DEFAULT_MAX_CALLS}). Only lowers the cap: a higher number "
+        "also needs --allow-many-calls",
     )
     bat.add_argument(
         "--allow-many-calls",
