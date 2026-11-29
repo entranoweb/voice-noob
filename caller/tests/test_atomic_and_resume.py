@@ -635,8 +635,10 @@ def test_a_fresh_batch_into_a_held_directory_is_refused_too(
                 "fake",
             ]
         )
-    assert code == 2 and "another batch is running" in capsys.readouterr().err
-    assert list(out.iterdir()) == []
+        # Checked while the holder still has the directory: the refused batch wrote nothing.
+        assert code == 2 and "another batch is running" in capsys.readouterr().err
+        assert list(out.iterdir()) == []
+    assert not out.exists()  # the holder created it empty and left no directory behind
 
 
 def test_resume_refuses_another_phone_target(
