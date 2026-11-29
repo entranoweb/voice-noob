@@ -317,6 +317,11 @@ class TestInboundCallEndToEnd:
         assert stream.attrib["bidirectionalMode"] == "rtp"
         assert stream.attrib["bidirectionalCodec"] == "PCMU"
         assert stream.attrib["bidirectionalSamplingRate"] == "8000"
+        # The stream token is single-use and Telnyx would reconnect to the same
+        # URL, so a reconnect would be refused mid-call. Reconnect is off.
+        assert stream.attrib["enableReconnect"] == "false"
+        # The bridge assumes G.711 µ-law inbound; do not leave it on `default`.
+        assert stream.attrib["codec"] == "PCMU"
 
         url = stream.attrib["url"]
         # The host, not just the scheme: build_telnyx_stream_url maps both http
