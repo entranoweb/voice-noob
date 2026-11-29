@@ -23,6 +23,7 @@ class BatchDirectoryBusy(ValueError):
 def hold(directory: str | Path) -> Iterator[None]:
     """Hold the batch directory for the ``with`` block; raise ``BatchDirectoryBusy`` if taken."""
     root = Path(directory)
+    created = not root.exists()
     root.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
@@ -36,3 +37,8 @@ def hold(directory: str | Path) -> Iterator[None]:
         yield
     finally:
         os.close(descriptor)  # closing the descriptor drops the lock
+        if created:
+            try:
+                root.rmdir()  # a batch that stopped before writing anything leaves no directory
+            except OSError:
+                pass
