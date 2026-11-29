@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from synthiq_caller.batch import read_trace_when_ready, reread_missing_traces
+from synthiq_caller.director import RunRecord
+from synthiq_caller.jsonio import write_run
 from synthiq_caller.traces.base import Trace
 from synthiq_caller.traces.lookup import (
     ElevenLabsNumberTimeFinder,
@@ -15,6 +19,7 @@ from synthiq_caller.traces.lookup import (
     PhoneCall,
     TraceAmbiguous,
     TraceNotFound,
+    calls_in,
     claimed_in,
 )
 
@@ -149,3 +154,121 @@ async def test_a_missing_trace_is_looked_for_a_bounded_number_of_times_with_back
     assert pauses[:4] == [2.0, 4.0, 8.0, 10.0]
     assert asked <= 6
     assert clock[0] <= 45.0 + 10.0 + 4.0, "the allowance counts the lookups, not only the pauses"
+
+
+# ----- regrade --reread: another call's conversation is never taken --------------
+
+
+class Finished:
+    """The platform's trace reader: a finished trace under whatever id it is asked for."""
+
+    async def read(self, call_ref: str) -> Trace:
+        return Trace(call_ref=call_ref, final=True)
+
+
+async def _no_wait(_: float) -> None:
+    return None
+
+
+def stored_run(
+    directory: Path,
+    index: int,
+    *,
+    carrier: str,
+    dialled: float,
+    ended: float,
+    conversation: str = "",
+    answered: bool = True,
+) -> Path:
+    record = RunRecord(
+        scenario="lookup",
+        call_ref=carrier,
+        ended="agent hung up" if answered else "not answered: no-answer",
+        timeline=[{"kind": "agent", "text": "hello"}],
+    )
+    payload: dict[str, Any] = {
+        "record": record.to_json(),
+        "trace": Trace(call_ref=conversation, final=True).to_json() if conversation else None,
+        "trace_error": "" if conversation else "TraceNotFound('trace not found')",
+        "phone": {
+            "to_number": TO,
+            "from_number": FROM,
+            "dialled_at_unix": dialled,
+            "stream_started_at_unix": dialled + 3 if answered else 0.0,
+            "ended_at_unix": ended,
+        },
+    }
+    path = directory / f"run-{index:03d}.json"
+    write_run(path, payload)
+    return path
+
+
+def reread_reader(directory: Path, starts: dict[str, int]) -> LookupTraceReader:
+    finder = ElevenLabsNumberTimeFinder("key", client=platform(starts))
+    return LookupTraceReader(
+        finder, Finished(), calls_in(directory), find_wait_s=0.0, wait=_no_wait
+    )
+
+
+def trace_of(path: Path) -> str | None:
+    trace = json.loads(path.read_text(encoding="utf-8"))["trace"]
+    return trace["call_ref"] if trace else None
+
+
+async def test_rereading_a_call_with_no_conversation_does_not_take_the_next_calls(
+    tmp_path: Path,
+) -> None:
+    # Call 1 connected but the platform never filed it. Call 2 was dialled ten seconds after
+    # call 1 ended and its conversation (conv-2) started three seconds into it.
+    first = stored_run(tmp_path, 1, carrier="CA1", dialled=1000, ended=1060)
+    second = stored_run(tmp_path, 2, carrier="CA2", dialled=1070, ended=1100, conversation="conv-2")
+    fetched = await reread_missing_traces(tmp_path, reread_reader(tmp_path, {"conv-2": 1073}))
+    assert fetched == 0
+    assert trace_of(first) is None, "call 1 must stay ungraded, not take call 2's conversation"
+    assert trace_of(second) == "conv-2"
+
+
+async def test_rereading_a_call_nobody_answered_does_not_take_a_later_calls_conversation(
+    tmp_path: Path,
+) -> None:
+    # No end was recorded for the unanswered call 3; call 4 was dialled 90 s later.
+    third = stored_run(tmp_path, 3, carrier="CA3", dialled=2000, ended=0, answered=False)
+    fourth = stored_run(tmp_path, 4, carrier="CA4", dialled=2090, ended=2120, conversation="conv-4")
+    fetched = await reread_missing_traces(tmp_path, reread_reader(tmp_path, {"conv-4": 2093}))
+    assert fetched == 0
+    assert trace_of(third) is None
+    assert trace_of(fourth) == "conv-4"
+
+
+async def test_reread_all_keeps_a_runs_own_conversation(tmp_path: Path) -> None:
+    one = stored_run(tmp_path, 1, carrier="CA1", dialled=1000, ended=1030, conversation="conv-1")
+    two = stored_run(tmp_path, 2, carrier="CA2", dialled=1050, ended=1080, conversation="conv-2")
+    reader = reread_reader(tmp_path, {"conv-1": 1004, "conv-2": 1054})
+    assert await reread_missing_traces(tmp_path, reader, every=True) == 2
+    assert (trace_of(one), trace_of(two)) == ("conv-1", "conv-2")
+
+
+async def test_a_trace_that_was_not_found_is_not_fetched_again_and_again() -> None:
+    asked = 0
+
+    class Missing:
+        async def read(self, call_ref: str) -> Trace:
+            nonlocal asked
+            asked += 1
+            raise TraceAmbiguous("trace not found: 2 conversations; refusing to guess")
+
+    record = RunRecord(scenario="lookup", call_ref="CA1", ended="agent hung up")
+    trace, error = await read_trace_when_ready(Missing(), record, wait=_no_wait)
+    assert trace is None and "refusing to guess" in error
+    assert asked == 1, "waiting does not remove a second match"
+
+    asked = 0
+
+    class Absent:
+        async def read(self, call_ref: str) -> Trace:
+            nonlocal asked
+            asked += 1
+            raise TraceNotFound("trace not found: nothing")
+
+    await read_trace_when_ready(Absent(), record, wait=_no_wait)
+    assert asked == 1, "the lookup reader has already waited for the platform"

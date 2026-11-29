@@ -21,7 +21,7 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -59,6 +59,8 @@ class PhoneCall:
     from_number: str
     dialled_at_unix: float
     ended_at_unix: float = 0.0
+    # Conversations that belong to other calls, for a lookup made after the fact.
+    exclude: frozenset[str] = frozenset()
 
     @staticmethod
     def from_log(carrier_ref: str, log: dict[str, Any]) -> PhoneCall | None:
@@ -142,7 +144,7 @@ class ElevenLabsNumberTimeFinder:
             if not page.get("has_more") or not page.get("next_cursor"):
                 break
             params["cursor"] = page["next_cursor"]
-        return [c for c in found if c and c not in self._claimed]
+        return [c for c in found if c and c not in self._claimed and c not in call.exclude]
 
     def _matches(self, conversation: dict[str, Any], call: PhoneCall) -> bool:
         phone = (conversation.get("metadata") or {}).get("phone_call") or {}
@@ -246,13 +248,29 @@ class LookupTraceReader:
 
 
 def calls_in(directory: Path) -> Callable[[str], PhoneCall | None]:
-    """The phone calls a directory of stored runs holds, by carrier id."""
+    """The phone calls a directory of stored runs holds, by carrier id.
+
+    A call is looked for again after the fact with the conversations of the directory's
+    other runs set aside, so it cannot be matched to another call's. Its own stored
+    conversation is not set aside: rereading every trace must be able to find it again.
+    A call that never connected has no conversation to find and is not looked for.
+    """
 
     def call_for(call_ref: str) -> PhoneCall | None:
         for path in sorted(directory.glob("run-*.json")):
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if (payload.get("record") or {}).get("call_ref") == call_ref and payload.get("phone"):
-                return PhoneCall.from_log(call_ref, payload["phone"])
+            if (payload.get("record") or {}).get("call_ref") != call_ref or not payload.get(
+                "phone"
+            ):
+                continue
+            if not payload["phone"].get("stream_started_at_unix"):
+                return None
+            call = PhoneCall.from_log(call_ref, payload["phone"])
+            if call is None:
+                return None
+            own = (payload.get("trace") or {}).get("call_ref")
+            others = claimed_in(directory) - {str(own or "")}
+            return replace(call, exclude=frozenset(others))
         return None
 
     return call_for

@@ -76,6 +76,7 @@ from synthiq_caller.scenario import (
     load_scenario,
 )
 from synthiq_caller.traces.base import Trace, TraceReader
+from synthiq_caller.traces.lookup import TraceNotFound
 from synthiq_caller.traces.meta import for_run as provider_meta_for_run
 from synthiq_caller.turns import TurnSettings
 
@@ -385,6 +386,10 @@ async def read_trace_when_ready(
             await wait(retry_s)
         try:
             trace = await reader.read(record.call_ref)
+        except TraceNotFound as caught:
+            # The lookup has already waited for the platform, and two matches do not become
+            # one by waiting: asking again only multiplies the wait.
+            return None, repr(caught)
         except Exception as caught:  # noqa: BLE001 - a missing trace must not lose the run
             error = repr(caught)
             continue
@@ -887,8 +892,8 @@ async def reread_missing_traces(out: Path, reader: TraceReader, *, every: bool =
         record = RunRecord.from_json(payload["record"])
         old = Trace.from_json(payload["trace"]) if payload.get("trace") else None
         usable = old is not None and not looks_unfinished(old, record)
-        if usable and not every:
-            continue
+        if (usable and not every) or not connected(record):
+            continue  # a call nobody answered has no trace to look for
         trace, error = await read_trace_when_ready(reader, record, attempts=2)
         if trace is None and usable:
             continue  # keep what is there
