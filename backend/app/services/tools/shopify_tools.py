@@ -39,15 +39,23 @@ def _caller_number(call_context: CallContext | None) -> str | None:
 
 
 def _order_is_callers(order: dict[str, Any], caller: str) -> bool:
-    """Whether any phone on the order or its customer is the caller's."""
+    """Whether the caller is the buyer: the order's own phone or its customer's.
+
+    Only the buyer may see the buyer's name, email, phone, totals and notes.
+    """
     customer = order.get("customer") or {}
-    phones = [
-        order.get("phone"),
-        customer.get("phone"),
-        (order.get("shipping_address") or {}).get("phone"),
-        (order.get("billing_address") or {}).get("phone"),
-    ]
-    return any(same_phone(phone, caller) for phone in phones)
+    return same_phone(order.get("phone"), caller) or same_phone(customer.get("phone"), caller)
+
+
+def _order_is_shipped_to_caller(order: dict[str, Any], caller: str) -> bool:
+    """Whether the caller's number is on the order's shipping or billing address only.
+
+    A gift recipient: may be told the order's status and tracking, never who bought it.
+    """
+    return any(
+        same_phone((order.get(key) or {}).get("phone"), caller)
+        for key in ("shipping_address", "billing_address")
+    )
 
 
 def _customer_is_callers(customer: dict[str, Any], caller: str) -> bool:
@@ -373,8 +381,26 @@ class ShopifyTools:
                 )
 
             order = response.json()["order"]
-            if not _order_is_callers(order, caller):
+            buyer = _order_is_callers(order, caller)
+            if not buyer and not _order_is_shipped_to_caller(order, caller):
                 return _not_found(ORDER_NOT_FOUND)
+
+            if not buyer:
+                # A gift recipient: status, items and where it is going, nothing
+                # about the buyer (no name, email, phone, billing, totals or note).
+                return {
+                    "success": True,
+                    "order": {
+                        "id": order["id"],
+                        "order_number": order["name"],
+                        "created_at": order["created_at"],
+                        "fulfillment_status": order.get("fulfillment_status"),
+                        "items": [
+                            {"name": i["name"], "quantity": i["quantity"]}
+                            for i in order.get("line_items", [])
+                        ],
+                    },
+                }
 
             # Format line items
             items = []
@@ -442,7 +468,10 @@ class ShopifyTools:
                 return upstream_failure(
                     "store system", order_response.status_code, not_found=ORDER_NOT_FOUND
                 )
-            if not _order_is_callers(order_response.json().get("order") or {}, caller):
+            tracked = order_response.json().get("order") or {}
+            if not _order_is_callers(tracked, caller) and not _order_is_shipped_to_caller(
+                tracked, caller
+            ):
                 return _not_found(ORDER_NOT_FOUND)
 
             response = await self.client.get(f"/orders/{safe_order_id}/fulfillments.json")
@@ -643,7 +672,7 @@ class ShopifyTools:
                 return _not_found(CUSTOMER_NOT_FOUND)
 
             params: dict[str, str | int] = {
-                "customer_id": customer_id,
+                "customer_id": str(customer_id).strip(),
                 "limit": min(limit, 50),
                 "status": "any",
                 "fields": "id,name,created_at,financial_status,fulfillment_status,total_price,currency",

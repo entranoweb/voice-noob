@@ -764,7 +764,7 @@ class GoHighLevelTools:
 
             payload: dict[str, Any] = {
                 "calendarId": calendar_id,
-                "contactId": contact_id,
+                "contactId": str(contact_id).strip(),
                 "startTime": start_time,
                 "endTime": end_time,
                 "locationId": self.location_id,
@@ -984,7 +984,7 @@ class GoHighLevelTools:
 
             payload: dict[str, Any] = {
                 "locationId": self.location_id,
-                "contactId": contact_id,
+                "contactId": str(contact_id).strip(),
                 "pipelineId": pipeline_id,
                 "pipelineStageId": stage_id,
                 "name": name,

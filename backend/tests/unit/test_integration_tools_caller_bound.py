@@ -326,6 +326,18 @@ SHOP_ORDERS = {
     "1001": {"id": 1001, "name": "#1001", "phone": None, "customer": {"phone": CALLER_STORED}},
     "2002": {"id": 2002, "name": "#2002", "phone": OTHER, "customer": {"phone": OTHER}},
     "3003": {"id": 3003, "name": "#3003", "phone": None, "customer": None},
+    # a gift: bought by someone else, shipped to the caller
+    "4004": {
+        "id": 4004,
+        "name": "#4004",
+        "email": "buyer@example.test",
+        "phone": OTHER,
+        "customer": {"phone": OTHER},
+        "note": "buyer note",
+        "shipping_address": {"name": "Recipient", "phone": CALLER, "address1": "1 Test Road"},
+        "billing_address": {"name": "Buyer", "phone": OTHER},
+        "line_items": [{"name": "Mug", "quantity": 1, "price": "5.00"}],
+    },
 }
 SHOP_CUSTOMERS = {
     "11": {"id": 11, "phone": CALLER_STORED},
@@ -475,3 +487,135 @@ async def test_registry_hands_the_call_context_to_all_three() -> None:
         "calendly_get_event": CTX,
         "shopify_get_order": CTX,
     }
+
+
+# ------------------------------------------------------------- review follow-ups
+
+
+class TestCalendlyCouldNotCheck:
+    @staticmethod
+    def _handler(
+        fail_invitees_for: set[str] = frozenset(),  # type: ignore[assignment]
+        pages: dict[str | None, tuple[list[str], str | None]] | None = None,
+    ) -> Callable[[httpx.Request], httpx.Response]:
+        def handler(request: httpx.Request) -> httpx.Response:
+            parts = request.url.path.strip("/").split("/")
+            if pages is not None and parts == ["scheduled_events"]:
+                uuids, nxt = pages[request.url.params.get("page_token")]
+                body: dict[str, Any] = {"collection": [_cal_event(u) for u in uuids]}
+                if nxt:
+                    body["pagination"] = {"next_page_token": nxt}
+                return _json(body)
+            if len(parts) == 3 and parts[2] == "invitees" and parts[1] in fail_invitees_for:
+                return _json({}, 429)
+            return _cal_handler(request)
+
+        return handler
+
+    async def test_list_never_says_no_bookings_when_an_invitee_fetch_failed(self) -> None:
+        wire = Wire(self._handler({"ev_mine"}))
+        result = await _cal(wire).list_events(call_context=CTX)
+
+        assert result["success"] is False
+        assert "events" not in result
+        assert "couldn't check" in result["error"]
+
+    async def test_list_follows_pagination(self) -> None:
+        pages = {None: (["ev_other"], "p2"), "p2": (["ev_mine"], None)}
+        result = await _cal(Wire(self._handler(pages=pages))).list_events(call_context=CTX)
+
+        assert result["success"] is True
+        assert [e["uuid"] for e in result["events"]] == ["ev_mine"]
+
+    async def test_list_that_hits_the_cap_fails_rather_than_look_complete(self) -> None:
+        from app.services.tools import calendly_tools
+
+        pages = {None: (["ev_other", "ev_other"], "p2"), "p2": (["ev_mine"], None)}
+        original = calendly_tools.LIST_SCAN_LIMIT
+        calendly_tools.LIST_SCAN_LIMIT = 2
+        try:
+            result = await _cal(Wire(self._handler(pages=pages))).list_events(call_context=CTX)
+        finally:
+            calendly_tools.LIST_SCAN_LIMIT = original
+
+        assert result["success"] is False
+        assert "couldn't check" in result["error"]
+
+    @pytest.mark.parametrize("label", ["get", "cancel"])
+    async def test_failed_invitee_fetch_is_could_not_check_not_not_found(self, label: str) -> None:
+        wire = Wire(self._handler({"ev_mine"}))
+        tools = _cal(wire)
+        if label == "get":
+            result = await tools.get_event("ev_mine", call_context=CTX)
+        else:
+            result = await tools.cancel_event("ev_mine", call_context=CTX)
+
+        assert result["success"] is False
+        assert "couldn't check" in result["error"]
+        assert "not found" not in result["error"].lower()
+        assert wire.writes == []
+
+
+class TestCalendlyCancelSharedEvent:
+    async def test_event_with_another_active_invitee_is_not_cancelled(self) -> None:
+        wire = Wire(_cal_handler)
+        result = await _cal(wire).cancel_event("ev_group", call_context=CTX)
+
+        assert result["success"] is False
+        assert "other people" in result["error"]
+        assert wire.writes == []
+
+    async def test_other_invitee_already_cancelled_does_not_block(self) -> None:
+        CAL_EVENTS["ev_half"] = [{**_invitee(OTHER), "status": "canceled"}, _invitee(CALLER)]
+        try:
+            wire = Wire(_cal_handler)
+            result = await _cal(wire).cancel_event("ev_half", call_context=CTX)
+        finally:
+            del CAL_EVENTS["ev_half"]
+
+        assert result["success"] is True
+        assert [r.url.path for r in wire.writes] == ["/scheduled_events/ev_half/cancellation"]
+
+
+class TestShopifyGiftRecipient:
+    async def test_recipient_gets_status_but_nothing_about_the_buyer(self) -> None:
+        result = await _shop(Wire(_shop_handler)).get_order("4004", call_context=CTX)
+
+        assert result["success"] is True
+        text = json.dumps(result)
+        for secret in ("buyer@example.test", OTHER, "Buyer", "buyer note", "5.00", "10.00"):
+            assert secret not in text
+        assert result["order"]["order_number"] == "#4004"
+
+    async def test_recipient_may_get_tracking(self) -> None:
+        result = await _shop(Wire(_shop_handler)).get_order_tracking("4004", call_context=CTX)
+        assert result["success"] is True
+
+    async def test_buyer_still_gets_full_details(self) -> None:
+        result = await _shop(Wire(_shop_handler)).get_order("1001", call_context=CTX)
+        assert result["success"] is True
+        assert "total" in result["order"]
+
+    async def test_search_orders_does_not_list_a_gift_with_buyer_details(self) -> None:
+        result = await _shop(Wire(_shop_handler)).search_orders("4004", call_context=CTX)
+        assert result["orders"] == []
+
+
+class TestCheckedIdIsTheSentId:
+    async def test_ghl_book_and_opportunity_send_the_normalised_id(self) -> None:
+        wire = Wire(_ghl_handler)
+        tools = _ghl(wire)
+        await tools.ghl_book_appointment(
+            "cal1", " c_mine ", "2030-01-02T10:00:00Z", "2030-01-02T10:30:00Z", call_context=CTX
+        )
+        await tools.ghl_create_opportunity(" c_mine ", "p1", "s1", "Deal", call_context=CTX)
+
+        assert [json.loads(r.content)["contactId"] for r in wire.writes] == ["c_mine", "c_mine"]
+
+    async def test_shopify_customer_orders_asks_for_the_checked_customer(self) -> None:
+        wire = Wire(_shop_handler)
+        await _shop(wire).get_customer_orders(" 11 ", call_context=CTX)
+        asked = [
+            r.url.params["customer_id"] for r in wire.requests if "customer_id" in r.url.params
+        ]
+        assert asked == ["11"]

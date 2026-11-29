@@ -9,7 +9,7 @@ import httpx
 import structlog
 
 from app.core.log_redaction import log_exception
-from app.core.safe_errors import NOT_FOUND, tool_failure, upstream_failure
+from app.core.safe_errors import NOT_FOUND, UNAVAILABLE, tool_failure, upstream_failure
 from app.services.call_context import CallContext, same_phone
 from app.services.tools.crm_tools import NO_VERIFIED_CALLER
 from app.services.tools.path_ids import encode_path_id, invalid_id_result
@@ -18,7 +18,14 @@ logger = structlog.get_logger()
 
 EVENT_NOT_FOUND = "Event not found"
 # At most this many of the account's events are opened to look for the caller's.
-LIST_SCAN_LIMIT = 50
+# Hitting the cap with more pages left is a failure to check, never an empty list.
+LIST_SCAN_LIMIT = 200
+LIST_PAGE_SIZE = 100
+CHECK_FAILED_TEXT = "I couldn't check your bookings right now. Please try again in a moment."
+SHARED_EVENT_TEXT = (
+    "That booking has other people on it, so I can't cancel it for you here. "
+    "I can only cancel a booking that is just yours."
+)
 
 # Event types and availability are not anyone's personal record; the scheduling
 # link is a blank single-use link. These stay unbound.
@@ -29,6 +36,11 @@ _UNBOUND_TOOLS = frozenset(
 
 def _refusal(message: str = NO_VERIFIED_CALLER) -> dict[str, Any]:
     return {"success": False, "error": message}
+
+
+def _check_failed() -> dict[str, Any]:
+    """The bookings could not be read; this says nothing about whether any exist."""
+    return {"success": False, "error": CHECK_FAILED_TEXT, "error_code": UNAVAILABLE}
 
 
 def _not_found() -> dict[str, Any]:
@@ -392,10 +404,7 @@ class CalendlyTools:
         try:
             await self._ensure_user_info()
 
-            params: dict[str, Any] = {
-                "user": self._user_uri,
-                "count": min(count, 100),
-            }
+            params: dict[str, Any] = {"user": self._user_uri, "count": LIST_PAGE_SIZE}
 
             if status:
                 params["status"] = status
@@ -403,35 +412,44 @@ class CalendlyTools:
                 params["min_start_time"] = min_start_time
             if max_start_time:
                 params["max_start_time"] = max_start_time
-            params["count"] = min(count, LIST_SCAN_LIMIT)
 
-            response = await self.client.get("/scheduled_events", params=params)
+            events: list[dict[str, Any]] = []
+            scanned = 0
+            while True:
+                response = await self.client.get("/scheduled_events", params=params)
+                if response.status_code != HTTPStatus.OK:
+                    return upstream_failure(
+                        "scheduling system", response.status_code, message=CHECK_FAILED_TEXT
+                    )
+                data = response.json()
+                for event in data.get("collection", []):
+                    scanned += 1
+                    invitees = await self._invitees(str(event["uri"]).split("/")[-1])
+                    if invitees is None:
+                        return _check_failed()  # never an empty list we could not verify
+                    if not any(_is_callers_invitee(i, caller) for i in invitees):
+                        continue
+                    events.append(
+                        {
+                            "uri": event["uri"],
+                            "uuid": event["uri"].split("/")[-1],
+                            "name": event["name"],
+                            "status": event["status"],
+                            "start_time": event["start_time"],
+                            "end_time": event["end_time"],
+                            "event_type": event.get("event_type"),
+                            "location": event.get("location", {}).get("location"),
+                            "created_at": event["created_at"],
+                        }
+                    )
+                next_token = (data.get("pagination") or {}).get("next_page_token")
+                if not next_token:
+                    break
+                if scanned >= LIST_SCAN_LIMIT:
+                    return _check_failed()  # more events than we are willing to open
+                params["page_token"] = next_token
 
-            if response.status_code != HTTPStatus.OK:
-                return upstream_failure(
-                    "scheduling system", response.status_code, message="Failed to list events"
-                )
-
-            data = response.json()
-            events = []
-            for event in data.get("collection", []):
-                invitees = await self._invitees(str(event["uri"]).split("/")[-1])
-                if invitees is None or not any(_is_callers_invitee(i, caller) for i in invitees):
-                    continue
-                events.append(
-                    {
-                        "uri": event["uri"],
-                        "uuid": event["uri"].split("/")[-1],
-                        "name": event["name"],
-                        "status": event["status"],
-                        "start_time": event["start_time"],
-                        "end_time": event["end_time"],
-                        "event_type": event.get("event_type"),
-                        "location": event.get("location", {}).get("location"),
-                        "created_at": event["created_at"],
-                    }
-                )
-
+            events = events[: max(count, 1)]
             return {"success": True, "events": events, "total": len(events)}
 
         except Exception as e:
@@ -450,26 +468,22 @@ class CalendlyTools:
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any] | None]:
         """Fetch the event and its invitees and check the caller is one of them.
 
-        Returns ``(event, caller's invitees, failure)``. ``failure`` is the tool
-        result to return when the event is missing, is not the caller's, or the
-        provider failed; a missing event and someone else's are the same result.
+        Returns ``(event, all invitees, failure)``. ``failure`` is the tool result
+        to return: not-found when the event is missing or is not the caller's (the
+        same result for both), "couldn't check" when the provider failed, which
+        says nothing about ownership.
         """
         response = await self.client.get(f"/scheduled_events/{safe_event_uuid}")
         if response.status_code == HTTPStatus.NOT_FOUND:
             return None, [], _not_found()
         if response.status_code != HTTPStatus.OK:
-            return (
-                None,
-                [],
-                upstream_failure(
-                    "scheduling system", response.status_code, message="Failed to get event"
-                ),
-            )
+            return None, [], _check_failed()
         invitees = await self._invitees(safe_event_uuid)
-        mine = [i for i in invitees or [] if _is_callers_invitee(i, caller)]
-        if not mine:
+        if invitees is None:
+            return None, [], _check_failed()
+        if not any(_is_callers_invitee(i, caller) for i in invitees):
             return None, [], _not_found()
-        return response.json()["resource"], mine, None
+        return response.json()["resource"], invitees, None
 
     async def get_event(
         self, event_uuid: str, *, call_context: CallContext | None = None
@@ -482,9 +496,10 @@ class CalendlyTools:
         if safe_event_uuid is None:
             return invalid_id_result("event_uuid")
         try:
-            event, mine, failure = await self._owned_event(safe_event_uuid, caller)
+            event, everyone, failure = await self._owned_event(safe_event_uuid, caller)
             if failure is not None or event is None:
                 return failure or _not_found()
+            mine = [i for i in everyone if _is_callers_invitee(i, caller)]
 
             invitees = [
                 {"email": inv["email"], "name": inv["name"], "status": inv["status"]}
@@ -526,9 +541,15 @@ class CalendlyTools:
         if safe_event_uuid is None:
             return invalid_id_result("event_uuid")
         try:
-            _event, _mine, failure = await self._owned_event(safe_event_uuid, caller)
+            _event, everyone, failure = await self._owned_event(safe_event_uuid, caller)
             if failure is not None:
                 return failure
+            # Cancelling removes the whole booking: only when nobody else is on it.
+            if any(
+                not _is_callers_invitee(i, caller) and i.get("status", "active") != "canceled"
+                for i in everyone
+            ):
+                return _refusal(SHARED_EVENT_TEXT)
             payload: dict[str, Any] = {}
             if reason:
                 payload["reason"] = reason
