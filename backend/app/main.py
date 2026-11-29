@@ -37,6 +37,7 @@ from app.core.limiter import limiter
 from app.core.log_redaction import install_stdlib_redaction
 from app.core.logging_setup import configure_logging
 from app.core.sentry import init_sentry
+from app.core.url_redaction import install_access_log_redaction
 from app.db.redis import close_redis, get_redis, require_min_redis_version
 from app.db.session import AsyncSessionLocal, engine
 from app.middleware.body_limit import BodySizeLimitMiddleware
@@ -52,6 +53,7 @@ from app.services.data_protection import start_retention_worker, stop_retention_
 configure_logging(settings.effective_log_level)
 
 install_stdlib_redaction()
+install_access_log_redaction()
 
 logger = structlog.get_logger()
 
@@ -61,6 +63,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # noqa: PLR0912
     """Lifespan context manager for startup and shutdown events."""
     # Startup
     logger.info("Starting application", app_name=settings.APP_NAME)
+
+    # The server applies its own logging config after this module is imported,
+    # which clears filters added then. Query-string credentials (?token=) must
+    # stay out of the access log, so put the filter back now that it has run.
+    install_access_log_redaction()
 
     # Install the tracer provider before anything can emit a span. Without it the
     # OpenTelemetry API hands out non-recording spans and every call trace is
