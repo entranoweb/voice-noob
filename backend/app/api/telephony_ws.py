@@ -136,10 +136,19 @@ class _PlayedItem:
     content_index: int
     first_sent_at: float
     sent_bytes: int = 0
+    # Audio of this item already played before the current run of bytes began
+    # (the carrier played the queue out, then more of the same item arrived).
+    # ``first_sent_at`` is when the current run was queued.
+    played_before_ms: int = 0
 
     @property
     def sent_ms(self) -> int:
         return self.sent_bytes // ULAW_BYTES_PER_MS
+
+    @property
+    def queued_ms(self) -> int:
+        """Audio of the current run: what the carrier plays from its start."""
+        return self.sent_ms - self.played_before_ms
 
 
 @dataclass
@@ -177,7 +186,14 @@ class _Playback:
         now = _playback_now()
         if self.items and now >= self._timeline_end():
             # Everything before this was played in full: nothing left to cut.
+            # More of the item that was last playing continues it, so what it
+            # already played stays counted.
+            last = self.items[-1]
             self.items.clear()
+            if (last.item_id, last.content_index) == (item_id, content_index):
+                last.played_before_ms = last.sent_ms
+                last.first_sent_at = now
+                self.items.append(last)
         current = self.items[-1] if self.items else None
         if current is None or (current.item_id, current.content_index) != (item_id, content_index):
             current = _PlayedItem(item_id, content_index, now)
@@ -195,7 +211,7 @@ class _Playback:
         for entry in self.items:
             start = max(cursor, entry.first_sent_at)
             out.append((entry, start))
-            cursor = start + entry.sent_ms / 1000
+            cursor = start + entry.queued_ms / 1000
         return out
 
     def _timeline_end(self) -> float:
@@ -203,7 +219,7 @@ class _Playback:
         if not layout:
             return 0.0
         last, start = layout[-1]
-        return start + last.sent_ms / 1000
+        return start + last.queued_ms / 1000
 
     @property
     def active(self) -> bool:
@@ -229,7 +245,7 @@ class _Playback:
         cuts: list[tuple[str, int, int]] = []
         layout = self._layout()
         for index, (entry, start) in enumerate(layout):
-            played_ms = int((now - start) * 1000)
+            played_ms = entry.played_before_ms + int((now - start) * 1000)
             # An earlier item heard in full stays as it is. The last one is
             # always cut: the model may still be generating it, and its late
             # deltas must be dropped.
@@ -237,8 +253,6 @@ class _Playback:
                 continue
             self.truncated_items.add(entry.item_id)
             audio_end_ms = min(max(played_ms, 0), entry.sent_ms)
-            if audio_end_ms == 0 and index == 0:
-                continue  # nothing of the first item was heard and nothing to align
             cuts.append((entry.item_id, entry.content_index, audio_end_ms))
         self.items.clear()
         return cuts

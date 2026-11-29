@@ -356,3 +356,37 @@ class TestBargeInSeveralItems:
             late = await call.ws.drain(deadline_s=0.2)
 
         assert _media(late) == []
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestBargeInReviewFixes:
+    @pytest.mark.asyncio
+    async def test_a_later_delta_of_an_item_that_played_out_keeps_the_audio_already_heard(
+        self, open_call: Any, clock: _Clock
+    ) -> None:
+        """1000 ms at t=0, 1000 ms more at t=2.0 s, cut in at 2.5 s: 1500 ms heard."""
+        async with open_call.call() as call:
+            truncates = _watch_truncates()
+            _delta("item-a", 1000)
+            await clock.advance_ms(2000)
+            _delta("item-a", 1000)
+            await clock.advance_ms(500)
+            _speech_started()
+            await _settle()
+            await call.ws.drain(deadline_s=0.2)
+
+        assert truncates == [{"item_id": "item-a", "content_index": 0, "audio_end_ms": 1500}]
+
+    @pytest.mark.asyncio
+    async def test_a_first_item_the_caller_heard_none_of_is_truncated_to_zero(
+        self, open_call: Any, clock: _Clock
+    ) -> None:
+        async with open_call.call() as call:
+            truncates = _watch_truncates()
+            _delta("item-a", 1000)
+            _speech_started()
+            await _settle()
+            frames = await call.ws.drain(deadline_s=0.2)
+
+        assert truncates == [{"item_id": "item-a", "content_index": 0, "audio_end_ms": 0}]
+        assert len(_clears(frames)) == 1
