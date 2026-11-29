@@ -55,6 +55,13 @@ PROVIDER_ERRORS_IGNORED = Counter(
     registry=REGISTRY,
 )
 
+PROVIDER_ERRORS_FATAL = Counter(
+    "synthiq_realtime_provider_errors_fatal_total",
+    "Realtime provider errors that ended the call, by error code",
+    ["error_code"],
+    registry=REGISTRY,
+)
+
 # Histograms
 CALLS_DURATION = Histogram(
     "synthiq_call_duration_seconds",
@@ -112,6 +119,18 @@ def record_benign_provider_error(error_code: str) -> None:
         return
 
     PROVIDER_ERRORS_IGNORED.labels(error_code=error_code).inc()
+
+
+def record_fatal_provider_error(error_code: str | None) -> None:
+    """Count a provider error that ended the call (or refused the handshake).
+
+    The code comes from the provider, so it is bounded in length and an absent
+    one is ``unknown``, to keep the label set small.
+    """
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    PROVIDER_ERRORS_FATAL.labels(error_code=(error_code or "unknown")[:64]).inc()
 
 
 def record_call_failed(agent_id: str, error_type: str) -> None:

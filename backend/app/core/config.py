@@ -435,6 +435,15 @@ class Settings(BaseSettings):
     # the call (PIPELINE_ERROR). The greeting is held until then; without a limit
     # a session that never confirms leaves the caller in silence.
     REALTIME_SESSION_READY_TIMEOUT_S: float = Field(default=5.0, gt=0)
+    # Overall ceiling, in seconds, on retrying the Realtime websocket handshake
+    # after a 429, a 5xx or a connect error (jittered backoff between tries).
+    # 0 means a single attempt. A handshake rejected with any other 4xx is never
+    # retried: it is a bad key or model, and a retry cannot fix it.
+    REALTIME_CONNECT_RETRY_BUDGET_S: float = Field(default=3.0, ge=0)
+    # Seconds one tool call the model asked for may run before it is cancelled
+    # and the model is handed an error result, so it tells the caller the action
+    # could not be completed instead of leaving dead air.
+    TOOL_CALL_TIMEOUT_S: float = Field(default=15.0, gt=0)
     # When the call ends while a tool is running (a booking write, say), how long
     # the tool may keep running before it is cancelled.
     CALL_TOOL_GRACE_S: float = 10.0

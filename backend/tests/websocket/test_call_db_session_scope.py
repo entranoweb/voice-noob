@@ -31,6 +31,7 @@ from app.api import telephony_ws
 from app.db.session import get_db, get_db_scope
 from app.main import app
 from app.models.call_record import CallStatus
+from app.services.gpt_realtime import RealtimeConnectError
 from tests.websocket.test_call_bridge_teardown import (
     CARRIERS,
     _carrier_closed,
@@ -215,6 +216,26 @@ class TestSetupFailureClosesTheRow:
         record = await open_call.record()
         assert record.status == CallStatus.FAILED.value
         assert record.ended_at is not None
+        assert qa_triggers == []
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestUnavailableModelEndsTheCallWithAReason:
+    @pytest.mark.asyncio
+    async def test_a_refused_handshake_closes_the_stream_1011_and_fails_the_row(
+        self,
+        open_call: Any,  # noqa: F811
+        qa_triggers: list[uuid.UUID],  # noqa: F811
+    ) -> None:
+        _LiveSession.fail_on_enter = True
+        _LiveSession.enter_error = RealtimeConnectError("rate_limit_exceeded", 429)
+        async with open_call.call() as call:
+            await _carrier_closed(call, deadline_s=3.0)
+            assert call.ws.close_code == 1011
+        await asyncio.sleep(0.2)
+
+        record = await open_call.record()
+        assert record.status == CallStatus.FAILED.value
         assert qa_triggers == []
 
 

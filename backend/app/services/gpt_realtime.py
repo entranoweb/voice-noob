@@ -1,7 +1,10 @@
 """GPT Realtime API service for Premium tier voice agents."""
 
+import asyncio
 import contextlib
 import json
+import random
+import time
 import types
 import uuid
 from collections import defaultdict
@@ -15,19 +18,75 @@ from openai.types.realtime.realtime_session_create_request import (
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from websockets.exceptions import InvalidStatus
 
 from app.api.integrations import get_workspace_integrations
 from app.api.settings import get_user_api_keys
 from app.core.auth import user_id_to_uuid
+from app.core.config import settings
 from app.core.limits import MARKER_RESERVE, TRANSCRIPT_MAX_CHARS, truncation_marker
 from app.core.log_redaction import describe_value, log_exception, redact_arguments, scrub_text
 from app.core.safe_http import assert_public_url
 from app.db.session import DbScope
+from app.monitoring.metrics import record_fatal_provider_error
 from app.services.call_context import CallContext
 from app.services.realtime_models import input_transcription, realtime_model_for_tier
 from app.services.tools.registry import ToolRegistry
 
 logger = structlog.get_logger()
+
+# First backoff between handshake attempts; doubles each time, jittered.
+_CONNECT_BACKOFF_BASE_S = 0.25
+_HTTP_TOO_MANY_REQUESTS = 429
+_HTTP_SERVER_ERROR = 500
+
+
+class RealtimeConnectError(Exception):
+    """The Realtime websocket handshake failed for good.
+
+    ``code`` is what to count and log it under: the provider's error code from
+    the rejection body when there is one, else ``handshake_http_<status>`` or
+    the exception type for a connect error.
+    """
+
+    def __init__(self, code: str, status: int | None = None) -> None:
+        super().__init__(f"realtime handshake failed: {code}")
+        self.code = code
+        self.status = status
+
+
+def _handshake_status(exc: BaseException) -> int | None:
+    """HTTP status of a rejected handshake, or None for any other error.
+
+    ``client.realtime.connect(...)`` does not go through the SDK's HTTP client:
+    ``AsyncRealtimeConnectionManager._connect_ws`` (openai/resources/realtime/
+    realtime.py) awaits ``websockets.asyncio.client.connect`` (via
+    openai/lib/_websocket.py), and a rejected upgrade surfaces as
+    ``websockets.exceptions.InvalidStatus`` carrying the response, not as an
+    ``openai.RateLimitError``.
+    """
+    if isinstance(exc, InvalidStatus):
+        return int(exc.response.status_code)
+    return None
+
+
+def _handshake_error_code(exc: InvalidStatus) -> str:
+    """The provider's error code from a rejection body, else the HTTP status."""
+    with contextlib.suppress(ValueError, AttributeError, TypeError):
+        body = json.loads(exc.response.body or b"")
+        code = body["error"]["code"]
+        if isinstance(code, str) and code:
+            return code[:64]
+    return f"handshake_http_{exc.response.status_code}"
+
+
+def _is_retryable_handshake_error(exc: BaseException) -> bool:
+    """429, 5xx and connect-level failures are worth another try; other 4xx are not."""
+    status = _handshake_status(exc)
+    if status is not None:
+        return status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR
+    return isinstance(exc, OSError | TimeoutError)
+
 
 # Language code to human-readable name mapping
 LANGUAGE_NAMES: dict[str, str] = {
@@ -336,12 +395,7 @@ class GPTRealtimeSession:
             self.logger.info("connecting_to_openai_realtime", model=model)
 
         try:
-            # GA realtime namespace (client.realtime), not client.beta.realtime.
-            # The two namespaces emit different event names for the same events:
-            # beta sends response.audio.delta, GA sends response.output_audio.delta.
-            # Event handlers across gpt_realtime/telephony_ws/embed are on the GA
-            # names, so this must stay on the GA namespace or nothing will match.
-            self.connection = await self.client.realtime.connect(model=model).__aenter__()
+            self.connection = await self._open_connection_with_retry(model)
 
             self.logger.info("realtime_connection_established")
 
@@ -353,6 +407,57 @@ class GPTRealtimeSession:
         except Exception as e:
             log_exception(self.logger, "realtime_connection_failed", e)
             raise
+
+    async def _open_connection_with_retry(self, model: str) -> Any:
+        """Open the Realtime websocket, retrying a refused handshake briefly.
+
+        A 429, a 5xx or a connect error is retried with jittered exponential
+        backoff until ``REALTIME_CONNECT_RETRY_BUDGET_S`` is spent; any other
+        failure stops at once. An attempt already under way is never cut short,
+        only the waiting between attempts is bounded by the budget. Every failure
+        ends as :class:`RealtimeConnectError`, counted by code.
+        """
+        assert self.client is not None
+        budget = settings.REALTIME_CONNECT_RETRY_BUDGET_S
+        started = time.monotonic()
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                # GA realtime namespace (client.realtime), not client.beta.realtime.
+                # The two namespaces emit different event names for the same events:
+                # beta sends response.audio.delta, GA sends response.output_audio.delta.
+                # Event handlers across gpt_realtime/telephony_ws/embed are on the GA
+                # names, so this must stay on the GA namespace or nothing will match.
+                return await self.client.realtime.connect(model=model).__aenter__()
+            except Exception as exc:
+                code = (
+                    _handshake_error_code(exc)
+                    if isinstance(exc, InvalidStatus)
+                    else type(exc).__name__
+                )
+                retryable = _is_retryable_handshake_error(exc)
+                delay = _CONNECT_BACKOFF_BASE_S * 2 ** (attempt - 1)
+                delay *= random.uniform(0.5, 1.0)  # noqa: S311 - jitter, not security
+                left = budget - (time.monotonic() - started)
+                if not retryable or delay >= left:
+                    record_fatal_provider_error(code)
+                    self.logger.error(  # noqa: TRY400 - the message can quote the request
+                        "realtime_handshake_failed",
+                        error_code=code,
+                        status=_handshake_status(exc),
+                        attempts=attempt,
+                        retryable=retryable,
+                    )
+                    raise RealtimeConnectError(code, _handshake_status(exc)) from exc
+                self.logger.warning(
+                    "realtime_handshake_retry",
+                    error_code=code,
+                    status=_handshake_status(exc),
+                    attempt=attempt,
+                    delay_s=round(delay, 3),
+                )
+                await asyncio.sleep(delay)
 
     async def _configure_session(self) -> None:
         """Configure Realtime API session with agent settings and internal tools."""
@@ -602,7 +707,29 @@ class GPTRealtimeSession:
             return {"success": False, "error": "Invalid JSON arguments"}
 
         # Execute tool via internal tool registry
-        result = await self.handle_tool_call({"name": name, "arguments": arguments})
+        # The tool as a whole: a stuck CRM must not leave the caller in dead air, and a
+        # result the model never got is a result it cannot tell them about.
+        try:
+            result = await asyncio.wait_for(
+                self.handle_tool_call({"name": name, "arguments": arguments}),
+                timeout=settings.TOOL_CALL_TIMEOUT_S,
+            )
+        except TimeoutError:
+            self.logger.error(  # noqa: TRY400 - a timeout has no traceback worth keeping
+                "tool_call_timeout",
+                call_id=call_id,
+                tool_name=name,
+                timeout_s=settings.TOOL_CALL_TIMEOUT_S,
+            )
+            # Never success: the tool was cancelled part-way, so whether it
+            # took effect is unknown and the model must not say it did.
+            result = {
+                "success": False,
+                "error": (
+                    "The action timed out and may not have completed. Tell the caller "
+                    "you could not complete it; do not say it was done."
+                ),
+            }
 
         # Send result back using SDK
         if self.connection:

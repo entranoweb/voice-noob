@@ -60,6 +60,9 @@ def connected_models(
 ) -> list[str]:
     """Real session class, fake provider client; records every model asked for."""
     models: list[str] = []
+    # These tests count connect calls; the refusal is a ConnectionError, which
+    # the handshake retry would otherwise try again.
+    monkeypatch.setattr("app.core.config.settings.REALTIME_CONNECT_RETRY_BUDGET_S", 0.0)
 
     def connect(*, model: str, **_: Any) -> _RefusingConnect:
         models.append(model)

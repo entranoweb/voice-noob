@@ -75,10 +75,11 @@ from app.monitoring.metrics import (
     record_call_completed,
     record_call_failed,
     record_call_initiated,
+    record_fatal_provider_error,
 )
 from app.services.call_context import load_call_context
 from app.services.call_registry import is_shutting_down, register_call, unregister_call
-from app.services.gpt_realtime import GPTRealtimeSession
+from app.services.gpt_realtime import GPTRealtimeSession, RealtimeConnectError
 
 router = APIRouter(prefix="/ws/telephony", tags=["telephony-ws"])
 logger = structlog.get_logger()
@@ -406,6 +407,7 @@ def _provider_error_ends_call(event: Any, log: Any, state: _BridgeState | None =
         record_benign_provider_error(code)
         return False
     log.error("realtime_provider_error", **fields)
+    record_fatal_provider_error(code)
     return True
 
 
@@ -679,6 +681,20 @@ def _record_transcript_event(
         return True
 
     return False
+
+
+async def _close_for_unavailable_model(
+    websocket: WebSocket, log: Any, error: RealtimeConnectError
+) -> None:
+    """End a call whose model could not be reached, without a spoken apology.
+
+    The model is the only thing here that can speak, and it is the thing that
+    is down. Nothing is sent on the stream; it is closed with 1011 and a reason
+    so the carrier ends the leg instead of holding it open and silent.
+    """
+    log.error("realtime_unavailable_call_ended", error_code=error.code, status=error.status)
+    with contextlib.suppress(Exception):
+        await websocket.close(code=1011, reason="Model unavailable")
 
 
 async def _run_tool_call(
@@ -1127,6 +1143,9 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
 
     except WebSocketDisconnect:
         log.info("twilio_websocket_disconnected")
+    except RealtimeConnectError as e:
+        call_failed = True
+        await _close_for_unavailable_model(websocket, log, e)
     except Exception as e:
         call_failed = True
         log_exception(log, "twilio_websocket_error", e)
@@ -1648,6 +1667,9 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
 
     except WebSocketDisconnect:
         log.info("telnyx_websocket_disconnected")
+    except RealtimeConnectError as e:
+        call_failed = True
+        await _close_for_unavailable_model(websocket, log, e)
     except Exception as e:
         call_failed = True
         log_exception(log, "telnyx_websocket_error", e)
