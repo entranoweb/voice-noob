@@ -35,7 +35,7 @@ from app.core.ws_ticket import (
     mint_ws_ticket,
     redeem_ws_ticket,
 )
-from app.db.session import get_db
+from app.db.session import DbScope, get_db, get_db_scope
 from app.models.agent import Agent
 from app.models.user import User
 from app.services.gpt_realtime import GPTRealtimeSession, build_instructions_with_language
@@ -175,6 +175,7 @@ async def realtime_websocket(  # noqa: PLR0911, PLR0915
     agent_id: str,
     workspace_id: str,
     db: AsyncSession = Depends(get_db),
+    db_scope: DbScope = Depends(get_db_scope),
 ) -> None:
     """WebSocket endpoint for GPT Realtime voice calls.
 
@@ -189,7 +190,10 @@ async def realtime_websocket(  # noqa: PLR0911, PLR0915
         websocket: WebSocket connection
         agent_id: Agent UUID
         workspace_id: Workspace UUID (required for API key isolation)
-        db: Database session
+        db: Session for the admission checks and the agent load only; it is
+            released before the model session opens, because it would otherwise
+            hold a pooled connection for the whole conversation.
+        db_scope: Opens the short sessions the model session itself needs.
     """
     session_id = str(uuid.uuid4())
     client_logger = logger.bind(
@@ -306,9 +310,14 @@ async def realtime_websocket(  # noqa: PLR0911, PLR0915
             "pricing_tier": agent.pricing_tier,
         }
 
+        # Everything read from the database is in hand. Release the connection
+        # now: the conversation below lasts minutes and must not hold one.
+        await db.close()
+
         # Initialize GPT Realtime session with internal tools
         async with GPTRealtimeSession(
-            db=db,
+            db=None,
+            db_scope=db_scope,
             user_id=user_id_int,
             agent_config=agent_config,
             session_id=session_id,
