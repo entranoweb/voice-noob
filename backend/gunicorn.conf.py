@@ -5,6 +5,7 @@ Run with: gunicorn -c gunicorn.conf.py app.main:app
 
 import multiprocessing
 import os
+from pathlib import Path
 
 from app.core.config import GUNICORN_GRACEFUL_TIMEOUT_S
 from app.core.proxy import SETTING_NAME, trusted_proxy_ips
@@ -87,7 +88,21 @@ certfile = os.getenv("GUNICORN_CERTFILE")
 
 # Hooks for monitoring
 def on_starting(server):
-    """Called just before the master process is initialized."""
+    """Called just before the master process is initialized.
+
+    Metrics files of a previous run would be summed into this one's counters,
+    so the master empties the multiprocess directory once, before any worker
+    exists. The variable itself is set by the container, not here: workers must
+    inherit it before they import prometheus_client.
+    """
+    directory = os.getenv("PROMETHEUS_MULTIPROC_DIR")
+    if not directory:
+        return
+    path = Path(directory)
+    path.mkdir(parents=True, exist_ok=True)
+    for entry in path.iterdir():
+        if entry.is_file():
+            entry.unlink()
 
 
 def on_reload(server):
@@ -128,7 +143,15 @@ def pre_exec(server):
 
 
 def child_exit(server, worker):
-    """Called when a worker exits."""
+    """Called when a worker exits.
+
+    Drops the dead worker's "live" gauge files (the active-calls count) so the
+    gauge stops counting calls that died with it. Counters and histograms stay.
+    """
+    if os.getenv("PROMETHEUS_MULTIPROC_DIR"):
+        from prometheus_client import multiprocess
+
+        multiprocess.mark_process_dead(worker.pid)
 
 
 def worker_exit(server, worker):

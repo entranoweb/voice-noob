@@ -189,7 +189,10 @@ async def detailed_health(
 
 @router.get("/health/loop-lag")
 async def health_loop_lag() -> dict[str, float | int | bool]:
-    """Event-loop lag percentiles for this process.
+    """Event-loop lag percentiles for the one worker process that answered.
+
+    With several workers each request lands on any of them; ``pid`` in the
+    response says which. Compare pids over repeated requests, not one reading.
 
     Use p95 to size concurrent calls per process: ramp load and find the knee
     where p95 starts climbing. See app/monitoring/loop_lag.py for why this beats

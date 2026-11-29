@@ -86,7 +86,15 @@ services:
       # container (DEPLOYMENT.md, "Database backup and restore"). Nothing writes
       # here on its own. It is the same host as the database: copy dumps off it.
       - db_backups:/app/data/backups
+    # Per-worker Prometheus files (PROMETHEUS_MULTIPROC_DIR). In memory and
+    # container-local: they must not outlive the container, since counters from
+    # an earlier run would be summed into this one. gunicorn also empties it at
+    # start. uid/gid are the app user's (backend/Dockerfile).
+    tmpfs:
+      - /tmp/prometheus-multiproc:uid=10001,gid=10001,mode=0755,size=64m
     environment:
+      # Makes /metrics add up all gunicorn workers instead of showing one.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus-multiproc
       # Database
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to a long random value}@postgres:5432/${POSTGRES_DB:-voice_agent}
       # Redis
