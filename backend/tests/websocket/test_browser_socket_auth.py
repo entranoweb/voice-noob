@@ -195,8 +195,8 @@ def _dashboard_query(env: dict[str, Any], ticket: str | None, param: str = "tick
     return f"{query}&{param}={ticket}" if ticket else query
 
 
-async def _ticket(user_id: int) -> str:
-    return await ws_ticket.mint_ws_ticket(user_id)
+async def _ticket(env: dict[str, Any], user_id: int) -> str:
+    return await ws_ticket.mint_ws_ticket(user_id, str(env["agent"].id))
 
 
 class TestDashboardSocket:
@@ -234,7 +234,7 @@ class TestDashboardSocket:
 
     @pytest.mark.asyncio
     async def test_a_ticket_works_once(self, env: dict[str, Any]) -> None:
-        ticket = await _ticket(env["owner"].id)
+        ticket = await _ticket(env, env["owner"].id)
         async with ASGIWebSocketClient(
             app, _dashboard_path(env), query_string=_dashboard_query(env, ticket)
         ) as ws:
@@ -244,16 +244,25 @@ class TestDashboardSocket:
         await self._refused(env, ticket, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
 
     @pytest.mark.asyncio
+    async def test_a_ticket_only_opens_the_agent_it_was_issued_for(
+        self, env: dict[str, Any]
+    ) -> None:
+        ticket = await ws_ticket.mint_ws_ticket(env["owner"].id, str(uuid.uuid4()))
+        await self._refused(env, ticket, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
+        # and the wrong-agent attempt spent it
+        assert await ws_ticket.redeem_ws_ticket(ticket, "anything") is None
+
+    @pytest.mark.asyncio
     async def test_a_refused_attempt_still_spends_the_ticket(self, env: dict[str, Any]) -> None:
-        ticket = await _ticket(env["other"].id)
+        ticket = await _ticket(env, env["other"].id)
         await self._refused(env, ticket, realtime.REALTIME_SOCKET_FORBIDDEN)
-        assert await ws_ticket.redeem_ws_ticket(ticket) is None
+        assert await ws_ticket.redeem_ws_ticket(ticket, str(env["agent"].id)) is None
 
     @pytest.mark.asyncio
     async def test_a_ticket_lives_thirty_seconds_and_is_stored_hashed(
         self, env: dict[str, Any]
     ) -> None:
-        ticket = await _ticket(env["owner"].id)
+        ticket = await _ticket(env, env["owner"].id)
         keys = [k async for k in env["store"].scan_iter("*")]
         assert len(keys) == 1
         assert ticket not in keys[0]
@@ -261,13 +270,13 @@ class TestDashboardSocket:
 
     @pytest.mark.asyncio
     async def test_an_expired_ticket_is_refused(self, env: dict[str, Any]) -> None:
-        ticket = await _ticket(env["owner"].id)
+        ticket = await _ticket(env, env["owner"].id)
         await env["store"].flushall()  # what the TTL does at 30 s
         await self._refused(env, ticket, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
 
     @pytest.mark.asyncio
     async def test_a_disabled_account_cannot_use_a_ticket(self, env: dict[str, Any]) -> None:
-        ticket = await _ticket(env["owner"].id)
+        ticket = await _ticket(env, env["owner"].id)
         async with env["sessions"]() as session:
             owner = await session.get(User, env["owner"].id)
             assert owner is not None
@@ -279,7 +288,7 @@ class TestDashboardSocket:
     async def test_with_the_store_down_nothing_is_admitted(
         self, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        ticket = await _ticket(env["owner"].id)
+        ticket = await _ticket(env, env["owner"].id)
 
         async def _down() -> Any:
             raise ConnectionError("redis is down")
@@ -291,7 +300,9 @@ class TestDashboardSocket:
     async def test_another_signed_in_user_cannot_reach_this_agent(
         self, env: dict[str, Any]
     ) -> None:
-        await self._refused(env, await _ticket(env["other"].id), realtime.REALTIME_SOCKET_FORBIDDEN)
+        await self._refused(
+            env, await _ticket(env, env["other"].id), realtime.REALTIME_SOCKET_FORBIDDEN
+        )
 
     @pytest.mark.asyncio
     async def test_the_owner_is_admitted(self, env: dict[str, Any]) -> None:
@@ -299,7 +310,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=_dashboard_query(env, await _ticket(env["owner"].id)),
+            query_string=_dashboard_query(env, await _ticket(env, env["owner"].id)),
         ) as ws:
             assert ws.accepted
             ready = await ws.receive_json()
@@ -318,7 +329,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=_dashboard_query(env, await _ticket(env["owner"].id)),
+            query_string=_dashboard_query(env, await _ticket(env, env["owner"].id)),
         ) as ws:
             assert ws.accepted
             await ws.receive_json()
@@ -341,7 +352,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=f"workspace_id={foreign.id}&ticket={await _ticket(env['owner'].id)}",
+            query_string=f"workspace_id={foreign.id}&ticket={await _ticket(env, env['owner'].id)}",
         ) as ws:
             first = await ws.receive_json() if ws.accepted else None
             assert first is None or first["type"] == "error"
@@ -370,7 +381,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=_dashboard_query(env, await _ticket(env["owner"].id)),
+            query_string=_dashboard_query(env, await _ticket(env, env["owner"].id)),
         ) as ws:
             first = await ws.receive_json() if ws.accepted else None
             assert first is not None
@@ -380,7 +391,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=f"workspace_id={second.id}&ticket={await _ticket(env['owner'].id)}",
+            query_string=f"workspace_id={second.id}&ticket={await _ticket(env, env['owner'].id)}",
         ) as ws:
             assert ws.accepted
             ready = await ws.receive_json()
@@ -393,9 +404,10 @@ class TestTicketEndpoint:
     @pytest.mark.asyncio
     async def test_it_needs_the_normal_login(self, env: dict[str, Any]) -> None:
         async with _client() as client:
-            none = await client.post("/api/v1/realtime/ticket")
+            body = {"agent_id": str(env["agent"].id)}
+            none = await client.post("/api/v1/realtime/ticket", json=body)
             bad = await client.post(
-                "/api/v1/realtime/ticket", headers={"Authorization": "Bearer nonsense"}
+                "/api/v1/realtime/ticket", json=body, headers={"Authorization": "Bearer nonsense"}
             )
         assert none.status_code in (401, 403)
         assert bad.status_code == 401
@@ -407,7 +419,9 @@ class TestTicketEndpoint:
         jwt_value = _access_token(env["owner"].id)
         async with _client() as client:
             response = await client.post(
-                "/api/v1/realtime/ticket", headers={"Authorization": f"Bearer {jwt_value}"}
+                "/api/v1/realtime/ticket",
+                json={"agent_id": str(env["agent"].id)},
+                headers={"Authorization": f"Bearer {jwt_value}"},
             )
         assert response.status_code == 200
         body = response.json()
@@ -434,6 +448,7 @@ class TestTicketEndpoint:
         async with _client() as client:
             response = await client.post(
                 "/api/v1/realtime/ticket",
+                json={"agent_id": str(env["agent"].id)},
                 headers={"Authorization": f"Bearer {_access_token(env['owner'].id)}"},
             )
         assert response.status_code == 503

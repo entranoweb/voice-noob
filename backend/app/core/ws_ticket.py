@@ -44,21 +44,22 @@ def _key(ticket: str) -> str:
     return _KEY_PREFIX + hashlib.sha256(ticket.encode("utf-8")).hexdigest()
 
 
-async def mint_ws_ticket(user_id: int) -> str:
-    """A fresh ticket for ``user_id``. Raises ``TicketStoreUnavailableError``."""
+async def mint_ws_ticket(user_id: int, agent_id: str) -> str:
+    """A fresh ticket for ``user_id`` to open the socket of ``agent_id``. Raises ``TicketStoreUnavailableError``."""
     ticket = _PREFIX + secrets.token_urlsafe(32)
     try:
         redis = await _store()
-        await redis.set(_key(ticket), str(user_id), ex=TICKET_TTL_SECONDS)
+        await redis.set(_key(ticket), f"{user_id}:{agent_id}", ex=TICKET_TTL_SECONDS)
     except Exception as exc:
         logger.error("ws_ticket_mint_store_unavailable", error=type(exc).__name__)  # noqa: TRY400
         raise TicketStoreUnavailableError from exc
     return ticket
 
 
-async def redeem_ws_ticket(ticket: str | None) -> int | None:
+async def redeem_ws_ticket(ticket: str | None, agent_id: str) -> int | None:
     """The user id a ticket was minted for, consuming it; None if unknown, spent,
-    expired or the store is down."""
+    expired, minted for a different agent, or the store is down. A ticket
+    presented for the wrong agent is spent all the same."""
     if not ticket or not ticket.startswith(_PREFIX):
         return None
     try:
@@ -67,7 +68,12 @@ async def redeem_ws_ticket(ticket: str | None) -> int | None:
     except Exception as exc:
         logger.error("ws_ticket_redeem_store_unavailable", error=type(exc).__name__)  # noqa: TRY400
         return None
+    if value is None:
+        return None
+    user_part, _, agent_part = str(value).partition(":")
+    if agent_part != agent_id:
+        return None
     try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
+        return int(user_part)
+    except ValueError:
         return None

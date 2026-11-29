@@ -149,7 +149,9 @@ REALTIME_SOCKET_UNAUTHENTICATED = 4401
 REALTIME_SOCKET_FORBIDDEN = 4403
 
 
-async def _user_from_socket_ticket(ticket: str | None, db: AsyncSession) -> User | None:
+async def _user_from_socket_ticket(
+    ticket: str | None, agent_id: str, db: AsyncSession
+) -> User | None:
     """The signed-in user a socket's single-use ticket was minted for, or None.
 
     The ticket is consumed whether or not the user turns out to be usable. The
@@ -157,7 +159,7 @@ async def _user_from_socket_ticket(ticket: str | None, db: AsyncSession) -> User
     requests. An access token (JWT) is not accepted here, in any parameter: it
     would end up in access logs.
     """
-    user_id = await redeem_ws_ticket(ticket)
+    user_id = await redeem_ws_ticket(ticket, agent_id)
     if user_id is None:
         return None
     result = await db.execute(select(User).where(User.id == user_id))
@@ -205,7 +207,7 @@ async def realtime_websocket(  # noqa: PLR0911, PLR0915
     # ticket it gets as the `ticket` query parameter. It is checked, along with
     # ownership of the agent, before the connection is accepted. The access
     # token itself never goes in the URL.
-    user = await _user_from_socket_ticket(websocket.query_params.get("ticket"), db)
+    user = await _user_from_socket_ticket(websocket.query_params.get("ticket"), agent_id, db)
     if user is None:
         client_logger.warning("realtime_socket_rejected", reason="unauthenticated")
         await websocket.close(code=REALTIME_SOCKET_UNAUTHENTICATED)
@@ -622,17 +624,26 @@ async def create_webrtc_session(
         ) from e
 
 
+class SocketTicketRequest(BaseModel):
+    """Which agent's socket the ticket is for."""
+
+    agent_id: str = Field(min_length=1, max_length=64)
+
+
 @webrtc_router.post("/ticket")
 @limiter.limit(REALTIME_TOKEN_LIMIT)
-async def create_socket_ticket(request: Request, current_user: CurrentUser) -> dict[str, Any]:
+async def create_socket_ticket(
+    request: Request, body: SocketTicketRequest, current_user: CurrentUser
+) -> dict[str, Any]:
     """A single-use ticket for opening ``/ws/realtime/{agent_id}``.
 
-    Send the normal ``Authorization`` header; pass the result as ``?ticket=`` on
-    the socket within ``expires_in`` seconds. It works once.
+    Send the normal ``Authorization`` header and the agent id; pass the result as
+    ``?ticket=`` on that agent's socket within ``expires_in`` seconds. It works
+    once, and only for the agent it was issued for.
     """
     del request  # the limiter reads it
     try:
-        ticket = await mint_ws_ticket(current_user.id)
+        ticket = await mint_ws_ticket(current_user.id, body.agent_id)
     except TicketStoreUnavailableError as exc:
         raise HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail="Realtime is unavailable"

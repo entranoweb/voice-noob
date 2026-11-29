@@ -77,7 +77,7 @@ async def test_the_dashboard_session_connects_with_the_agents_tier_model(
     async with ASGIWebSocketClient(
         app,
         _dashboard_path(env),
-        query_string=_dashboard_query(env, await _ticket(env["owner"].id)),
+        query_string=_dashboard_query(env, await _ticket(env, env["owner"].id)),
     ) as ws:
         assert ws.accepted
         for _ in range(300):

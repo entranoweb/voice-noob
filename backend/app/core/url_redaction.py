@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from urllib.parse import unquote
 
 REDACTED = "[redacted]"
 
@@ -43,15 +44,34 @@ SENSITIVE_QUERY_PARAMS = frozenset(
     }
 )
 
-_NAMES = "|".join(re.escape(n) for n in sorted(SENSITIVE_QUERY_PARAMS, key=len, reverse=True))
-# The name must start a parameter: not be the tail of a longer word, so
-# ``tokens_used=5`` and ``call_id=`` are left alone. The value runs to the next
+# A ``name=value`` pair, where the name may be percent-encoded (``%74oken``,
+# which Starlette decodes to ``token``) and the ``=`` may be too (``token%3DX``,
+# as in a path segment). The name must start a parameter, not be the tail of a
+# longer word, so ``tokens_used=5`` and ``call_id=`` are left alone; it is
+# decoded before it is compared with the list. The value runs to the next
 # separator, quote, space or fragment.
-_PARAM = re.compile(rf"(?<![A-Za-z0-9_])({_NAMES})=([^&\s\"'<>#;]*)", re.IGNORECASE)
+_PAIR = re.compile(
+    r"(?<![A-Za-z0-9_%\-])((?:[A-Za-z0-9_\-]|%[0-9A-Fa-f]{2})+?)(=|%3[Dd])([^&\s\"'<>#;]*)"
+)
 # A JWT wherever it appears (three base64url parts, the first two starting with
 # an encoded ``{"``): the dashboard access token, in a log line that never had
 # a ``token=`` in front of it.
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
+# A websocket ticket (``app.core.ws_ticket``) under whatever name it travels.
+_TICKET = re.compile(r"\bwst_[A-Za-z0-9_-]{16,}")
+
+
+def _is_sensitive_name(name: str) -> bool:
+    for _ in range(2):  # a double-encoded name is still a name
+        name = unquote(name)
+    return name.lower() in SENSITIVE_QUERY_PARAMS
+
+
+def _mask_pair(m: re.Match[str]) -> str:
+    if not _is_sensitive_name(m.group(1)):
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}{REDACTED}"
+
 
 ACCESS_LOGGERS = ("uvicorn", "uvicorn.access", "uvicorn.error", "gunicorn.access", "gunicorn.error")
 
@@ -63,18 +83,35 @@ def redact_query_secrets(text: object) -> str:
     contains any of them. Never raises.
     """
     raw = text if isinstance(text, str) else str(text)
-    raw = _PARAM.sub(lambda m: f"{m.group(1)}={REDACTED}", raw)
-    return _JWT.sub(REDACTED, raw)
+    raw = _PAIR.sub(_mask_pair, raw)
+    return _TICKET.sub(REDACTED, _JWT.sub(REDACTED, raw))
+
+
+def redact_log_args(args: object) -> object:
+    """Mask each string in a record's tuple arguments, keeping it a tuple.
+
+    uvicorn's ``AccessFormatter`` unpacks ``record.args`` into five names, so an
+    access record's arguments must stay a 5-tuple.
+    """
+    if isinstance(args, tuple):
+        return tuple(redact_query_secrets(a) if isinstance(a, str) else a for a in args)
+    return args
 
 
 class AccessLogRedactionFilter(logging.Filter):
     """Mask query secrets in a record before any handler formats it.
 
-    Formats the message once (uvicorn passes the request target as an argument)
-    and drops the arguments, as ``app.core.log_redaction`` does.
+    uvicorn passes the request target as a tuple argument and its formatter
+    unpacks that tuple, so a tuple stays a tuple (each string masked). Any other
+    shape (gunicorn's dict) is formatted once and the arguments dropped.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and record.args:
+            # The message is a template (``token=%s``): masking it would eat the
+            # placeholder. Only the arguments carry values.
+            record.args = redact_log_args(record.args)  # type: ignore[assignment]
+            return True
         try:
             message = record.getMessage()
         except Exception:

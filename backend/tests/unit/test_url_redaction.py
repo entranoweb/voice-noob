@@ -80,6 +80,45 @@ class TestRedactQuerySecrets:
         out = redact_query_secrets(f'"GET /ws?token={OTHER_SECRET}" 403')
         assert out == f'"GET /ws?token={REDACTED}" 403'
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            f"/p?%74oken={OTHER_SECRET}",
+            f"/p?%54OKEN={OTHER_SECRET}&a=1",
+            f"/p?access%5Ftoken={OTHER_SECRET}",
+            f"/p?%2574oken={OTHER_SECRET}",
+            f"/p?a=1&token%3D{OTHER_SECRET}",
+            f"/p/token%3D{OTHER_SECRET}/x",
+            f"/p/token%3d{OTHER_SECRET}",
+            f"/p?a=1;token={OTHER_SECRET};b=2",
+            f"/p?a=1;%74oken={OTHER_SECRET}",
+        ],
+    )
+    def test_encoded_names_separators_and_path_segments(self, text: str) -> None:
+        out = redact_query_secrets(text)
+        assert OTHER_SECRET not in out
+        assert REDACTED in out
+
+    def test_encoded_forms_keep_the_neighbours(self) -> None:
+        out = redact_query_secrets(f"/p?a=1;%74oken={OTHER_SECRET};b=2&c=3")
+        assert out == f"/p?a=1;%74oken={REDACTED};b=2&c=3"
+
+    def test_an_encoded_harmless_name_is_untouched(self) -> None:
+        text = "/p?%63all_id=abc&tokens%5Fused=5"
+        assert redact_query_secrets(text) == text
+
+    def test_a_ticket_is_masked_under_any_name(self) -> None:
+        ticket = "wst_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v"
+        for text in (f"/p?foo={ticket}", f"x {ticket} y", f"/p?t=1&session={ticket}"):
+            assert ticket not in redact_query_secrets(text)
+
+    def test_long_runs_do_not_blow_up(self) -> None:
+        import time
+
+        start = time.perf_counter()
+        redact_query_secrets("a-" * 5000 + "%" * 3000 + "a" * 8000)
+        assert time.perf_counter() - start < 1.0
+
     def test_non_text_is_returned_as_text_without_raising(self) -> None:
         assert redact_query_secrets(None) == "None"  # type: ignore[arg-type]
 
@@ -148,6 +187,92 @@ class TestAccessLogs:
             isinstance(f, AccessLogRedactionFilter)
             for f in logging.getLogger("gunicorn.access").filters
         )
+
+    def _render_uvicorn_access(self, with_filter: bool) -> tuple[str, list[str]]:
+        """Format a real uvicorn access record through uvicorn's own formatter."""
+        from uvicorn.logging import AccessFormatter
+
+        errors: list[str] = []
+
+        class _Handler(logging.StreamHandler):  # type: ignore[type-arg]
+            def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802
+                errors.append("logging error")
+
+        stream = io.StringIO()
+        handler = _Handler(stream)
+        handler.setFormatter(
+            AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s')
+        )
+        logger = logging.getLogger("uvicorn.access")
+        for f in [f for f in logger.filters if isinstance(f, AccessLogRedactionFilter)]:
+            logger.removeFilter(f)
+        if with_filter:
+            logger.addFilter(AccessLogRedactionFilter())
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        try:
+            logger.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "203.0.113.5:4000",
+                "GET",
+                f"/ws/realtime/a?workspace_id=w&token={JWT}&%74oken={JWT}",
+                "1.1",
+                101,
+            )
+        finally:
+            logger.removeHandler(handler)
+            for f in [f for f in logger.filters if isinstance(f, AccessLogRedactionFilter)]:
+                logger.removeFilter(f)
+        return stream.getvalue(), errors
+
+    def test_uvicorns_own_access_formatter_still_renders_with_the_wrapper(self) -> None:
+        install_stdlib_redaction()
+        line, errors = self._render_uvicorn_access(with_filter=False)
+        assert not errors, "uvicorn's AccessFormatter could not format the record"
+        assert "GET /ws/realtime/a?workspace_id=w&token=[redacted]" in line
+        assert "101 Switching Protocols" in line
+        assert JWT not in line
+
+    def test_uvicorns_own_access_formatter_still_renders_with_the_filter(self) -> None:
+        install_stdlib_redaction()
+        line, errors = self._render_uvicorn_access(with_filter=True)
+        assert not errors, "uvicorn's AccessFormatter could not format the record"
+        assert JWT not in line
+        assert "GET /ws/realtime/a" in line
+
+    def test_filter_keeps_a_tuple_a_tuple_on_a_bare_record(self) -> None:
+        record = logging.LogRecord(
+            "uvicorn.access", logging.INFO, __file__, 1, "%s %s %s %s %d",
+            ("c", "GET", f"/ws?token={JWT}", "1.1", 101), None,
+        )  # fmt: skip
+        AccessLogRedactionFilter().filter(record)
+        assert isinstance(record.args, tuple)
+        assert len(record.args) == 5
+        assert record.args[4] == 101
+        assert JWT not in repr(record.args)
+
+    def test_gunicorns_own_access_format_renders_masked(self) -> None:
+        """The format gunicorn.conf.py configures, with gunicorn's dict of atoms."""
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "_gunicorn_conf", Path(__file__).parents[2] / "gunicorn.conf.py"
+        )
+        assert spec is not None
+        assert spec.loader is not None
+        conf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(conf)
+        atoms = {
+            "h": "203.0.113.5", "l": "-", "u": "-", "t": "[x]", "s": "101", "b": "0",
+            "f": "-", "a": "ua", "D": "5",
+            "r": f"GET /ws/realtime/a?token={JWT} HTTP/1.1",
+        }  # fmt: skip
+        install_stdlib_redaction()
+        stream = self._capture("gunicorn.access")
+        logging.getLogger("gunicorn.access").info(conf.access_log_format, atoms)
+        assert JWT not in stream.getvalue()
+        assert "GET /ws/realtime/a?token=[redacted] HTTP/1.1" in stream.getvalue()
 
     def test_gunicorn_access_format_line(self) -> None:
         install_stdlib_redaction()
