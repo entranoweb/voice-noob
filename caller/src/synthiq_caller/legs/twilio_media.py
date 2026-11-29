@@ -44,6 +44,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
 from synthiq_caller import dtmf
+from synthiq_caller.grading import RIG_ERROR
 from synthiq_caller.leg import AgentAudio, AgentText, Closed, LegEvent
 from synthiq_caller.mulaw import lin2ulaw, ulaw2lin
 from synthiq_caller.numbers import is_allowed, is_e164
@@ -145,6 +146,7 @@ class TwilioMediaLeg:
         self._outgoing = bytearray()
         self._sender: asyncio.Task[None] | None = None
         self._call_ended = False
+        self._rig_fault = ""
         self.log = PhoneLog(to_number=config.to_number, from_number=config.from_number)
 
     # ----- Leg protocol -------------------------------------------------
@@ -152,6 +154,14 @@ class TwilioMediaLeg:
     @property
     def input_rate(self) -> int:
         return RATE
+
+    @property
+    def rig_fault(self) -> str:
+        """Why the rig lost the call's ears, or "": the transcriber failed, even if late."""
+        if self._rig_fault:
+            return self._rig_fault
+        failure = str(getattr(self._transcriber, "failure", "") or "")
+        return f"{RIG_ERROR}: the transcriber failed mid-call: {failure}" if failure else ""
 
     @property
     def call_ref(self) -> str | None:
@@ -397,7 +407,15 @@ class TwilioMediaLeg:
                 at = int(stamp) / 1000 if stamp.isdigit() else time.monotonic() - self._stream_t0
                 self._recorder.put("agent", at, pcm)
             self._events.put_nowait(AgentAudio(pcm, RATE))
-            await self._transcriber.feed(mulaw)
+            if self._rig_fault:
+                return
+            try:
+                await self._transcriber.feed(mulaw)
+            except Exception as error:  # noqa: BLE001 - whatever the transcriber hit is the rig's
+                # The agent did nothing wrong: the rig lost its ears. End the
+                # call and say so, so that it is graded void (fault rig).
+                self._rig_fault = f"{RIG_ERROR}: the transcriber failed mid-call: {error}"
+                self._emit_closed(self._rig_fault)
         elif event == "dtmf":
             self.log.received_dtmf.append(str((message.get("dtmf") or {}).get("digit", "")))
         elif event == "mark":
