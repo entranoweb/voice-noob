@@ -48,6 +48,7 @@ def record(ended: str = END, leg: str = "elevenlabs-socket") -> RunRecord:
         call_ref="c1",
         ended=ended,
         leg=leg,
+        timeline=[{"t": 0.5, "kind": "agent", "text": "Hello, how can I help?"}],
         said=[
             Said(
                 t=1.0,

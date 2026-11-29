@@ -84,6 +84,8 @@ def scenario(**extra: Any) -> Scenario:
 
 
 def record(ended: str = END, **extra: Any) -> RunRecord:
+    # The agent spoke, unless a test says otherwise: a call it never spoke on is "not reached".
+    extra.setdefault("timeline", [{"t": 0.5, "kind": "agent", "text": "Hello, how can I help?"}])
     return RunRecord(scenario="a call", call_ref="c1", ended=ended, **extra)
 
 

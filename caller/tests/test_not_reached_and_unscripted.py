@@ -99,7 +99,7 @@ def test_a_call_nobody_answered_is_not_reached_with_its_reason_and_no_fault() ->
 
 
 def test_a_call_in_which_the_agent_never_spoke_is_not_reached() -> None:
-    silent = record("caller hung up: time limit")
+    silent = record("caller hung up: time limit", timeline=[])
     result = grade(scenario(), silent, trace(CHECK))
     assert (result.outcome, result.cause) == ("not_reached", "agent never spoke")
     assert "never spoke" in result.reason and "time limit" in result.reason
