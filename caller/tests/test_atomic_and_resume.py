@@ -4,18 +4,21 @@ No call is placed and no network is used: batches are rehearsals through the rea
 line, and a crash is simulated by making the write path fail part-way.
 """
 
+import asyncio
 import json
 import os
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from test_manifest import LOOKUP, SCRIPT, stored
 from test_post_merge_review import write_clips
 
-from synthiq_caller import cli, completeness
+from synthiq_caller import cli, completeness, line_guard
 from synthiq_caller.jsonio import write_json, write_new_json
+from synthiq_caller.line_guard import LineGuard
 
 NAMES = [f"{n:02d}-case.json" for n in range(1, 5)]
 
@@ -397,14 +400,104 @@ def test_resume_and_out_must_agree(work: Path, capsys: pytest.CaptureFixture[str
     assert not (work / "elsewhere").exists()
 
 
-def test_resume_over_the_phone_still_meets_the_dial_guard(
-    work: Path, capsys: pytest.CaptureFixture[str]
+TO = "+447700900002"
+FROM = "+447700900001"
+
+
+@pytest.fixture
+def phone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A three-call phone batch whose line is held, so every call is refused before the carrier.
+
+    The line lock is held by this test, so each call ends ``LineNotFree``: stored, and nothing
+    dialled. No network is used and no Twilio client is ever asked to place a call.
+    """
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "AC1")
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "t")  # noqa: S105 - a test value
+    root = tmp_path / "phone"
+    write_clips(root / "bank")
+    (root / "set").mkdir(parents=True)
+    for name in NAMES[:3]:
+        (root / "set" / name).write_text(json.dumps({**LOOKUP, "name": name}), encoding="utf-8")
+    locks = tmp_path / "locks"
+    locks.mkdir(mode=0o700)
+    loop = asyncio.new_event_loop()
+    hold = loop.run_until_complete(LineGuard(locks, 0.0).acquire(TO))
+
+    def arguments(*extra: str) -> list[str]:
+        base = ["batch", str(root / "set"), "--leg", "phone", "--clips", str(root / "bank")]
+        base += ["--from", FROM, "--to", TO, "--allowed-numbers", TO, "--no-trace"]
+        base += ["--public-url", "https://example.invalid", "--transcriber", "none"]
+        base += ["--port", "0", "--line-lock-dir", str(locks), "--settle", "0"]
+        return [*base, *extra]
+
+    assert cli.main(arguments("--out", str(root / "runs"))) == 0
+    yield SimpleNamespace(root=root, out=root / "runs", arguments=arguments, hold=hold, locks=locks)
+    hold.release(ended=False)
+    loop.close()
+
+
+def test_resume_counts_only_the_calls_still_to_place_against_the_cap(
+    phone: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    out = interrupted(work)
-    arguments = ["batch", str(work / "set"), "--leg", "phone", "--clips", str(work / "bank")]
-    arguments += ["--resume", str(out), "--from", "+447700900001", "--to", "+447700900002"]
-    arguments += ["--public-url", "https://example.invalid", "--no-trace"]
-    arguments += ["--allowed-numbers", "+447700900003"]
+    out = interrupted(phone.root, lose=(3,))
+    # three were planned, one is left: a cap of one allows it, as a fresh batch of one would be
+    assert cli.main(phone.arguments("--resume", str(out), "--max-calls", "1")) == 0
+    assert run_files(out) == ["run-001.json", "run-002.json", "run-003.json"]
+    assert "1 to place" in capsys.readouterr().out
+
+
+def test_resume_over_the_cap_is_refused_before_a_number_is_looked_at(phone: Any) -> None:
+    out = interrupted(phone.root, lose=(2, 3))
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(phone.arguments("--resume", str(out), "--max-calls", "1"))
+    assert "--max-calls" in str(stopped.value.code)
+    assert "No call was placed" in str(stopped.value.code)
+    assert run_files(out) == ["run-001.json"]  # nothing was placed or stored
+
+
+def test_resume_counts_each_step_of_a_chain_against_the_cap() -> None:
+    chain = SimpleNamespace(calls=(1, 2, 3, 4))
+    units = [
+        {"file": "c.json", "repeat": 2, "kind": "chain"},
+        {"file": "a.json", "repeat": 2, "kind": "run"},
+    ]
+    assert line_guard.remaining_calls(units, [("c.json", chain)]) == 5
+    assert line_guard.remaining_calls([], [("c.json", chain)]) == 0
+
+
+def test_resume_goes_through_the_line_guard_like_a_fresh_batch(phone: Any) -> None:
+    out = interrupted(phone.root, lose=(3,))
+    # the line is still held: the resumed call must be refused by the lock, never dialled
+    assert cli.main(phone.arguments("--resume", str(out))) == 0
+    run = json.loads((out / "run-003.json").read_text(encoding="utf-8"))
+    assert "LineNotFree" in json.dumps(run)
+    assert "nothing was sent to the carrier" in json.dumps(run)
+
+
+def test_resume_gives_every_call_the_guard_built_from_its_own_flags(
+    phone: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from synthiq_caller import phone_batch
+
+    seen: list[line_guard.LineGuard | None] = []
+    real = phone_batch.open_phone_batch
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        batch = real(*args, **kwargs)
+        seen.append(batch.make_leg()[0].config.line_guard)  # type: ignore[attr-defined]
+        return batch
+
+    monkeypatch.setattr(phone_batch, "open_phone_batch", spy)
+    out = interrupted(phone.root, lose=(3,))
+    assert cli.main(phone.arguments("--resume", str(out), "--min-gap", "37")) == 0
+    assert seen and seen[0] is not None
+    assert seen[0].min_gap_s == 37.0 and seen[0].lock_dir == phone.locks
+
+
+def test_resume_over_the_phone_still_meets_the_dial_guard(phone: Any) -> None:
+    out = interrupted(phone.root, lose=(3,))
+    arguments = phone.arguments("--resume", str(out))
+    arguments[arguments.index("--allowed-numbers") + 1] = "+447700900003"
     with pytest.raises(SystemExit, match="not on the list"):
         cli.main(arguments)
     assert run_files(out) == ["run-001.json", "run-002.json"]
