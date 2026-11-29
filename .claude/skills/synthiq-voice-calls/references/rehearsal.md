@@ -60,7 +60,7 @@ export TELNYX_PUBLIC_KEY=$(cat telnyx_rehearsal_key.pub)
 ## 3. Migrate and run
 
 ```bash
-uv run alembic upgrade head      # ends at the single head, currently b83d1c4f7a90
+uv run alembic upgrade head      # must end at a single head: check with `uv run alembic heads`
 uv run gunicorn app.main:app -c gunicorn.conf.py --bind 127.0.0.1:8000
 ```
 
@@ -87,6 +87,16 @@ AG=$(curl -s -X POST http://127.0.0.1:8000/api/v1/agents -H "authorization: Bear
   -d '{"name":"Rehearsal","system_prompt":"You book appointments.","voice":"marin","language":"en-US","pricing_tier":"premium"}' \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
 
+# Put the agent in a workspace. Production agents are always in one, and the
+# per-workspace lookups (the Telnyx signing key, the Twilio auth token, the
+# OpenAI key) are keyed on it. An agent with no workspace skips all three and
+# only tests the global fallbacks.
+WS=$(curl -s -X POST http://127.0.0.1:8000/api/v1/workspaces -H "authorization: Bearer $TOK" \
+  -H 'content-type: application/json' -d '{"name":"Rehearsal workspace"}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -X POST "http://127.0.0.1:8000/api/v1/workspaces/$WS/agents" -H "authorization: Bearer $TOK" \
+  -H 'content-type: application/json' -d "{\"agent_id\":\"$AG\"}"
+
 PN=$(curl -s -X POST http://127.0.0.1:8000/api/v1/phone-numbers -H "authorization: Bearer $TOK" \
   -H 'content-type: application/json' \
   -d '{"phone_number":"+15551234567","provider":"telnyx","provider_id":"rehearsal-1"}' \
@@ -97,7 +107,16 @@ curl -s -X PUT "http://127.0.0.1:8000/api/v1/phone-numbers/$PN" -H "authorizatio
 ```
 
 The admin user is created on first boot from `ADMIN_*`. Login is form-encoded
-with `username`, not JSON with `email`.
+with `username`, not JSON with `email`. `system_prompt` must be at least 10
+characters: a shorter one is a 422 and `AG` comes out empty, which then fails
+later with a confusing error.
+
+The workspace link is what the rehearsal does not prove on its own. A Twilio
+webhook for a workspace-less agent is refused ("verification is not
+configured") unless the global `TWILIO_AUTH_TOKEN` is set, and with one the
+workspace's own token is never read. With the agent in a workspace, set the
+credentials through the settings API for that workspace rather than the
+environment if you want the per-workspace path exercised.
 
 ## 5. Place the call
 
@@ -116,6 +135,53 @@ Then the row:
 psql -h 127.0.0.1 -U postgres -d voicenoob \
   -c "select provider_call_id, direction, status, from_number, to_number from call_records;"
 ```
+
+### A replay is answered, not refused
+
+The same signed request sent twice does not fail. Inside two minutes the second
+one gets **HTTP 200 and the very same document**, token included (a genuine
+carrier retry whose first answer was lost must still connect, and the token is
+single-use at the socket anyway). After two minutes the same request gets
+**HTTP 200 and an empty `<Response></Response>`** with no token. Do not assert a
+4xx; that is not what this does. `signed_webhook.py` signs a fresh timestamp on
+every run, so it cannot replay. Sign once and post twice:
+
+```bash
+uv run python /path/to/replay.py 130   # 130 = seconds to wait before the late post
+```
+
+with this as `replay.py` (run from `backend/`, where the key was generated; set
+`URL` to your `--bind` address):
+
+```python
+import base64, sys, time
+from pathlib import Path
+import httpx
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+URL = "http://127.0.0.1:8000"
+key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(Path("telnyx_rehearsal_key").read_text()))
+
+def post(path, body, ts=None, wait=0):
+    ts = ts or str(int(time.time()))
+    sig = base64.b64encode(key.sign(f"{ts}|".encode() + body)).decode()
+    time.sleep(wait)
+    return httpx.post(URL + path, content=body, headers={
+        "content-type": "application/x-www-form-urlencoded",
+        "telnyx-signature-ed25519": sig, "telnyx-timestamp": ts,
+        "host": "api.synthiqvoice.com", "x-forwarded-proto": "https"})
+
+voice = b"CallSid=v3%3Arehearsal-replay&AccountSid=acct&From=%2B15559876543&To=%2B15551234567&CallStatus=ringing&Direction=inbound"
+ts = str(int(time.time()))
+first, again = post("/webhooks/telnyx/voice", voice, ts), post("/webhooks/telnyx/voice", voice, ts)
+print("first :", first.status_code, "has token:", "token=" in first.text)
+print("replay:", again.status_code, "identical to first:", again.text == first.text)
+late = post("/webhooks/telnyx/voice", voice, ts, wait=int(sys.argv[1]) if len(sys.argv) > 1 else 0)
+print("late  :", late.status_code, repr(late.text.strip()))
+```
+
+A wrong signature, a missing one, or a timestamp an hour either side is what is
+refused (403).
 
 ## 6. The media stream
 
@@ -170,6 +236,28 @@ identifier and expires two minutes after the webhook answered.
 A real agent id closes without a code and logs `workspace_missing_settings` —
 correct, and the boundary of this rehearsal. Past that point you need a real
 OpenAI key in the workspace, and then a real number to hear anything.
+
+### The row stays `ringing` until a status callback arrives
+
+After the stream ends the call row is still `status=ringing`, `duration_seconds=0`,
+with `answered_at` and `ended_at` null. Nothing on the media stream writes the
+final state; it is written by the carrier's status callback to
+`/webhooks/telnyx/status`. So a rehearsal that stops at the stream, or a live
+call on a Telnyx application with no status callback URL set, shows a call that
+never completed. Whether Telnyx posts that callback for an inbound TeXML
+application has not been observed here; check the application's status callback
+URL points at `<PUBLIC_URL>/webhooks/telnyx/status` before calling a deployment
+ready.
+
+To see the transition in a rehearsal, post signed status events for the call
+(reuse `post()` from `replay.py`; the call id is the `CallSid` from step 5):
+
+```python
+post("/webhooks/telnyx/status", b"CallSid=v3%3Arehearsal-pt13&CallStatus=in-progress")
+post("/webhooks/telnyx/status", b"CallSid=v3%3Arehearsal-pt13&CallStatus=completed&CallDuration=4")
+```
+
+then re-run the `select` from step 5: `completed`, 4 seconds, `ended_at` set.
 
 ## 7. Run the suite against Postgres while you are here
 
