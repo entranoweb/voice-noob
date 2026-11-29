@@ -429,9 +429,10 @@ class GPTRealtimeSession:
 
         A 429, a 5xx or a connect error is retried with jittered exponential
         backoff until ``REALTIME_CONNECT_RETRY_BUDGET_S`` is spent; any other
-        failure stops at once. An attempt already under way is never cut short,
-        only the waiting between attempts is bounded by the budget. Every failure
-        ends as :class:`RealtimeConnectError`, counted by code.
+        failure stops at once. Each attempt is bounded by the remaining budget,
+        with a floor of ``_MIN_ATTEMPT_S`` (0.5 s), so a hung connect cannot
+        outlast it. Every failure ends as :class:`RealtimeConnectError`,
+        counted by code.
         """
         assert self.client is not None
         budget = settings.REALTIME_CONNECT_RETRY_BUDGET_S
