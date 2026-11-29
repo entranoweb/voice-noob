@@ -75,8 +75,8 @@ from app.monitoring.metrics import (
     record_call_completed,
     record_call_failed,
     record_call_initiated,
-    record_fatal_provider_error,
     record_call_refused,
+    record_fatal_provider_error,
 )
 from app.services.call_admission import SOCKET_CAPACITY_CLOSE, SocketSlot
 from app.services.call_context import load_call_context
