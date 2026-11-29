@@ -86,6 +86,68 @@ ACTIVITY_EVENTS = frozenset(
 )
 
 
+# Both carriers play 8 kHz µ-law: one byte per sample, 8 samples per millisecond.
+ULAW_BYTES_PER_MS = 8
+
+
+@dataclass
+class _Playback:
+    """How much of the assistant item now playing was sent to the carrier.
+
+    The model produces audio faster than real time, so at the moment the caller
+    cuts in it has generated (and the bridge has forwarded) more than they heard.
+    ``conversation.item.truncate`` takes the point to cut the item at; this
+    counts bytes forwarded per item so it never names a point past what was sent,
+    which the model rejects. A delta for a different item starts a fresh count.
+    """
+
+    item_id: str | None = None
+    content_index: int = 0
+    sent_bytes: int = 0
+
+    def sent(self, item_id: str | None, content_index: int, byte_count: int) -> None:
+        if not item_id or byte_count <= 0:
+            return
+        if item_id != self.item_id or content_index != self.content_index:
+            self.item_id, self.content_index, self.sent_bytes = item_id, content_index, 0
+        self.sent_bytes += byte_count
+
+    @property
+    def active(self) -> bool:
+        return self.item_id is not None and self.sent_bytes > 0
+
+    def interrupt(self) -> tuple[str, int, int] | None:
+        """(item_id, content_index, audio_end_ms) to truncate at, or None.
+
+        None when nothing of an item was sent. Consumes the playback, so the
+        same interruption (or a second speech-start before more audio) cannot
+        truncate twice.
+        """
+        if not self.active or self.item_id is None:
+            return None
+        audio_end_ms = self.sent_bytes // ULAW_BYTES_PER_MS
+        result = (self.item_id, self.content_index, audio_end_ms)
+        self.item_id, self.content_index, self.sent_bytes = None, 0, 0
+        return result if audio_end_ms > 0 else None
+
+
+async def _truncate_to_playback(
+    realtime_session: GPTRealtimeSession, playback: _Playback, log: Any
+) -> None:
+    """Tell the model where the caller cut in on the assistant item that was playing."""
+    cut = playback.interrupt()
+    if cut is None or not realtime_session.connection:
+        return
+    item_id, content_index, audio_end_ms = cut
+    try:
+        await realtime_session.connection.conversation.item.truncate(
+            item_id=item_id, content_index=content_index, audio_end_ms=audio_end_ms
+        )
+        log.info("barge_in_truncated", item_id=item_id, audio_end_ms=audio_end_ms)
+    except Exception as err:
+        log_exception(log, "barge_in_truncate_failed", err)
+
+
 @dataclass
 class _BridgeState:
     """What the two directions of one call share.
@@ -1079,6 +1141,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
             event_count = 0
             pending_end_call = False  # True when end_call requested but waiting for AI to finish
             greeting_triggered = False  # Track if we've triggered the greeting
+            playback = _Playback()
 
             async for event in realtime_session.connection:
                 event_type = event.type
@@ -1136,8 +1199,25 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                                 }
                             )
                         )
+                        playback.sent(
+                            getattr(event, "item_id", None),
+                            getattr(event, "content_index", 0),
+                            len(audio_bytes),
+                        )
                     except Exception as audio_err:
                         log_exception(log, "audio_send_error", audio_err)
+
+                elif event_type == "input_audio_buffer.speech_started":
+                    log.debug("realtime_event", event_type=event_type)
+                    if playback.active:
+                        # The model cancels its response, but Twilio has buffered
+                        # what it was sent and keeps playing it over the caller
+                        # until told to drop it.
+                        await websocket.send_text(
+                            json.dumps({"event": "clear", "streamSid": stream_sid})
+                        )
+                        log.info("barge_in_cleared_playback", stream_sid=stream_sid)
+                        await _truncate_to_playback(realtime_session, playback, log)
 
                 # Handle tool calls
                 elif event_type == "response.function_call_arguments.done":
@@ -1198,7 +1278,6 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                 # Log other events
                 elif event_type in [
                     "response.output_audio.done",
-                    "input_audio_buffer.speech_started",
                     "input_audio_buffer.speech_stopped",
                 ]:
                     log.debug("realtime_event", event_type=event_type)
@@ -1551,6 +1630,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
             pending_end_call = False  # True when end_call requested but waiting for AI to finish
             greeting_triggered = False  # Track if we've triggered the greeting
+            playback = _Playback()
 
             async for event in realtime_session.connection:
                 event_type = event.type
@@ -1585,6 +1665,11 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                                     "media": {"payload": payload},
                                 }
                             )
+                        )
+                        playback.sent(
+                            getattr(event, "item_id", None),
+                            getattr(event, "content_index", 0),
+                            len(audio_bytes),
                         )
 
                 # Handle tool calls
@@ -1629,7 +1714,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                     # caller's turn closes the agent's.
                     talked_over = turns.agent_is_speaking
                     turns.caller_speech_started()
-                    if talked_over:
+                    if talked_over or playback.active:
                         # Server VAD cancels the response upstream, but Telnyx has
                         # already buffered whatever audio was sent and will keep
                         # playing it over the caller unless the buffer is flushed.
@@ -1637,6 +1722,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                         # interrupted and one that talks through it.
                         await websocket.send_text(json.dumps({"event": "clear"}))
                         log.info("barge_in_cleared_playback")
+                    await _truncate_to_playback(realtime_session, playback, log)
 
                 elif event_type == "input_audio_buffer.speech_stopped":
                     log.debug("realtime_event", event_type=event_type)
