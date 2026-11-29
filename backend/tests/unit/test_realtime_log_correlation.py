@@ -23,7 +23,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
-from app.api.telephony_ws import _handle_telnyx_stream
+from app.api.telephony_ws import _handle_telnyx_stream, _provider_error_ends_call
 from app.core.config import settings
 from app.monitoring import metrics
 from app.services.gpt_realtime import GPTRealtimeSession, RealtimeConnectError
@@ -147,6 +147,21 @@ class TestErrorMessageIsSafe:
 
         assert secret not in json.dumps(logs, default=str)
         assert "token=" in _record(logs, "realtime_provider_error")["error_message"]
+
+    def test_the_phone_bridge_redacts_a_token_in_the_message_too(self) -> None:
+        """The bridge logs its own errors (the session loop is not what runs on a call)."""
+        secret = "s3cr3t-token-value"
+        event = _error(f"rejected wss://host/ws?token={secret}&x=1")
+
+        with capture_logs() as logs:
+            ends = _provider_error_ends_call(event, structlog.get_logger(), None, OPENAI_SESSION)
+
+        assert ends is True
+        assert secret not in json.dumps(logs, default=str)
+        record = _record(logs, "realtime_provider_error")
+        assert record["openai_session_id"] == OPENAI_SESSION
+        assert record["error_event_id"] == "event_client_42"
+        assert record["error_param"] == "session.audio.input.format"
 
     @pytest.mark.asyncio
     async def test_a_long_message_is_cut(self) -> None:
