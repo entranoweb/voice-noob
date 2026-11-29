@@ -227,6 +227,28 @@ def _provider_error_ends_call(event: Any, log: Any, state: _BridgeState | None =
     return True
 
 
+def _session_ready_left(state: _BridgeState, started: float, now: float, log: Any) -> float | None:
+    """Seconds left to wait for ``session.updated``; None once it has arrived.
+
+    The greeting waits on that event. If it never comes the session is still on
+    its default audio format, so greeting on it would be noise: at zero this ends
+    the call (PIPELINE_ERROR) instead of leaving the caller in silence until the
+    idle timeout, which a talking caller keeps resetting.
+    """
+    if state.session_ready:
+        return None
+    limit = settings.REALTIME_SESSION_READY_TIMEOUT_S
+    left = started + limit - now
+    if left <= 0:
+        log.error(
+            "realtime_session_not_ready",
+            timeout_s=limit,
+            last_provider_error=state.last_provider_error,
+        )
+        state.end(TerminationReason.PIPELINE_ERROR)
+    return left
+
+
 async def _run_bridge(
     carrier: Callable[[], Coroutine[Any, Any, None]],
     model: Callable[[], Coroutine[Any, Any, None]],
@@ -254,7 +276,6 @@ async def _run_bridge(
     started = time.monotonic()
     max_s = settings.CALL_MAX_DURATION_S
     idle_s = settings.CALL_IDLE_TIMEOUT_S
-    ready_s = settings.REALTIME_SESSION_READY_TIMEOUT_S
 
     try:
         while True:
@@ -264,19 +285,9 @@ async def _run_bridge(
                 state.end(TerminationReason.MAX_DURATION)
                 log.warning("call_max_duration_reached", max_duration_s=max_s)
                 break
-            if not state.session_ready:
-                # The greeting waits on ``session.updated``. If it never comes,
-                # the session is still on its default audio format, so greeting
-                # on it would be noise: end the call instead of sitting silent
-                # until the idle timeout, which a talking caller keeps resetting.
-                ready_left = started + ready_s - now
+            ready_left = _session_ready_left(state, started, now, log)
+            if ready_left is not None:
                 if ready_left <= 0:
-                    log.error(
-                        "realtime_session_not_ready",
-                        timeout_s=ready_s,
-                        last_provider_error=state.last_provider_error,
-                    )
-                    state.end(TerminationReason.PIPELINE_ERROR)
                     break
                 timeout = min(timeout, ready_left)
             if idle_s > 0:
