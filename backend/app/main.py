@@ -31,6 +31,7 @@ from app.api import (
     workspaces,
 )
 from app.api import settings as settings_api
+from app.api.telephony import twilio_timeout_handler
 from app.core.config import InsecureDefaultCredentialsError, settings
 from app.core.first_admin import ensure_first_admin
 from app.core.limiter import limiter
@@ -49,6 +50,7 @@ from app.services.call_registry import set_shutting_down, wait_for_calls_to_drai
 from app.services.caller_audio import start_audio_expiry_worker, stop_audio_expiry_worker
 from app.services.campaign_worker import start_campaign_worker, stop_campaign_worker
 from app.services.data_protection import start_retention_worker, stop_retention_worker
+from app.services.telephony.twilio_service import TwilioTimeoutError
 
 configure_logging(settings.effective_log_level)
 
@@ -218,6 +220,7 @@ app = FastAPI(
 # Add rate limiting
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
+app.add_exception_handler(TwilioTimeoutError, twilio_timeout_handler)
 
 # Add request tracing middleware (runs first, wraps everything)
 app.add_middleware(RequestTracingMiddleware)

@@ -1,9 +1,17 @@
 """Twilio telephony service implementation."""
 
+import asyncio
+from collections.abc import Callable
+from typing import TypeVar
+
+import requests
 import structlog
+from twilio.base.exceptions import TwilioRestException
+from twilio.http.http_client import TwilioHttpClient
 from twilio.rest import Client
 from twilio.twiml.voice_response import Connect, VoiceResponse
 
+from app.core.config import settings
 from app.core.log_redaction import log_exception, redact_phone
 from app.services.telephony.base import (
     CallDirection,
@@ -14,6 +22,49 @@ from app.services.telephony.base import (
 )
 
 logger = structlog.get_logger()
+
+_T = TypeVar("_T")
+
+
+class TwilioTimeoutError(Exception):
+    """A Twilio request timed out.
+
+    ``ambiguous`` is True when the request may already have reached Twilio (a read
+    timeout), so the call, purchase or change may still have happened. It is False
+    when the connection was never made, so nothing happened.
+    """
+
+    def __init__(self, action: str, *, ambiguous: bool):
+        self.action = action
+        self.ambiguous = ambiguous
+        if ambiguous:
+            message = (
+                f"Twilio did not answer in time while trying to {action}. "
+                "The request may have been sent and may still take effect: check "
+                "with Twilio before trying again."
+            )
+        else:
+            message = (
+                f"Could not reach Twilio in time to {action}. The request was not "
+                "sent, so nothing happened; it is safe to try again."
+            )
+        super().__init__(message)
+
+
+def is_ambiguous_send_failure(exc: BaseException) -> bool:
+    """True when a failed request may still have taken effect at Twilio.
+
+    A read timeout, a gateway error (502/503/504) or a connection cut after the
+    request went out all leave the outcome unknown; redoing the action could do it
+    twice. A connect timeout (nothing was sent) and a definite API error are not.
+    """
+    if isinstance(exc, TwilioTimeoutError):
+        return exc.ambiguous
+    if isinstance(exc, TwilioRestException):
+        return exc.status in (502, 503, 504)
+    return isinstance(
+        exc, requests.exceptions.ConnectionError | requests.exceptions.ChunkedEncodingError
+    )
 
 
 class TwilioService(TelephonyProvider):
@@ -28,8 +79,28 @@ class TwilioService(TelephonyProvider):
         """
         self.account_sid = account_sid
         self.auth_token = auth_token
-        self.client = Client(account_sid, auth_token)
+        # The SDK is synchronous. Every call goes through ``_run`` (a worker thread),
+        # and the HTTP client carries an explicit connect/read timeout: ``requests``
+        # applies one number to each, so a hung request cannot hold a thread forever.
+        self.client = Client(
+            account_sid,
+            auth_token,
+            http_client=TwilioHttpClient(timeout=settings.TWILIO_TIMEOUT),
+        )
         self.logger = logger.bind(provider="twilio")
+
+    async def _run(self, action: str, fn: Callable[[], _T]) -> _T:
+        """Run one blocking SDK call off the event loop.
+
+        A timeout becomes ``TwilioTimeoutError``. A connect timeout means nothing
+        was sent; any other timeout may have come after Twilio got the request.
+        """
+        try:
+            return await asyncio.to_thread(fn)
+        except requests.exceptions.ConnectTimeout as e:
+            raise TwilioTimeoutError(action, ambiguous=False) from e
+        except requests.exceptions.Timeout as e:
+            raise TwilioTimeoutError(action, ambiguous=True) from e
 
     async def initiate_call(
         self,
@@ -60,13 +131,16 @@ class TwilioService(TelephonyProvider):
         # Build callback URLs
         status_callback = webhook_url.replace("/answer", "/status")
 
-        call = self.client.calls.create(
-            to=to_number,
-            from_=from_number,
-            url=webhook_url,
-            status_callback=status_callback,
-            status_callback_event=["initiated", "ringing", "answered", "completed"],
-            status_callback_method="POST",
+        call = await self._run(
+            "place the call",
+            lambda: self.client.calls.create(
+                to=to_number,
+                from_=from_number,
+                url=webhook_url,
+                status_callback=status_callback,
+                status_callback_event=["initiated", "ringing", "answered", "completed"],
+                status_callback_method="POST",
+            ),
         )
 
         self.logger.info("call_initiated", call_sid=call.sid)
@@ -93,8 +167,13 @@ class TwilioService(TelephonyProvider):
         self.logger.info("hanging_up_call", call_sid=call_id)
 
         try:
-            self.client.calls(call_id).update(status="completed")
+            await self._run(
+                "hang up the call",
+                lambda: self.client.calls(call_id).update(status="completed"),
+            )
             return True
+        except TwilioTimeoutError:
+            raise  # False would say "did not happen"; a read timeout cannot say that
         except Exception as e:
             log_exception(self.logger, "hangup_failed", e, call_sid=call_id)
             return False
@@ -107,8 +186,9 @@ class TwilioService(TelephonyProvider):
         """
         self.logger.info("listing_phone_numbers")
 
+        incoming = await self._run("list phone numbers", self.client.incoming_phone_numbers.list)
         numbers = []
-        for number in self.client.incoming_phone_numbers.list():
+        for number in incoming:
             numbers.append(
                 PhoneNumber(
                     id=number.sid,
@@ -162,7 +242,10 @@ class TwilioService(TelephonyProvider):
             params["contains"] = contains
 
         numbers = []
-        available = self.client.available_phone_numbers(country).local.list(**params)
+        available = await self._run(
+            "search phone numbers",
+            lambda: self.client.available_phone_numbers(country).local.list(**params),
+        )
 
         for number in available:
             numbers.append(
@@ -193,7 +276,10 @@ class TwilioService(TelephonyProvider):
         """
         self.logger.info("purchasing_phone_number", phone_number=redact_phone(phone_number))
 
-        number = self.client.incoming_phone_numbers.create(phone_number=phone_number)
+        number = await self._run(
+            "purchase the phone number",
+            lambda: self.client.incoming_phone_numbers.create(phone_number=phone_number),
+        )
 
         self.logger.info("phone_number_purchased", sid=number.sid)
 
@@ -221,8 +307,13 @@ class TwilioService(TelephonyProvider):
         self.logger.info("releasing_phone_number", sid=phone_number_id)
 
         try:
-            self.client.incoming_phone_numbers(phone_number_id).delete()
+            await self._run(
+                "release the phone number",
+                lambda: self.client.incoming_phone_numbers(phone_number_id).delete(),
+            )
             return True
+        except TwilioTimeoutError:
+            raise
         except Exception as e:
             log_exception(self.logger, "release_failed", e, sid=phone_number_id)
             return False
@@ -258,8 +349,13 @@ class TwilioService(TelephonyProvider):
                 update_params["status_callback"] = status_callback_url
                 update_params["status_callback_method"] = "POST"
 
-            self.client.incoming_phone_numbers(phone_number_id).update(**update_params)
+            await self._run(
+                "configure the phone number webhook",
+                lambda: self.client.incoming_phone_numbers(phone_number_id).update(**update_params),
+            )
             return True
+        except TwilioTimeoutError:
+            raise
         except Exception as e:
             log_exception(self.logger, "webhook_config_failed", e, sid=phone_number_id)
             return False
@@ -340,7 +436,7 @@ class TwilioService(TelephonyProvider):
             CallInfo or None if not found
         """
         try:
-            call = self.client.calls(call_sid).fetch()
+            call = await self._run("fetch the call", lambda: self.client.calls(call_sid).fetch())
 
             # Map Twilio status to our CallStatus
             status_map = {
@@ -365,6 +461,8 @@ class TwilioService(TelephonyProvider):
                 status=status_map.get(call.status, CallStatus.INITIATED),
                 duration_seconds=int(call.duration) if call.duration else 0,
             )
+        except TwilioTimeoutError:
+            raise
         except Exception as e:
             log_exception(self.logger, "get_call_info_failed", e, call_sid=call_sid)
             return None
