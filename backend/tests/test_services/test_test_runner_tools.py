@@ -21,6 +21,7 @@ from sqlalchemy import select
 from app.models.appointment import Appointment
 from app.models.contact import Contact
 from app.models.test_scenario import TestRunStatus, TestScenario
+from app.models.workspace import Workspace
 from app.services.qa.test_runner import TestRunner
 
 if TYPE_CHECKING:
@@ -63,6 +64,39 @@ class _ScriptedClient:
         return SimpleNamespace(content=blocks, stop_reason=stop)
 
 
+async def _caller_workspace(db: AsyncSession, user_id: int) -> uuid.UUID:
+    workspace = Workspace(id=uuid.uuid4(), user_id=user_id, name="QA line")
+    db.add(workspace)
+    await db.commit()
+    return workspace.id
+
+
+def _as_caller(number: str, workspace_id: uuid.UUID) -> Any:
+    """Give the run's tools the context a carrier call would.
+
+    The QA runner has no carrier call, so CRM tools that act on the caller's own
+    records refuse in a bare run. These tests are about the runner, not that
+    refusal (tests/unit/test_crm_caller_bound.py), so they play the caller.
+    """
+    from app.services.call_context import CallContext
+    from app.services.qa.tool_binding import bind_agent_tools
+
+    async def bind(**kwargs: Any) -> Any:
+        bound = await bind_agent_tools(**kwargs)
+        bound._registry.set_call_context(
+            CallContext(
+                provider="twilio",
+                call_id="CAqa",
+                direction="inbound",
+                caller_number=number,
+                workspace_id=workspace_id,
+            )
+        )
+        return bound
+
+    return patch("app.services.qa.test_runner.bind_agent_tools", bind)
+
+
 async def _scenario(db: AsyncSession, **overrides: Any) -> TestScenario:
     scenario = TestScenario(
         name="Books an appointment",
@@ -99,6 +133,7 @@ class TestToolsExecuteForReal:
         user = await create_test_user()
         agent = await create_test_agent(user_id=user.id, enabled_tools=["crm"])
         scenario = await _scenario(test_session)
+        ws = await _caller_workspace(test_session, user.id)
 
         client = _ScriptedClient(
             [
@@ -111,15 +146,19 @@ class TestToolsExecuteForReal:
 
         runner = TestRunner(test_session)
         runner._client = client
-        with patch.object(
-            runner,
-            "_evaluate_conversation",
-            new=AsyncMock(return_value={"overall_score": 90}),
+        with (
+            patch.object(
+                runner,
+                "_evaluate_conversation",
+                new=AsyncMock(return_value={"overall_score": 90}),
+            ),
+            _as_caller("+15551234567", ws),
         ):
             test_run = await runner.run_scenario(
                 scenario_id=scenario.id,
                 agent_id=agent.id,
                 user_id=user.id,
+                workspace_id=ws,
             )
 
         # The appointment was real while the run was happening - the metric saw
@@ -292,26 +331,39 @@ class TestIsolation:
         for the length of the run."""
         user = await create_test_user()
         agent = await create_test_agent(user_id=user.id, enabled_tools=["crm"])
+        ws = await _caller_workspace(test_session, user.id)
         scenario = await _scenario(
             test_session,
-            fixture={"contacts": [{"first_name": "Jane", "phone_number": "5551234567"}]},
+            fixture={
+                "contacts": [
+                    {
+                        "first_name": "Jane",
+                        "phone_number": "+15551234567",
+                        "workspace_id": str(ws),
+                    }
+                ]
+            },
         )
 
         client = _ScriptedClient(
-            [_tool_use("search_customer", query="5551234567")],
+            [_tool_use("search_customer", query="Jane")],
             [_text("Welcome back, Jane.")],
         )
         runner = TestRunner(test_session)
         runner._client = client
-        with patch.object(
-            runner,
-            "_evaluate_conversation",
-            new=AsyncMock(return_value={"overall_score": 80}),
+        with (
+            patch.object(
+                runner,
+                "_evaluate_conversation",
+                new=AsyncMock(return_value={"overall_score": 80}),
+            ),
+            _as_caller("+15551234567", ws),
         ):
             test_run = await runner.run_scenario(
                 scenario_id=scenario.id,
                 agent_id=agent.id,
                 user_id=user.id,
+                workspace_id=ws,
             )
 
         found = test_run.actual_tool_calls[0]["result"]

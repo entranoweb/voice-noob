@@ -265,7 +265,9 @@ class ToolRegistry:
         }
 
         if tool_name in crm_tool_names:
-            return await self.crm_tools.execute_tool(tool_name, arguments)
+            return await self.crm_tools.execute_tool(
+                tool_name, arguments, call_context=self.call_context
+            )
 
         # GoHighLevel tools
         ghl_tool_names = {

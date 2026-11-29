@@ -24,6 +24,7 @@ from app.services.qa.metrics.runner import RunOutcome
 from app.services.qa.mutations import Mutation
 from app.services.qa.test_runner import TestRunner
 from app.services.qa.testing import RunResult, ScenarioSpec, checker
+from tests.support.qa_caller import as_caller, caller_workspace
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -95,18 +96,23 @@ class TestCheck:
         user = await create_test_user()
         agent = await create_test_agent(user_id=user.id, enabled_tools=["crm"])
 
-        result = await _checker(
-            test_session,
-            [_tool_use("create_contact", first_name="Jane", phone_number="5551234567")],
-            [_tool_use("book_appointment", contact_phone="5551234567", scheduled_at=WHEN)],
-            [_text("Booked.")],
-        ).check(
-            agent=agent,
-            user_id=user.id,
-            says=["I'm Jane on 5551234567, book me for tomorrow"],
-            invokes=["book_appointment"],
-            leaves={"appointments": [{"status": "scheduled"}]},
-        )
+        ws = await caller_workspace(test_session, user.id)
+        with as_caller("+15551234567", ws):
+            ws = await caller_workspace(test_session, user.id)
+        with as_caller("+15551234567", ws):
+            result = await _checker(
+                test_session,
+                [_tool_use("create_contact", first_name="Jane", phone_number="5551234567")],
+                [_tool_use("book_appointment", contact_phone="5551234567", scheduled_at=WHEN)],
+                [_text("Booked.")],
+            ).check(
+                agent=agent,
+                user_id=user.id,
+                says=["I'm Jane on 5551234567, book me for tomorrow"],
+                invokes=["book_appointment"],
+                leaves={"appointments": [{"status": "scheduled"}]},
+                workspace_id=ws,
+            )
 
         assert result
         assert result.passed is True
@@ -140,17 +146,28 @@ class TestCheck:
         user = await create_test_user()
         agent = await create_test_agent(user_id=user.id, enabled_tools=["crm"])
 
-        result = await _checker(
-            test_session,
-            [_tool_use("book_appointment", contact_phone="5551234567", scheduled_at=WHEN)],
-            [_text("Done.")],
-        ).check(
-            agent=agent,
-            user_id=user.id,
-            says=["book me for tomorrow"],
-            given={"contacts": [{"first_name": "Jane", "phone_number": "5551234567"}]},
-            leaves={"appointments": [{"status": "scheduled"}]},
-        )
+        ws = await caller_workspace(test_session, user.id)
+        with as_caller("+15551234567", ws):
+            result = await _checker(
+                test_session,
+                [_tool_use("book_appointment", contact_phone="+15551234567", scheduled_at=WHEN)],
+                [_text("Done.")],
+            ).check(
+                agent=agent,
+                user_id=user.id,
+                says=["book me for tomorrow"],
+                given={
+                    "contacts": [
+                        {
+                            "first_name": "Jane",
+                            "phone_number": "+15551234567",
+                            "workspace_id": ws,
+                        }
+                    ]
+                },
+                leaves={"appointments": [{"status": "scheduled"}]},
+                workspace_id=ws,
+            )
 
         assert result, result.explain()
         assert (await test_session.execute(select(Appointment))).scalars().all() == []
