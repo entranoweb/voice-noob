@@ -388,3 +388,83 @@ def test_the_scorecard_keeps_the_old_meaning_of_ungraded_and_adds_the_split(
     assert card["unscripted"] == 1 and card["not_reached"] == 2
     scenario_a = next(row for row in card["scenarios"] if row["scenario"] == "a")
     assert scenario_a["ungraded"] == 3 and scenario_a["ungraded_only"] == 1
+
+
+# --- an unanswered question and what the agent then did not do ---------------------------------
+
+from synthiq_caller.director import Said  # noqa: E402
+from synthiq_caller.traces.base import ToolCall  # noqa: E402
+
+STALLED_AT = 10.0
+
+
+def asked_at(t: float = STALLED_AT) -> list[dict[str, Any]]:
+    return [
+        {"t": 0.5, "kind": "agent", "text": "Hello, how can I help?"},
+        {"t": t, "kind": "unanswered", "agent": WORDS},
+    ]
+
+
+def said_field(name: str, t: float) -> Said:
+    return Said(t, 1, name, "value", ["x.wav"], "", 0.2, False, "asked")
+
+
+def stalled_call(**extra: Any) -> Any:
+    return record("agent ended the call", unanswered=[WORDS], timeline=asked_at(), **extra)
+
+
+def test_an_absence_after_the_first_unanswered_question_is_the_scenarios_fault() -> None:
+    # No tool was called: the expected check never happened, and the caller still had
+    # three scripted answers to give when the question came.
+    open_ended = scenario(hangup_after=None)
+    result = grade(open_ended, stalled_call(), trace())
+    assert (result.outcome, result.fault) == ("unscripted", "scenario")
+    assert result.unscripted == [WORDS] and "fix the scenario" in result.reason.lower()
+    assert any(not c.passed for c in result.checks)  # the absence is still on the record
+
+
+def test_something_the_agent_did_wrong_is_still_failed_with_the_words_listed() -> None:
+    open_ended = scenario(
+        hangup_after=None, expect={"tools": [{"name": "patient_check", "arguments": {"x": "1"}}]}
+    )
+    wrong_values = ToolCall("patient_check", {"x": "2"}, {"success": True}, True)
+    result = grade(open_ended, stalled_call(), trace(wrong_values))
+    assert (result.outcome, result.fault) == ("failed", "agent")
+    assert result.unscripted == [WORDS]
+    forbidden = scenario(hangup_after=None, expect={"tools": [{"name": "book", "called": False}]})
+    booked = ToolCall("book", {}, {"success": True}, True)
+    assert grade(forbidden, stalled_call(), trace(booked)).fault == "agent"
+    # Called, but it did not succeed: that is the tool refusing, not an absence.
+    refused = ToolCall("patient_check", {}, {"success": False}, False)
+    result = grade(scenario(hangup_after=None), stalled_call(), trace(refused))
+    assert (result.outcome, result.fault) == ("failed", "agent")
+
+
+def test_an_absence_due_before_the_first_unanswered_question_is_still_failed() -> None:
+    open_ended = scenario(hangup_after=None, expect={"fields": ["postcode"]})
+    # The caller had said the postcode, and every other scripted answer, before the question
+    # (said.t 1-3, question at 10), so the agent had it and never used it.
+    said = [
+        said_field(n, t) for n, t in (("phone", 1.0), ("postcode", 2.0), ("date_of_birth", 3.0))
+    ]
+    result = grade(open_ended, stalled_call(said=said), trace())
+    assert (result.outcome, result.fault) == ("failed", "agent")
+    assert result.unscripted == [WORDS]
+    # Said before the question while another answer was still to come: the field's absence
+    # is due before, the tool's is not.
+    partly = [said_field("postcode", 2.0)]
+    result = grade(open_ended, stalled_call(said=partly), trace(CHECK))
+    assert (result.outcome, result.fault) == ("failed", "agent")
+
+
+def test_when_the_order_cannot_be_established_the_call_is_failed_and_says_so() -> None:
+    open_ended = scenario(hangup_after=None)
+    no_time = record(
+        "agent ended the call",
+        unanswered=[WORDS],
+        timeline=[{"kind": "unanswered", "agent": WORDS}],
+    )
+    result = grade(open_ended, no_time, trace())
+    assert (result.outcome, result.fault) == ("failed", "agent")
+    assert "order of events could not be established" in result.reason
+    assert result.unscripted == [WORDS]

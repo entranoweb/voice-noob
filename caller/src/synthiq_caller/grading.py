@@ -1147,7 +1147,33 @@ def agent_unheard(record: RunRecord, trace: Trace | None) -> bool:
     return not (trace.agent_lines or trace.tool_calls or trace.step_path)
 
 
-def _unscripted(result: Grade, unanswered: list[str]) -> Grade:
+def _absences_after_the_question(
+    scenario: Scenario, record: RunRecord, absent: dict[int, str]
+) -> tuple[set[int], str]:
+    """Which absent checks are due after the first unanswered question, and why not if none.
+
+    The scenario's tool expectations carry no order, so it is read from what the caller
+    said: a field the caller said before the question was in the agent's hands by then,
+    so its absence is due before it; while the caller still had a scripted answer to give
+    when the question came, whatever needed it could not have happened. With no time on
+    the question, ordering cannot be established and nothing is excused.
+    """
+    asked = [
+        float(e["t"])
+        for e in record.timeline
+        if e.get("kind") == "unanswered" and e.get("t") is not None
+    ]
+    if not asked:
+        return set(), "the order of events could not be established, so no absence is excused"
+    first = asked[0]
+    scripted = {step.field for step in scenario.steps if step.field}
+    said_before = {x.field for x in record.said if x.field and x.t < first}
+    if scripted and not scripted - said_before:
+        return set(), "every scripted answer had been given before the question"
+    return {i for i, name in absent.items() if name not in said_before}, ""
+
+
+def _unscripted(result: Grade, unanswered: list[str], hidden: bool = False) -> Grade:
     """Mark a call the scenario could not follow: the agent's words, and what to do about them."""
     result.outcome, result.fault = UNSCRIPTED, "scenario"
     result.unscripted = list(unanswered)
@@ -1156,6 +1182,11 @@ def _unscripted(result: Grade, unanswered: list[str]) -> Grade:
         "Fix the scenario (add a step or a fallback for it); running the call again asks "
         "the same question"
     )
+    if hidden:
+        result.reason += (
+            ". The checks that did not hold are things the agent never did after that "
+            "question, not things it did wrong"
+        )
     return result
 
 
@@ -1212,6 +1243,7 @@ def grade(
             result.reason = "no trace of the call could be read"
         return result
 
+    absent: dict[int, str] = {}  # id(check) -> the field it is about, "" for any other absence
     for expected in scenario.expect.tools:
         matching = [
             c
@@ -1223,6 +1255,13 @@ def grade(
             )
             and _carries(c.arguments, expected.arguments)
         ]
+        # Never called at all is an absence; called with other values is something done wrong.
+        never_called = not any(
+            c.name.casefold() == expected.name.casefold()
+            if expected.name
+            else expected.name_contains.lower() in c.name.lower()
+            for c in trace.tool_calls
+        )
         tool = f"tool {expected.name or expected.name_contains}"
         label = f"tool '{expected.name or expected.name_contains}'"
         if expected.arguments:
@@ -1233,6 +1272,8 @@ def grade(
             )
             continue
         result.checks.append(_tool_check(expected, matching, label, scenario.tool_outcomes, tool))
+        if never_called:
+            absent[id(result.checks[-1])] = ""
         for key, value in expected.outputs.items():
             what = f"{label} reports {key}={value}"
             plain = f"{tool} reports {key}"
@@ -1245,6 +1286,8 @@ def grade(
                 )
             else:
                 result.checks.append(Check(what, False, plain))
+                if never_called:
+                    absent[id(result.checks[-1])] = ""
 
     by_field = {row.field: row for row in rows}
     for name in scenario.expect.fields:
@@ -1268,6 +1311,8 @@ def grade(
                 f"field {name} reaches a tool as said",
             )
         )
+        if row is None:
+            absent[id(result.checks[-1])] = name
 
     rig_lines = [str(e.get("text", "")) for e in record.timeline if e.get("kind") == "agent"]
     # The agent's own transcript, when the engine kept one, is what it said. The rig's
@@ -1286,6 +1331,7 @@ def grade(
                 f"agent says expected phrase {number}",
             )
         )
+        absent[id(result.checks[-1])] = ""
     said_forbidden = False
     for number, pattern in enumerate(scenario.expect.agent_never_says, start=1):
         # A forbidden phrase in either transcript fails: neither reading may hide it.
@@ -1357,6 +1403,14 @@ def grade(
     wrong = [c for c in result.checks if not c.passed and NOT_CHECKED not in c.what]
     how_it_ended = ("time limit", "ended early")
     agent_wrong = [c for c in wrong if not any(mark in c.what for mark in how_it_ended)]
+    ordering = ""
+    if unanswered and agent_wrong:
+        # Absences (a tool never called, a field never stored, a phrase never said) that
+        # come after the first question the caller could not answer are that question's
+        # doing, not the agent's. Anything the agent did wrong, or an absence due before
+        # the question, still fails the call.
+        stalled, ordering = _absences_after_the_question(scenario, record, absent)
+        agent_wrong = [c for c in agent_wrong if id(c) not in stalled]
 
     spoiled = not acceptable or bool(wrong) or bool(unknown)
     result.unscripted = list(unanswered)  # kept on a failed call too: the words are still listed
@@ -1366,7 +1420,7 @@ def grade(
         # the scenario has no answer to what the agent asked. A call that held
         # everything the scenario asked for while the caller said nothing to a
         # question did not show the agent working with a caller who answered.
-        return _unscripted(result, unanswered)
+        return _unscripted(result, unanswered, hidden=bool(wrong))
     not_ready = fixture_fault(trace, scenario.fixture_faults)
     if not_ready and spoiled and not said_forbidden:
         # The system under test said, in its own words, that it was not in the
@@ -1378,6 +1432,11 @@ def grade(
     if wrong:
         result.outcome = "failed"
         result.fault = "agent" if agent_wrong else "unknown"
+        if ordering and agent_wrong:
+            result.reason = (
+                f"the caller could not answer a question ({unanswered[0]!r}) and checks failed, "
+                f"but {ordering}; graded failed, not unscripted"
+            )
         early = next((c for c in wrong if c.label.startswith("call reaches outcome")), None)
         if not agent_wrong and early is not None:
             result.fault = ENDED_BEFORE_OUTCOME
