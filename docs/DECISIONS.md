@@ -513,9 +513,11 @@ an unauthenticated socket that identifier is a write primitive. A token bound to
 the agent alone would have left that standing: take a valid URL, change
 `call_id`. Bound to both, changing either invalidates it.
 
-It is checked **before the agent is loaded**. A refusal closes 4401 without a
+It is checked **before the agent is loaded**. A refusal happens without a
 database read, so a caller with no token cannot use 4003 and 4004 to learn which
-agent ids exist.
+agent ids exist. What the caller sees differs by carrier (below): a Telnyx
+refusal (missing, forged, expired or replayed token) is an HTTP 403 on the
+upgrade, with no close frame; 4401 is Twilio's close code only.
 
 The two carriers carry it **differently**, because they have to. Telnyx keeps the
 `<Stream>` URL's query string, so the token rides there and the connection is
