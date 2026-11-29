@@ -208,6 +208,9 @@ services:
       DB_POOL_SIZE: ${DB_POOL_SIZE:-50}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-50}
       GUNICORN_WORKERS: ${GUNICORN_WORKERS:-}
+      # Live calls one worker carries before callers hear "all lines busy".
+      # 0 turns the cap off.
+      MAX_ACTIVE_CALLS_PER_WORKER: ${MAX_ACTIVE_CALLS_PER_WORKER:-20}
       # Recycle a worker after this many requests. 0 never recycles. A recycle
       # ends every live call on that worker.
       GUNICORN_MAX_REQUESTS: ${GUNICORN_MAX_REQUESTS:-0}

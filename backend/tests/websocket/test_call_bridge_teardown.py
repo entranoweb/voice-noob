@@ -214,6 +214,11 @@ def registry(
 
     monkeypatch.setattr(telephony_ws, "register_call", _register)
     monkeypatch.setattr(telephony_ws, "unregister_call", _unregister)
+
+    async def _count() -> int:
+        return 0  # the answering webhook's admission check reads the registry
+
+    monkeypatch.setattr("app.services.call_admission.get_call_count", _count)
     return calls
 
 

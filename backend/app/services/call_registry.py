@@ -27,6 +27,9 @@ logger = structlog.get_logger()
 # Redis key prefix for call registry
 CALL_REGISTRY_PREFIX = "synthiq:calls:"
 SHUTDOWN_FLAG_KEY = "synthiq:shutdown"
+# Keys examined per SCAN round trip; the default (10) makes a count of a few
+# hundred live calls dozens of round trips.
+SCAN_COUNT = 500
 
 # Module-level state
 _shutdown_flag = False
@@ -105,6 +108,32 @@ async def register_call(
         return False
 
 
+async def touch_call(call_id: str) -> bool:
+    """Refresh a live call's entry so it outlives ``CALL_REGISTRY_TTL``.
+
+    Returns False when the entry is gone (expired or unregistered) or Redis
+    failed; a touch never recreates an entry.
+    """
+    if not settings.ENABLE_CALL_REGISTRY:
+        return True
+    try:
+        redis: Redis[str] = await get_redis()
+        return bool(
+            await redis.expire(f"{CALL_REGISTRY_PREFIX}{call_id}", settings.CALL_REGISTRY_TTL)
+        )
+    except Exception:
+        log_exception(logger, "call_heartbeat_failed", call_id=call_id)
+        return False
+
+
+async def heartbeat_call(call_id: str) -> None:
+    """Keep a call's entry alive until cancelled (the bridge owns the task)."""
+    while True:
+        await asyncio.sleep(settings.CALL_REGISTRY_HEARTBEAT_S)
+        if not await touch_call(call_id):
+            logger.warning("call_heartbeat_entry_missing", call_id=call_id)
+
+
 async def unregister_call(call_id: str) -> bool:
     """Unregister a call when it ends.
 
@@ -150,7 +179,7 @@ async def get_active_calls() -> list[CallInfo]:
         pattern = f"{CALL_REGISTRY_PREFIX}*"
 
         calls: list[CallInfo] = []
-        async for key in redis.scan_iter(match=pattern):
+        async for key in redis.scan_iter(match=pattern, count=SCAN_COUNT):
             data = await redis.hgetall(key)
             if data:
                 metadata = {
@@ -188,7 +217,7 @@ async def get_call_count() -> int:
         pattern = f"{CALL_REGISTRY_PREFIX}*"
 
         count = 0
-        async for _ in redis.scan_iter(match=pattern):
+        async for _ in redis.scan_iter(match=pattern, count=SCAN_COUNT):
             count += 1
 
         return count
@@ -210,7 +239,7 @@ async def get_own_call_count() -> int:
         redis: Redis[str] = await get_redis()
         me = _instance_id()
         count = 0
-        async for key in redis.scan_iter(match=f"{CALL_REGISTRY_PREFIX}*"):
+        async for key in redis.scan_iter(match=f"{CALL_REGISTRY_PREFIX}*", count=SCAN_COUNT):
             if await redis.hget(key, "owner") == me:
                 count += 1
         return count
@@ -298,9 +327,11 @@ __all__ = [
     "get_active_calls",
     "get_call_count",
     "get_own_call_count",
+    "heartbeat_call",
     "is_shutting_down",
     "register_call",
     "set_shutting_down",
+    "touch_call",
     "unregister_call",
     "wait_for_calls_to_drain",
 ]

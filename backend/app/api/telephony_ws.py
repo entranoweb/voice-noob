@@ -75,11 +75,18 @@ from app.monitoring.metrics import (
     record_call_completed,
     record_call_failed,
     record_call_initiated,
+    record_call_refused,
     record_fatal_provider_error,
     record_first_audio,
 )
+from app.services.call_admission import SOCKET_CAPACITY_CLOSE, SocketSlot
 from app.services.call_context import load_call_context
-from app.services.call_registry import is_shutting_down, register_call, unregister_call
+from app.services.call_registry import (
+    heartbeat_call,
+    is_shutting_down,
+    register_call,
+    unregister_call,
+)
 from app.services.gpt_realtime import (
     GPTRealtimeSession,
     RealtimeConnectError,
@@ -369,11 +376,30 @@ class _CallRegistration:
     """
 
     task: asyncio.Task[bool] | None = None
+    heartbeat: asyncio.Task[None] | None = None
 
     async def start(self, **call: Any) -> bool:
-        """Register; whether the registry took the call (``register_call``'s answer)."""
+        """Register; whether the registry took the call (``register_call``'s answer).
+
+        On success a heartbeat keeps the entry alive; ``stop_heartbeat`` ends it.
+        """
         self.task = asyncio.create_task(register_call(**call), name="call_registration")
-        return await asyncio.shield(self.task)
+        registered = await asyncio.shield(self.task)
+        if registered:
+            self.heartbeat = asyncio.create_task(
+                heartbeat_call(call["call_id"]), name="call_heartbeat"
+            )
+        return registered
+
+    async def stop_heartbeat(self) -> None:
+        """Cancel the heartbeat and wait until it has stopped. Idempotent.
+
+        Called before the entry is removed, so no beat can follow the removal.
+        """
+        beat, self.heartbeat = self.heartbeat, None
+        if beat is not None:
+            beat.cancel()
+            await asyncio.wait({beat})
 
     async def settle(self) -> bool:
         """Wait for the write to land; whether the call is in the registry.
@@ -1071,6 +1097,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
     registration = _CallRegistration()
     call_failed: bool = False
     termination = TerminationReason.UNKNOWN
+    slot = SocketSlot()
 
     try:
         # Load agent configuration
@@ -1084,6 +1111,23 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         if not agent.is_active:
             log.error("agent_not_active")
             await websocket.close(code=4003, reason="Agent is not active")
+            return
+
+        if not slot.acquire():
+            # Past the cap: refuse cleanly. The webhook wrote a ringing row; it
+            # is closed failed, never completed, and no model session is opened.
+            record_call_refused("twilio", "socket")
+            log.warning("call_refused_at_capacity", stage="socket", call_sid=row_key)
+            await websocket.close(code=SOCKET_CAPACITY_CLOSE, reason="At capacity")
+            await _close_call_record(
+                provider="twilio",
+                record_key=row_key,
+                agent_id=agent_id,
+                failed=True,
+                duration_seconds=0,
+                db_scope=db_scope,
+                log=log,
+            )
             return
 
         log.info("agent_loaded", agent_name=agent.name)
@@ -1179,6 +1223,8 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         call_failed = True
         log_exception(log, "twilio_websocket_error", e)
     finally:
+        slot.release()
+        await registration.stop_heartbeat()
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
@@ -1597,6 +1643,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
+    slot = SocketSlot()
     recorder = AudioTurnRecorder()
     # The recorder times on the monotonic clock and the trace is anchored to the
     # wall clock; both start here, so turn offsets and span timestamps line up
@@ -1619,6 +1666,23 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         if not agent.is_active:
             log.error("agent_not_active")
             await websocket.close(code=4003, reason="Agent is not active")
+            return
+
+        if not slot.acquire():
+            # Past the cap: refuse cleanly. The webhook wrote a ringing row; it
+            # is closed failed, never completed, and no model session is opened.
+            record_call_refused("telnyx", "socket")
+            log.warning("call_refused_at_capacity", stage="socket", call_control_id=webhook_call_id)
+            await websocket.close(code=SOCKET_CAPACITY_CLOSE, reason="At capacity")
+            await _close_call_record(
+                provider="telnyx",
+                record_key=webhook_call_id,
+                agent_id=agent_id,
+                failed=True,
+                duration_seconds=0,
+                db_scope=db_scope,
+                log=log,
+            )
             return
 
         log.info("agent_loaded", agent_name=agent.name)
@@ -1720,6 +1784,8 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         call_failed = True
         log_exception(log, "telnyx_websocket_error", e)
     finally:
+        slot.release()
+        await registration.stop_heartbeat()
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
