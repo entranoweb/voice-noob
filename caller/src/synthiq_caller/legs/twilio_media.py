@@ -30,6 +30,8 @@ import base64
 import contextlib
 import http
 import json
+import logging
+import math
 import secrets
 import time
 from collections.abc import AsyncIterator
@@ -44,7 +46,9 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
 from synthiq_caller import dtmf
+from synthiq_caller.grading import RIG_ERROR
 from synthiq_caller.leg import AgentAudio, AgentText, Closed, LegEvent
+from synthiq_caller.line_guard import DEFAULT_MAX_CALL_S, LineBusy, LineGuard, LineHold
 from synthiq_caller.mulaw import lin2ulaw, ulaw2lin
 from synthiq_caller.numbers import is_allowed, is_e164
 from synthiq_caller.recording import CallRecorder
@@ -57,8 +61,15 @@ FRAME_BYTES = RATE * FRAME_MS // 1000  # one mu-law byte per sample
 MULAW_SILENCE = 0xFF
 
 
+logger = logging.getLogger(__name__)
+
+
 class CallNotConnected(RuntimeError):
     pass
+
+
+class LineNotFree(CallNotConnected):
+    """Another call to this number is in progress, or there is no line guard. Nothing was sent."""
 
 
 class NumberNotAllowed(CallNotConnected):
@@ -87,6 +98,9 @@ class PhoneConfig:
     # No carrier is called (the control is a stand-in): the list is not required.
     # The numbers must still be written in full.
     dry_run: bool = False
+    # Lock and pause for the number dialled (see line_guard). Required to place a
+    # call: None refuses, as no list does. A dry run places no call and needs none.
+    line_guard: LineGuard | None = None
     # Where to write each side of the call as its own WAV. Empty: keep no audio.
     audio_dir: str = ""
 
@@ -145,6 +159,12 @@ class TwilioMediaLeg:
         self._outgoing = bytearray()
         self._sender: asyncio.Task[None] | None = None
         self._call_ended = False
+        self._rig_fault = ""
+        self._line: LineHold | None = None
+        # Set when the line cannot be shown to be free: a hang-up that failed, or a
+        # create request that may have placed a call we hold no id for.
+        self._line_unsafe = ""
+        self._dial_attempted = False
         self.log = PhoneLog(to_number=config.to_number, from_number=config.from_number)
 
     # ----- Leg protocol -------------------------------------------------
@@ -152,6 +172,14 @@ class TwilioMediaLeg:
     @property
     def input_rate(self) -> int:
         return RATE
+
+    @property
+    def rig_fault(self) -> str:
+        """Why the rig lost the call's ears, or "": the transcriber failed, even if late."""
+        if self._rig_fault:
+            return self._rig_fault
+        failure = str(getattr(self._transcriber, "failure", "") or "")
+        return f"{RIG_ERROR}: the transcriber failed mid-call: {failure}" if failure else ""
 
     @property
     def call_ref(self) -> str | None:
@@ -209,9 +237,67 @@ class TwilioMediaLeg:
                 f"{to_number} is not on the list of numbers "
                 "this caller may dial; nothing was sent to the carrier"
             )
+        if not self.config.dry_run:
+            if self.config.line_guard is None:
+                raise LineNotFree(
+                    "no line guard is set, so nothing stops two calls to one number; "
+                    "nothing was sent to the carrier"
+                )
+            try:
+                self._line = await self.config.line_guard.acquire(
+                    to_number,
+                    answer_wait_s=self.config.answer_timeout_s + self.config.stream_grace_s,
+                )
+            except LineBusy as error:
+                raise LineNotFree(f"{error}; nothing was sent to the carrier") from error
+        try:
+            await self._place_call()
+        except BaseException:
+            # Cancelled or interrupted with a call possibly live: hang it up before the
+            # line is freed. Without a confirmed hang-up, no end time is recorded.
+            await self._hang_up()
+            self._release_line()
+            raise
+
+    async def _hang_up(self) -> None:
+        """End the call once; mark the line unsafe unless the carrier confirmed it.
+
+        The request is shielded so a cancellation does not abandon it half-sent; a
+        second interruption while waiting leaves the outcome unknown, so unsafe.
+        """
+        if not self._call_sid or self._call_ended:
+            return
+        request = asyncio.ensure_future(self._control.end_call(self._call_sid))
+        try:
+            await asyncio.shield(request)
+        except Exception as error:
+            self._line_unsafe = f"the hang-up failed: {type(error).__name__}: {error}"
+        except BaseException:
+            self._line_unsafe = "the hang-up was interrupted before it was confirmed"
+            request.add_done_callback(lambda done: done.cancelled() or done.exception())
+            raise
+        else:
+            self._call_ended = True
+
+    def _release_line(self) -> None:
+        if self._line is not None:
+            line, self._line = self._line, None
+            if self._dial_attempted and not self._call_sid and not self._line_unsafe:
+                self._line_unsafe = "create_call returned no call id (it may have been placed)"
+            if self._line_unsafe:
+                logger.warning(
+                    "line %s: no end time recorded (%s); the next call waits out the "
+                    "longest a call can last",
+                    self.config.to_number,
+                    self._line_unsafe,
+                )
+            line.release(ended=not self._line_unsafe)
+
+    async def _place_call(self) -> None:
         await self.start_server()
         await self._transcriber.start(self._on_agent_text)
         self.log.dialled_at_unix = time.time()
+        self._dial_attempted = True
         self._call_sid = await self._control.create_call(
             to=self.config.to_number,
             from_=self.config.from_number,
@@ -219,6 +305,11 @@ class TwilioMediaLeg:
             status_callback=self.status_url(),
             record=self.config.record,
             timeout_s=self.config.answer_timeout_s,
+            time_limit_s=math.ceil(
+                self.config.line_guard.max_call_s
+                if self.config.line_guard is not None
+                else DEFAULT_MAX_CALL_S
+            ),
         )
         waiter = asyncio.create_task(self._started.wait())
         try:
@@ -265,10 +356,7 @@ class TwilioMediaLeg:
             with contextlib.suppress(BaseException):
                 await self._sender
             self._sender = None
-        if self._call_sid and not self._call_ended:
-            self._call_ended = True
-            with contextlib.suppress(Exception):
-                await self._control.end_call(self._call_sid)
+        await self._hang_up()
         if self._socket is not None:
             with contextlib.suppress(Exception):
                 await self._socket.close()
@@ -281,6 +369,7 @@ class TwilioMediaLeg:
             self._server = None
         with contextlib.suppress(Exception):
             await self._transcriber.close()
+        self._release_line()
         self._emit_closed("(caller hung up)")
         self._save_audio()
 
@@ -397,7 +486,15 @@ class TwilioMediaLeg:
                 at = int(stamp) / 1000 if stamp.isdigit() else time.monotonic() - self._stream_t0
                 self._recorder.put("agent", at, pcm)
             self._events.put_nowait(AgentAudio(pcm, RATE))
-            await self._transcriber.feed(mulaw)
+            if self._rig_fault:
+                return
+            try:
+                await self._transcriber.feed(mulaw)
+            except Exception as error:  # noqa: BLE001 - whatever the transcriber hit is the rig's
+                # The agent did nothing wrong: the rig lost its ears. End the
+                # call and say so, so that it is graded void (fault rig).
+                self._rig_fault = f"{RIG_ERROR}: the transcriber failed mid-call: {error}"
+                self._emit_closed(self._rig_fault)
         elif event == "dtmf":
             self.log.received_dtmf.append(str((message.get("dtmf") or {}).get("digit", "")))
         elif event == "mark":

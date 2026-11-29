@@ -35,6 +35,14 @@ OnText = Callable[[str], None]
 DEEPGRAM_URL = "wss://api.deepgram.com/v1/listen"
 
 
+class TranscriberDropped(RuntimeError):
+    """The transcription service stopped answering mid-call.
+
+    That is an outage of the test rig, not something the agent did. The leg
+    turns it into a call that is graded void with fault ``rig``.
+    """
+
+
 class Transcriber(Protocol):
     async def start(self, on_text: OnText) -> None: ...
 
@@ -148,6 +156,10 @@ class DeepgramTranscriber:
         self._socket: _Socket | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self.errors: list[str] = []
+        # Why the service went away, once it has. Set by the reader, the
+        # keepalive or a failed send; ``feed`` then raises ``TranscriberDropped``.
+        self.failure = ""
+        self._closing = False
 
     async def start(self, on_text: OnText) -> None:
         self._socket = await self._connect(self.url, {"Authorization": f"Token {self._key}"})
@@ -157,6 +169,19 @@ class DeepgramTranscriber:
         ]
 
     async def _read(self, on_text: OnText) -> None:
+        try:
+            await self._read_messages(on_text)
+        except Exception as error:  # noqa: BLE001 - any failure here is the service going away
+            self._fail(f"the Deepgram socket failed: {error!r}")
+            return
+        # The iterator ended without an error: the service closed the socket.
+        self._fail("the Deepgram socket was closed by the service")
+
+    def _fail(self, reason: str) -> None:
+        if not self._closing and not self.failure:
+            self.failure = reason
+
+    async def _read_messages(self, on_text: OnText) -> None:
         assert self._socket is not None
         async for raw in self._socket:
             try:
@@ -165,7 +190,11 @@ class DeepgramTranscriber:
                 continue
             kind = message.get("type")
             if kind == "Error":
-                self.errors.append(str(message.get("description") or message))
+                described = str(message.get("description") or message)
+                self.errors.append(described)
+                # The service reports it cannot go on: what follows is silence, not
+                # an agent that said nothing.
+                self._fail(f"Deepgram reported an error: {described}")
             if kind != "Results" or not message.get("is_final"):
                 continue
             alternatives = (message.get("channel") or {}).get("alternatives") or [{}]
@@ -177,13 +206,24 @@ class DeepgramTranscriber:
         assert self._socket is not None
         while True:
             await asyncio.sleep(self._keepalive_s)
-            await self._socket.send(json.dumps({"type": "KeepAlive"}))
+            try:
+                await self._socket.send(json.dumps({"type": "KeepAlive"}))
+            except Exception as error:  # noqa: BLE001
+                self._fail(f"the Deepgram keepalive failed: {error!r}")
+                return
 
     async def feed(self, mulaw: bytes) -> None:
+        if self.failure:
+            raise TranscriberDropped(self.failure)
         if self._socket is not None and mulaw:
-            await self._socket.send(mulaw)
+            try:
+                await self._socket.send(mulaw)
+            except Exception as error:  # noqa: BLE001
+                self._fail(f"sending audio to Deepgram failed: {error!r}")
+                raise TranscriberDropped(self.failure) from error
 
     async def close(self) -> None:
+        self._closing = True
         for task in self._tasks:
             task.cancel()
         with contextlib.suppress(Exception):

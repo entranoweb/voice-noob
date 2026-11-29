@@ -64,6 +64,9 @@ class FakeTwilio:
     caller_quiet_s: float = 0.2
     # Never answer: connect() should then fail with a clear error.
     answer: bool = True
+    # The carrier refuses the hang-up / never confirms the create request (the call may exist).
+    fail_end: bool = False
+    fail_create: bool = False
     # Send a token the leg did not issue, to prove it refuses the stream.
     corrupt_token: bool = False
     frames: list[ReceivedFrame] = field(default_factory=list)
@@ -83,8 +86,18 @@ class FakeTwilio:
     # ----- control API ---------------------------------------------------
 
     async def create_call(
-        self, *, to: str, from_: str, twiml: str, status_callback: str, record: bool, timeout_s: int
+        self,
+        *,
+        to: str,
+        from_: str,
+        twiml: str,
+        status_callback: str,
+        record: bool,
+        timeout_s: int,
+        time_limit_s: int,
     ) -> str:
+        if self.fail_create:
+            raise TimeoutError("the carrier did not answer the create request in time")
         call_sid = "CA" + secrets.token_hex(16)
         self.created.append(
             {
@@ -94,6 +107,7 @@ class FakeTwilio:
                 "status_callback": status_callback,
                 "record": record,
                 "timeout_s": timeout_s,
+                "time_limit_s": time_limit_s,
                 "sid": call_sid,
             }
         )
@@ -114,6 +128,8 @@ class FakeTwilio:
         return call_sid
 
     async def end_call(self, call_sid: str) -> None:
+        if self.fail_end:
+            raise RuntimeError("the carrier refused the hang-up")
         self.ended.append(call_sid)
         self._hangup = True
 

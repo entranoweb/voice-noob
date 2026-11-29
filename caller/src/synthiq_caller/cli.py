@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from synthiq_caller import completeness, manifest
+from synthiq_caller import completeness, line_guard, manifest
 from synthiq_caller.batch import (
     ALLOWED,
     BatchResult,
@@ -824,6 +824,17 @@ def _batch(args: argparse.Namespace) -> int:
     if args.leg == "phone":
         from synthiq_caller.phone_batch import environment, open_phone_batch
 
+        line_guard.check_call_cap(
+            line_guard.planned_calls(scenarios, chains, args.repeats),
+            args.repeats,
+            max_calls=args.max_calls,
+            allow_many=args.allow_many_calls,
+        )
+        from synthiq_caller.phone_batch import refuse_long_scenarios
+
+        refuse_long_scenarios(
+            scenarios, chains, line_guard.from_arguments(args, environment(args.env_file))
+        )
         phone = open_phone_batch(args, environment(args.env_file), out)
     bank = _bank(args)
     batch_id = manifest.open_for(args, out, args.scenarios, scenarios, chains, bank)
@@ -929,6 +940,7 @@ def _phone_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--agent-lines", default=None, help="one agent line per row (scripted)")
     parser.add_argument("--language", default="en-GB")
+    line_guard.add_arguments(parser)
 
 
 def _preflight(args: argparse.Namespace) -> int:
@@ -1093,6 +1105,19 @@ def _main(argv: list[str] | None = None) -> int:
     bat.add_argument("--clips", required=True)
     bat.add_argument("--repeats", type=int, default=1)
     bat.add_argument("--max-parallel", type=int, default=1)
+    bat.add_argument(
+        "--max-calls",
+        type=int,
+        default=line_guard.DEFAULT_MAX_CALLS,
+        help="with --leg phone: the most calls the batch may place, a chain counting one per "
+        f"step (default {line_guard.DEFAULT_MAX_CALLS}). Only lowers the cap: a higher number "
+        "also needs --allow-many-calls",
+    )
+    bat.add_argument(
+        "--allow-many-calls",
+        action="store_true",
+        help="with --leg phone: lift the cap on --repeats and on calls in one batch",
+    )
     bat.add_argument("--allow-mutating", choices=sorted(ALLOWED), default="none")
     bat.add_argument(
         "--allow-ungradeable",

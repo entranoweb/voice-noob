@@ -22,6 +22,7 @@ from synthiq_caller.legs.twilio_media import (
     PhoneExchange,
     TwilioMediaLeg,
 )
+from synthiq_caller.line_guard import LineGuard
 from synthiq_caller.numbers import ALLOWED_ENV, allowed_numbers, is_allowed, same_number
 from synthiq_caller.phone_batch import phone_leg_factory, phone_preflight, render_preflight
 from synthiq_caller.phone_server import main as phone_main
@@ -135,6 +136,7 @@ class Line:
                 from_number=FROM,
                 stream_grace_s=0.0,
                 allowed_to=(TO,),
+                line_guard=LineGuard(self.out.parent / "locks", min_gap_s=0.0),
                 audio_dir=str(self.out / "audio"),
                 **config,
             ),

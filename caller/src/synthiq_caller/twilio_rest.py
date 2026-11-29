@@ -97,7 +97,15 @@ class CallControl(Protocol):
     """What the phone leg needs from a carrier's control API."""
 
     async def create_call(
-        self, *, to: str, from_: str, twiml: str, status_callback: str, record: bool, timeout_s: int
+        self,
+        *,
+        to: str,
+        from_: str,
+        twiml: str,
+        status_callback: str,
+        record: bool,
+        timeout_s: int,
+        time_limit_s: int,
     ) -> str:
         """Place the call and return the carrier's call id."""
         ...
@@ -130,13 +138,24 @@ class TwilioRest:
         return payload
 
     async def create_call(
-        self, *, to: str, from_: str, twiml: str, status_callback: str, record: bool, timeout_s: int
+        self,
+        *,
+        to: str,
+        from_: str,
+        twiml: str,
+        status_callback: str,
+        record: bool,
+        timeout_s: int,
+        time_limit_s: int,
     ) -> str:
         data: list[tuple[str, str]] = [
             ("To", to),
             ("From", from_),
             ("Twiml", twiml),
             ("Timeout", str(timeout_s)),
+            # Twilio ends the call itself after this many seconds (Calls create, TimeLimit:
+            # 1 to 14400, default 14400): a dead caller cannot leave a line live for hours.
+            ("TimeLimit", str(time_limit_s)),
             ("StatusCallback", status_callback),
             # GET, so the same small server that takes the media stream can answer it.
             ("StatusCallbackMethod", "GET"),

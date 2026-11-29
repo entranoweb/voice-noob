@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from synthiq_caller import line_guard
 from synthiq_caller.batch import ALLOWED
 from synthiq_caller.cli_guard import guarded
 from synthiq_caller.clips import ClipBank
@@ -151,6 +152,12 @@ async def run_real(args: argparse.Namespace, scenario: Scenario, env: Mapping[st
             f"{args.to} is not on the list of numbers this caller may dial. List them with "
             f"--allowed-numbers (a file, or a comma-separated list) or {ALLOWED_ENV}"
         )
+    guard = line_guard.from_arguments(args, env)
+    defaults = PhoneConfig(to_number="", from_number="")
+    wait = defaults.answer_timeout_s + defaults.stream_grace_s
+    line_guard.check_durations(
+        [(args.scenario, scenario.max_seconds)], answer_wait_s=wait, max_call_s=guard.max_call_s
+    )
     # The same guard a batch applies: a call that can change the system under
     # test is placed only when the operator has said this level of change is allowed.
     if scenario.mutates not in ALLOWED[args.allow_mutating]:
@@ -171,6 +178,7 @@ async def run_real(args: argparse.Namespace, scenario: Scenario, env: Mapping[st
             listen_port=args.port,
             record=not args.no_record,
             allowed_to=allowed,
+            line_guard=line_guard.from_arguments(args, env),
         ),
         rest,
         auth_token=credentials.auth_token,
@@ -286,6 +294,7 @@ def _main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -
     )
     parser.add_argument("--agent-lines", default=None, help="one agent line per row")
     parser.add_argument("--language", default="en-GB")
+    line_guard.add_arguments(parser)
     parser.add_argument("--no-record", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
