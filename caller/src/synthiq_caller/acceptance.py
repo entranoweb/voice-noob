@@ -38,7 +38,13 @@ from typing import Any
 
 from synthiq_caller import completeness, manifest, scorecard
 from synthiq_caller.jsonio import write_json
-from synthiq_caller.report import NOT_REACHED_WARN, gate_reading, summarise
+from synthiq_caller.report import (
+    ACCEPTANCE_MIN_REACHED,
+    NOT_REACHED_WARN,
+    gate_reading,
+    rig_failed_line,
+    summarise,
+)
 from synthiq_caller.scenario import UNGRADEABLE
 from synthiq_caller.scorecard import _STYLE, _e, _span, _table
 from synthiq_caller.stats import calls_needed, wilson_interval
@@ -378,6 +384,7 @@ def build(
     allow_no_manifest: bool = False,
     require_complete: bool = False,
     allow_held_back: bool = False,
+    min_reached: float = ACCEPTANCE_MIN_REACHED,
     title: str = "",
     generated: str = "",
 ) -> dict[str, Any]:
@@ -388,6 +395,9 @@ def build(
         if not one.runs and not one.blocked:
             raise Refused(f"no runs found in {root.name}")
     summary = scorecard.merged(summaries)
+    if summary.rig_failed:
+        # Not a call that rang out: no verdict is made over a batch the rig could not place.
+        raise Refused(rig_failed_line(summary.rig_failed, summary.runs))
     rehearsed = summary.rehearsals or any(
         entry.get("rehearsal")
         for root in roots
@@ -420,7 +430,9 @@ def build(
 
     card = scorecard.build(roots)
     whole = completeness.combine([completeness.check(root) for root in roots])
-    read = gate_reading(summary, claim, confidence, max_unjudged, whole, allow_held_back)
+    read = gate_reading(
+        summary, claim, confidence, max_unjudged, whole, allow_held_back, min_reached
+    )
     if require_complete and whole.unknown:
         read.refused.append(f"completeness could not be shown: {whole.reason}")
     graded = summary.passed + summary.failed
@@ -467,7 +479,9 @@ def build(
             if group not in graded_groups(summary.versions):
                 continue
             part = scorecard.merged([summarise(root, key) for root in roots])
-            reading = gate_reading(part, claim, confidence, max_unjudged, whole, allow_held_back)
+            reading = gate_reading(
+                part, claim, confidence, max_unjudged, whole, allow_held_back, min_reached
+            )
             per_version.append(
                 {
                     **group.to_json(),
@@ -548,6 +562,7 @@ def build(
             "graded": graded,
             "passed": summary.passed,
             "not_reached": summary.not_reached,
+            "rig_failed": summary.rig_failed,
             "unscripted": summary.unscripted,
             "failed": summary.failed,
             "failed_by_fault": dict(sorted(summary.faults.items())),
@@ -565,6 +580,7 @@ def build(
             "claim": claim,
             "confidence": confidence,
             "max_unjudged": max_unjudged,
+            "min_reached": min_reached,
             "passed": read.passed,
             "counted": read.counted,
             "calls_needed": calls_needed(claim, confidence, read.counted - read.passed),

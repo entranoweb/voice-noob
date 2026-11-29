@@ -45,7 +45,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from synthiq_caller.director import RunRecord
+from synthiq_caller.director import RIG_CONNECT_ENDED, RunRecord
 from synthiq_caller.readback import READ_BACK, TOOL_CALL, held_nothing
 from synthiq_caller.scenario import (
     APPOINTMENT_LEVELS,
@@ -75,6 +75,19 @@ AGENT_NEVER_SPOKE = "agent never spoke"
 RIG_ERROR = "rig error"
 # The line went down under the call: the far end's doing, or the network's.
 LINE_DROPPED = "line dropped"
+# The rig could not place or connect the call (no public address, a number it may not dial, no
+# credentials, the carrier's API refusing it). Not the line ringing out: nothing was put to the
+# agent and nobody can say whether it would have answered. A gate cannot run over it (exit 2).
+RIG_CONNECT_FAILED = "rig could not place the call"
+# What an older run file says in "not answered: ..." when the rig, not the line, was at fault.
+_LEGACY_RIG_CONNECT = (
+    "NumberNotAllowed(",
+    "MissingCredentials(",
+    "ProviderRefused(",
+    "public_url is not set",
+    "HTTPStatusError(",
+    "ConnectError(",
+)
 # What the director wrote for any crash of its own before the two were told
 # apart. Read as the rig's, so that an old stored run is re-run, not charged.
 LEGACY_ERROR = "error:"
@@ -1206,8 +1219,12 @@ def grade(
         scenario=scenario.name, call_ref=record.call_ref, outcome="ungraded", fields=rows
     )
     ended = record.ended or ""
-    if ended.startswith((RIG_ERROR, LEGACY_ERROR)):
+    if ended.startswith((RIG_ERROR, LEGACY_ERROR)) or (
+        ended.startswith(NOT_ANSWERED) and any(m in ended for m in _LEGACY_RIG_CONNECT)
+    ):
         result.outcome, result.fault = "void", "rig"
+        if ended.startswith(RIG_CONNECT_ENDED) or ended.startswith(NOT_ANSWERED):
+            result.cause = RIG_CONNECT_FAILED
         result.reason = f"the test rig broke: {ended}"
         return result
     if ended.startswith(NOT_ANSWERED):

@@ -207,6 +207,7 @@ def test_every_call_left_out_is_listed_with_its_reason(tmp_path: Path) -> None:
         "ungradeable": 0,
         "reached": 59,
         "not_reached": 0,
+        "rig_failed": 0,
         "unscripted": 0,
     }
     assert [(n["run"], n["fault"]) for n in found["excluded"]] == [
