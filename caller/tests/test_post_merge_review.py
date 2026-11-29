@@ -563,9 +563,14 @@ def test_a_time_window_across_midnight_is_not_an_empty_window() -> None:
 def test_a_call_the_rig_went_silent_on_is_unscripted_even_with_no_hangup_line() -> None:
     open_ended = scenario(hangup_after=None, expect={"tools": [{"name": "book"}]})
     silent = record("agent ended the call", unanswered=["What is your shoe size?"])
-    result = grade(open_ended, silent, trace(CHECK))  # the booking never happened
+    book = ToolCall("book", {}, {"success": True}, True)
+    result = grade(open_ended, silent, trace(CHECK, book))
     assert (result.outcome, result.fault) == ("unscripted", "scenario")
     assert result.unscripted == ["What is your shoe size?"]
+    # A booking that never happened is still the agent's failure; the words stay listed.
+    missed = grade(open_ended, silent, trace(CHECK))
+    assert (missed.outcome, missed.fault) == ("failed", "agent")
+    assert missed.unscripted == ["What is your shoe size?"]
     # With nothing unanswered the same call is the agent's failure.
     assert grade(open_ended, record("agent ended the call"), trace(CHECK)).fault == "agent"
 

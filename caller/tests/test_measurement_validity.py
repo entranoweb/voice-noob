@@ -250,7 +250,7 @@ async def test_a_question_the_scenario_cannot_answer_is_unscripted(bank: ClipBan
     )
     run = await Director(scenario(), leg, bank, turn_settings=FAST).run()
     assert run.unanswered == ["Could I take your surname first?"]
-    result = grade(scenario(), run, trace())
+    result = grade(scenario(), run, trace(CHECK))
     assert (result.outcome, result.fault) == ("unscripted", "scenario")
     assert "surname" in result.reason and result.unscripted == ["Could I take your surname first?"]
 

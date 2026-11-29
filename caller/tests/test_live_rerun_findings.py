@@ -45,7 +45,7 @@ def regraded(name: str) -> Any:
 # --- (i) the caller had no answer, the agent gave up and said goodbye -------------------------
 
 
-def test_a_question_the_caller_could_not_answer_is_unscripted_even_when_the_agent_said_goodbye() -> (
+def test_a_question_the_caller_could_not_answer_is_listed_even_when_the_agent_said_goodbye() -> (
     None
 ):
     run = saved("unanswered_then_goodbye")
@@ -55,8 +55,10 @@ def test_a_question_the_caller_could_not_answer_is_unscripted_even_when_the_agen
     assert run["graded_then"] == {"outcome": "failed", "fault": "agent"}  # what it was charged
 
     result = regraded("unanswered_then_goodbye")
-    assert (result.outcome, result.fault) == ("unscripted", "scenario")
-    assert result.unscripted and "for you or someone else" in result.reason
+    # The scenario expects tool calls that never happened. A failed agent check is never
+    # hidden by the unscripted class: the call stays failed, and the words stay listed.
+    assert (result.outcome, result.fault) == ("failed", "agent")
+    assert len(result.unscripted) == 3 and "someone else" in result.unscripted[0]
 
 
 # --- (ii) the system under test was not in the state the scenario needs -----------------------
