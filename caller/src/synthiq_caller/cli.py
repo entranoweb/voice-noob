@@ -85,7 +85,14 @@ from synthiq_caller.validation import (
     validate_bank,
     validate_directory,
 )
-from synthiq_caller.versions import MixedVersions, graded_groups, operator_labels, refuse_mixed
+from synthiq_caller.versions import (
+    NOT_OBSERVED,
+    MixedVersions,
+    graded_groups,
+    none_observed,
+    operator_labels,
+    refuse_mixed,
+)
 
 
 def _secret(name: str, env_file: str | None) -> str:
@@ -358,6 +365,8 @@ def _gate(
         return 2
     for line in shape.lines():
         print(line)
+    if none_observed(summary.versions):
+        print(f"NOTE: {NOT_OBSERVED}.")
     # One reading over the whole directory; when it spans versions and that was allowed,
     # one reading per version, and the claim is met only if every version meets it.
     parts = (
@@ -498,6 +507,9 @@ def _acceptance(args: argparse.Namespace) -> int:
         return 2
     out = acceptance.write(found, args.out)
     print(f"{found['verdict']}: {found['verdict_reason']}.  ->  {out}")
+    seen = found.get("agent_versions", [])
+    if any(g.get("graded") for g in seen) and not any(g.get("agent_version") for g in seen):
+        print(f"NOTE: {NOT_OBSERVED}.")
     return 0 if found["verdict"] == acceptance.MET else 1
 
 
@@ -1227,6 +1239,12 @@ def _main(argv: list[str] | None = None) -> int:
         default="never",
         help="exit 1 on a regression: only one beyond noise, or any drop at all",
     )
+    cmp_.add_argument(
+        "--allow-mixed-versions",
+        action="store_true",
+        help="under --fail-on, do not fail a batch or baseline that spans more than one "
+        "agent version, or a known version against a baseline with none",
+    )
 
     gat = sub.add_parser("gate", help="say whether a batch demonstrates a pass rate")
     gat.add_argument("directory")
@@ -1567,7 +1585,14 @@ def _main(argv: list[str] | None = None) -> int:
         print()
         for line in shape.lines():
             print(line)
-        reasons = comparison_failures(changes, args.fail_on, shape, now.versions)
+        reasons = comparison_failures(
+            changes,
+            args.fail_on,
+            shape,
+            now.versions,
+            baseline_versions=baseline.agent_versions,
+            allow_mixed_versions=args.allow_mixed_versions,
+        )
         for reason in reasons:
             print(f"FAIL ({args.fail_on}): {reason}")
         return 1 if reasons else 0

@@ -251,6 +251,8 @@ def comparison_failures(
     fail_on: str,
     completeness: Completeness | None = None,
     batch_versions: dict[Any, VersionTally] | None = None,
+    baseline_versions: list[dict[str, Any]] | None = None,
+    allow_mixed_versions: bool = False,
 ) -> list[str]:
     """Why a comparison should fail a pipeline, one line each; empty when it should not.
 
@@ -264,12 +266,27 @@ def comparison_failures(
     if fail_on == "never":
         return []
     batch_versions = batch_versions or {}
+    baseline_versions = baseline_versions or []
     reasons: list[str] = []
-    if len(batch_versions) > 1:
-        reasons.append(
-            f"the batch reached {len(batch_versions)} agent version groups, so it is not one "
-            "test to compare"
-        )
+    if not allow_mixed_versions:
+        if len(batch_versions) > 1:
+            reasons.append(
+                f"the batch reached {len(batch_versions)} agent version groups, so it is not "
+                "one test to compare"
+            )
+        if len(baseline_versions) > 1:
+            reasons.append(
+                f"the baseline was made from {len(baseline_versions)} agent version groups, so "
+                "it is not one test to compare against"
+            )
+        known_now = any(v.known for v in batch_versions.values())
+        known_then = any(g.get("agent_version") for g in baseline_versions)
+        if known_now and not known_then:
+            reasons.append(
+                "this batch reached a known agent version but the baseline has none observed "
+                "(made before versions were read, or from calls with no provider trace), so "
+                "the two cannot be tied to one agent"
+            )
     if completeness is not None and completeness.bad:
         reasons.append(f"the batch is {completeness.status.upper()}, so it is not comparable")
     scenarios = [c for c in changes if c.kind == "scenario" and c.before is not None]

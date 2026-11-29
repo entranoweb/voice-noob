@@ -44,6 +44,7 @@ from synthiq_caller.scorecard import _STYLE, _e, _span, _table
 from synthiq_caller.stats import calls_needed, wilson_interval
 from synthiq_caller.validation import ungradeable_why
 from synthiq_caller.versions import (
+    NOT_OBSERVED,
     MixedVersions,
     graded_groups,
     label_lines,
@@ -247,6 +248,7 @@ def _not_shown(report: dict[str, Any]) -> list[str]:
     known = [g for g in groups if g.get("agent_version")]
     if not known:
         limits.append(
+            f"Note: {NOT_OBSERVED}. "
             "No call's own provider record states an agent version, so nothing here shows which "
             "version of the agent was tested. A result holds only for the agent as it was when "
             "the calls were placed."

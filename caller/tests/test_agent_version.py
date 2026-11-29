@@ -422,3 +422,135 @@ def test_the_scorecard_page_shows_each_version_and_the_warning(tmp_path: Path) -
     assert "<h2>Agent version</h2>" in html
     assert "ver-1" in html and "ver-2" in html
     assert "more than one agent version group" in html
+
+
+# --- review findings on the first version of this change ---------------------------------
+
+
+def make_baseline(root: Path, name: str, metas: list[dict[str, Any]]) -> Path:
+    out = run_directory(root, ["passed"] * len(metas), name=name, extra=tagged(metas))
+    base = root / f"{name}-base.json"
+    assert cli.main(["baseline", str(out), "--out", str(base)]) == 0
+    return base
+
+
+def compare(root: Path, current: Path, base: Path, *options: str) -> int:
+    return cli.main(
+        ["compare", str(current), "--baseline", str(base), "--fail-on", "any", *options]
+    )
+
+
+def test_compare_fail_on_refuses_a_baseline_made_from_two_versions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = make_baseline(tmp_path, "mixedbase", [V1, V1, V2, V2])
+    now = run_directory(tmp_path, ["passed"] * 4, name="now", extra=tagged([V2] * 4))
+    assert compare(tmp_path, now, base) == 1
+    assert "baseline was made from 2 agent version groups" in capsys.readouterr().out
+    assert compare(tmp_path, now, base, "--allow-mixed-versions") == 0
+
+
+def test_compare_fail_on_refuses_a_known_batch_against_a_baseline_with_no_version(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = make_baseline(tmp_path, "oldbase", [NONE] * 4)
+    stored_base = json.loads(base.read_text(encoding="utf-8"))
+    stored_base.pop("agent_versions", None)  # a baseline made before versions were read
+    base.write_text(json.dumps(stored_base), encoding="utf-8")
+    now = run_directory(tmp_path, ["passed"] * 4, name="now", extra=tagged([V2] * 4))
+    assert compare(tmp_path, now, base) == 1
+    assert "the baseline has none observed" in capsys.readouterr().out
+    assert compare(tmp_path, now, base, "--allow-mixed-versions") == 0
+
+
+def test_compare_of_unknown_against_unknown_still_passes_like_the_fake_rehearsal(
+    tmp_path: Path,
+) -> None:
+    base = make_baseline(tmp_path, "fakebase", [NONE] * 4)
+    now = run_directory(tmp_path, ["passed"] * 4, name="now", extra=tagged([NONE] * 4))
+    assert compare(tmp_path, now, base) == 0
+    # and against a baseline stored before versions existed, as the committed one is
+    stored_base = json.loads(base.read_text(encoding="utf-8"))
+    stored_base.pop("agent_versions", None)
+    base.write_text(json.dumps(stored_base), encoding="utf-8")
+    assert compare(tmp_path, now, base) == 0
+
+
+def test_an_all_unknown_batch_passes_the_gate_with_a_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = run_directory(tmp_path, ["passed"] * 59, extra=tagged([NONE] * 59))
+    assert gate(out) == 0
+    text = capsys.readouterr().out
+    assert (
+        "NOTE: agent version not observed for any call: results cannot be tied to a version" in text
+    )
+
+
+def test_a_batch_with_a_known_version_has_no_not_observed_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = run_directory(tmp_path, ["passed"] * 59, extra=tagged([V1] * 59))
+    assert gate(out) == 0
+    assert "agent version not observed" not in capsys.readouterr().out
+
+
+def test_an_all_unknown_acceptance_says_so_on_the_page_and_in_the_terminal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = run_directory(tmp_path, ["passed"] * 59, extra=tagged([NONE] * 59))
+    code, text = page(out)
+    assert code == 0
+    assert "agent version not observed for any call: results cannot be tied to a version" in text
+    assert "NOTE: agent version not observed for any call" in capsys.readouterr().out
+
+
+def test_integral_floats_are_the_same_version_as_the_integer_and_a_padded_string_is_not() -> None:
+    def version(value: Any) -> Any:
+        return retell.parse_call(
+            {**fixture("retell_get_call_doc_derived.json"), "agent_version": value}
+        ).provider_meta[  # type: ignore[index]
+            "agent_version"
+        ]
+
+    assert version(3.0) == version(3) == version("3") == "3"
+    assert version(2.5) == "2.5"
+    assert version("03") == "03"  # an opaque id: never read as a number
+    assert version(0.0) == "0"
+
+
+def test_vapi_uses_the_squad_version_when_the_assistant_version_is_null() -> None:
+    meta = vapi.parse_call(
+        vapi_report(assistantId="asst-1", assistantVersion=None, squadId="squad-1", squadVersion=5)
+    ).provider_meta
+    assert meta is not None
+    assert (meta["agent_id"], meta["agent_version"], meta["version_source"]) == (
+        "squad-1",
+        "5",
+        "vapi:squadVersion",
+    )
+
+
+def test_vapi_keeps_the_assistant_version_when_both_have_one() -> None:
+    meta = vapi.parse_call(
+        vapi_report(assistantId="asst-1", assistantVersion=2, squadId="squad-1", squadVersion=5)
+    ).provider_meta
+    assert meta is not None and meta["agent_id"] == "asst-1" and meta["agent_version"] == "2"
+
+
+def test_an_unknown_group_lists_every_cause_with_its_count(tmp_path: Path) -> None:
+    fake = unknown("fake leg: a scripted stand-in for an agent, so there is no provider record")
+    lost = unknown(
+        "no trace was read for this call (it did not connect, or gave no call reference)"
+    )
+    out = run_directory(tmp_path, ["passed"] * 5, extra=tagged([fake, fake, fake, lost, lost]))
+    summary = summarise(out)
+    assert len(summary.versions) == 1  # one unknown group, as before
+    text = render(summary)
+    assert (
+        "fake leg: a scripted stand-in for an agent, so there is no provider record [3 call(s)]"
+        in text
+    )
+    assert "no trace was read for this call" in text and "[2 call(s)]" in text
+    (tally,) = summary.versions.values()
+    assert [(r["calls"]) for r in tally.to_json()["unknown_reasons"]] == [3, 2]

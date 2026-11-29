@@ -19,7 +19,9 @@ The block (``provider_meta`` on the run record)::
      "version_unknown_reason": str | None,
      "versions_seen": [...]}          # only when the trace named more than one
 
-Versions are kept as strings, so ``3`` and ``"3"`` are one version.
+Versions are kept as strings, so ``3``, ``3.0`` and ``"3"`` are one version. A string is
+an opaque id and is only stripped of surrounding space: ``"03"`` is a different version
+from ``"3"``, never coerced to a number.
 
 Field names are from the providers' reference pages as read on 28 November 2026
 (see each reader's module note). Only the Retell and Vapi fixtures are doc-derived;
@@ -40,6 +42,9 @@ def _text(value: Any) -> str | None:
         return None
     if isinstance(value, dict | list):
         return None
+    if isinstance(value, float) and value.is_integer():
+        # 3.0 is version 3. A string is an opaque id and stays as given: "03" is not "3".
+        return str(int(value))
     text = str(value).strip()
     return text or None
 
@@ -175,10 +180,11 @@ def from_vapi(payload: dict[str, Any]) -> dict[str, Any]:
                 return holder[key]
         return None
 
-    for kind in ("assistant", "squad"):
+    named = [k for k in ("assistant", "squad") if _text(find(f"{k}Id")) is not None]
+    # A call that names both is read from whichever has a version; the assistant first.
+    named.sort(key=lambda k: _text(find(f"{k}Version")) is None)
+    for kind in named[:1]:
         agent = find(f"{kind}Id")
-        if _text(agent) is None:
-            continue
         version = find(f"{kind}Version")
         return make(
             "vapi",
@@ -210,8 +216,8 @@ def is_known(meta: dict[str, Any] | None) -> bool:
     return bool(meta) and meta.get("agent_version") is not None  # type: ignore[union-attr]
 
 
-def label(meta: dict[str, Any] | None) -> str:
-    """One line for a group: what it is, or why nothing is known."""
+def label(meta: dict[str, Any] | None, reason: str | None = None) -> str:
+    """One line for a group: what it is, or why nothing is known (``reason`` overrides)."""
     meta = meta or {}
     where = "/".join(
         part for part in (str(meta.get("provider") or ""), str(meta.get("agent_id") or "")) if part
@@ -219,7 +225,7 @@ def label(meta: dict[str, Any] | None) -> str:
     if is_known(meta):
         branch = f", branch {meta['branch_id']}" if meta.get("branch_id") else ""
         return f"{where or 'agent'} version {meta['agent_version']}{branch}"
-    reason = meta.get("version_unknown_reason") or "not recorded for this run"
+    reason = reason or meta.get("version_unknown_reason") or "not recorded for this run"
     return f"{where + ' ' if where else ''}version UNKNOWN ({reason})"
 
 

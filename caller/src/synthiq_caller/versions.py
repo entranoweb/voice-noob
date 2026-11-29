@@ -33,6 +33,10 @@ Key = tuple[str, str, str, str]
 OLD_RUN = "not recorded for this run (it was stored before versions were read from the trace)"
 
 
+MAX_REASONS = 8
+OTHER_REASONS = "other reasons (more than the label lists)"
+
+
 class MixedVersions(ValueError):
     """Graded calls that reached more than one agent version (or an unknown one beside one)."""
 
@@ -45,7 +49,10 @@ class VersionTally:
     failed: int = 0
     # Placed and neither passed nor failed (void, ungraded, ungradeable).
     other: int = 0
-    reasons: list[str] = field(default_factory=list)
+    # Every distinct reason a call in an unknown group gives, with how many calls gave it.
+    # The group is one (unknown is one version-less group however it came about), but its
+    # label says which causes are in it.
+    reasons: dict[str, int] = field(default_factory=dict)
 
     @property
     def graded(self) -> int:
@@ -56,7 +63,10 @@ class VersionTally:
         return is_known(self.meta)
 
     def label(self) -> str:
-        return label(self.meta)
+        if self.known or len(self.reasons) < 2:
+            return label(self.meta, next(iter(self.reasons), None))
+        causes = "; ".join(f"{r} [{n} call(s)]" for r, n in self.reasons.items())
+        return label(self.meta, causes)
 
     def add(self, outcome: str, meta: dict[str, Any]) -> None:
         self.runs += 1
@@ -67,8 +77,15 @@ class VersionTally:
         else:
             self.other += 1
         reason = meta.get("version_unknown_reason")
-        if reason and reason not in self.reasons and len(self.reasons) < 3:
-            self.reasons.append(str(reason))
+        if reason:
+            self.note_reason(str(reason), 1)
+
+    def note_reason(self, reason: str, count: int) -> None:
+        # Bounded: a reason that carries a provider's error text must not grow the label
+        # without limit, so past the cap the rest are counted together.
+        if reason not in self.reasons and len(self.reasons) >= MAX_REASONS:
+            reason = OTHER_REASONS
+        self.reasons[reason] = self.reasons.get(reason, 0) + count
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -82,7 +99,12 @@ class VersionTally:
                     "version_source",
                 )
             },
-            "version_unknown_reason": None if self.known else (self.reasons or [OLD_RUN])[0],
+            "version_unknown_reason": None
+            if self.known
+            else (next(iter(self.reasons), None) or OLD_RUN),
+            "unknown_reasons": []
+            if self.known
+            else [{"reason": r, "calls": n} for r, n in self.reasons.items()],
             "label": self.label(),
             "calls": self.runs,
             "passed": self.passed,
@@ -116,9 +138,8 @@ def merge(into: dict[Key, VersionTally], other: dict[Key, VersionTally]) -> None
         total.passed += one.passed
         total.failed += one.failed
         total.other += one.other
-        for reason in one.reasons:
-            if reason not in total.reasons and len(total.reasons) < 3:
-                total.reasons.append(reason)
+        for reason, count in one.reasons.items():
+            total.note_reason(reason, count)
 
 
 def graded_groups(versions: dict[Key, VersionTally]) -> list[VersionTally]:
@@ -205,3 +226,12 @@ def label_lines(labels: list[str], versions: dict[Key, VersionTally]) -> list[st
             + ". The observed version is the one that counts."
         )
     return out
+
+
+NOT_OBSERVED = "agent version not observed for any call: results cannot be tied to a version"
+
+
+def none_observed(versions: dict[Key, VersionTally]) -> bool:
+    """Graded calls exist and not one of their groups has a known version."""
+    groups = graded_groups(versions)
+    return bool(groups) and not any(g.known for g in groups)

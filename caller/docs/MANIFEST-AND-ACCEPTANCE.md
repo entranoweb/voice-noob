@@ -111,3 +111,18 @@ version is met). Runs stored before this block existed read as one unknown group
 are not refused. `compare` shows both sides' versions and flags a mixed batch.
 The operator's `--target-version` is shown as a label, and the report says when it
 disagrees with the observed version.
+
+### Details settled in review
+
+- Versions are strings. `3`, `3.0` and `"3"` are one version; `2.5` stays `"2.5"`. A string is an
+  opaque id and is only stripped of surrounding space: `"03"` is a different version from `"3"`.
+- A Vapi call that names both an assistant and a squad is read from whichever has a version
+  (the assistant first); an assistant with a null version beside a squad with one reads the
+  squad (`vapi:squadVersion`).
+- Unknown is one group however it came about. Its label lists every distinct cause with the
+  number of calls that gave it (at most eight, then "other reasons"), and the scorecard JSON
+  carries them as `unknown_reasons`. It is not split by cause, because splitting would make
+  a batch of fake-leg and no-trace calls look like two versions and be refused.
+- `gate` and `acceptance` print `NOTE: agent version not observed for any call: results cannot
+  be tied to a version` when graded calls exist and none has a known version; the acceptance
+  page carries the same statement. The exit code is unchanged.
