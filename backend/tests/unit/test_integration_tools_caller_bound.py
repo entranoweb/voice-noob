@@ -619,3 +619,72 @@ class TestCheckedIdIsTheSentId:
             r.url.params["customer_id"] for r in wire.requests if "customer_id" in r.url.params
         ]
         assert asked == ["11"]
+
+
+class TestCalendlyInviteePages:
+    """The invitee list of one event is paged; a partial list must never pass as whole."""
+
+    @staticmethod
+    def _handler(
+        pages: dict[str | None, list[dict[str, Any]]],
+        order: list[str | None],
+        failing_page: str | None = None,
+    ) -> Callable[[httpx.Request], httpx.Response]:
+        def handler(request: httpx.Request) -> httpx.Response:
+            parts = request.url.path.strip("/").split("/")
+            if len(parts) == 3 and parts[2] == "invitees":
+                token = request.url.params.get("page_token")
+                if failing_page is not None and token == failing_page:
+                    return _json({}, 500)
+                body: dict[str, Any] = {"collection": pages[token]}
+                idx = order.index(token)
+                if idx + 1 < len(order):
+                    body["pagination"] = {"next_page_token": order[idx + 1]}
+                return _json(body)
+            return _cal_handler(request)
+
+        return handler
+
+    async def test_caller_on_page_two_is_found(self) -> None:
+        pages = {None: [_invitee(OTHER)], "p2": [_invitee(CALLER)]}
+        wire = Wire(self._handler(pages, [None, "p2"]))
+        result = await _cal(wire).get_event("ev_mine", call_context=CTX)
+
+        assert result["success"] is True
+        first = next(r for r in wire.requests if r.url.path.endswith("/invitees"))
+        assert first.url.params.get("count") == "100"
+
+    async def test_other_active_invitee_on_page_two_blocks_cancel(self) -> None:
+        pages = {None: [_invitee(CALLER)], "p2": [_invitee(OTHER)]}
+        wire = Wire(self._handler(pages, [None, "p2"]))
+        result = await _cal(wire).cancel_event("ev_mine", call_context=CTX)
+
+        assert result["success"] is False
+        assert "other people" in result["error"]
+        assert wire.writes == []
+
+    async def test_failed_page_two_is_could_not_check_and_nothing_is_written(self) -> None:
+        pages = {None: [_invitee(CALLER)], "p2": [_invitee(OTHER)]}
+        wire = Wire(self._handler(pages, [None, "p2"], failing_page="p2"))
+        result = await _cal(wire).cancel_event("ev_mine", call_context=CTX)
+
+        assert result["success"] is False
+        assert "couldn't check" in result["error"]
+        assert wire.writes == []
+
+    async def test_endless_pages_hit_the_cap_and_are_could_not_check(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            parts = request.url.path.strip("/").split("/")
+            if len(parts) == 3 and parts[2] == "invitees":
+                return _json(
+                    {"collection": [_invitee(OTHER)], "pagination": {"next_page_token": "again"}}
+                )
+            return _cal_handler(request)
+
+        wire = Wire(handler)
+        result = await _cal(wire).cancel_event("ev_mine", call_context=CTX)
+
+        assert result["success"] is False
+        assert "couldn't check" in result["error"]
+        assert wire.writes == []
+        assert len(wire.requests) < 30

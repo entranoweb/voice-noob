@@ -21,6 +21,7 @@ EVENT_NOT_FOUND = "Event not found"
 # Hitting the cap with more pages left is a failure to check, never an empty list.
 LIST_SCAN_LIMIT = 200
 LIST_PAGE_SIZE = 100
+INVITEE_PAGE_LIMIT = 10
 CHECK_FAILED_TEXT = "I couldn't check your bookings right now. Please try again in a moment."
 SHARED_EVENT_TEXT = (
     "That booking has other people on it, so I can't cancel it for you here. "
@@ -457,16 +458,34 @@ class CalendlyTools:
             return tool_failure(e, "scheduling system")
 
     async def _invitees(self, safe_event_uuid: str) -> list[dict[str, Any]] | None:
-        """The event's invitees, or None when they could not be read."""
-        response = await self.client.get(f"/scheduled_events/{safe_event_uuid}/invitees")
-        if response.status_code != HTTPStatus.OK:
-            logger.warning(
-                "tool_upstream_non_success",
-                service="scheduling system",
-                status_code=response.status_code,
+        """Every invitee of the event, or None when the list could not be read in full.
+
+        Follows ``pagination.next_page_token`` to the end. A failed page, or more
+        pages than ``INVITEE_PAGE_LIMIT``, gives None: a partial list is never returned.
+        """
+        invitees: list[dict[str, Any]] = []
+        page_token: str | None = None
+        for _ in range(INVITEE_PAGE_LIMIT):
+            params: dict[str, Any] = {"count": LIST_PAGE_SIZE}
+            if page_token:
+                params["page_token"] = page_token
+            response = await self.client.get(
+                f"/scheduled_events/{safe_event_uuid}/invitees", params=params
             )
-            return None
-        return list(response.json().get("collection", []))
+            if response.status_code != HTTPStatus.OK:
+                logger.warning(
+                    "tool_upstream_non_success",
+                    service="scheduling system",
+                    status_code=response.status_code,
+                )
+                return None
+            body = response.json()
+            invitees.extend(body.get("collection", []))
+            page_token = (body.get("pagination") or {}).get("next_page_token")
+            if not page_token:
+                return invitees
+        logger.warning("tool_invitee_page_limit", service="scheduling system")
+        return None
 
     async def _owned_event(
         self, safe_event_uuid: str, caller: str
