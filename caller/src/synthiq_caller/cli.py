@@ -35,10 +35,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from synthiq_caller import completeness, line_guard, manifest
+from synthiq_caller import batchlock, completeness, line_guard, manifest
 from synthiq_caller.batch import (
     ALLOWED,
     BatchResult,
+    Blocked,
     Hooks,
     NameBudget,
     NoHooks,
@@ -208,11 +209,12 @@ def report(
     allow_held_back: bool = False,
 ) -> int:
     require_runs(directory)
-    files = sorted(Path(directory).glob("run-*.json"))
     shape = completeness.check(directory)  # raises Unreadable before anything is printed
     if details:
-        for index, path in enumerate(files, start=1):
-            _print_grade(index, completeness.read_run(path))
+        for index, (_path, payload) in enumerate(
+            completeness.read_runs(directory, need=("grade",)), start=1
+        ):
+            _print_grade(index, payload)
         print()
     summary = summarise(directory)
     print(render(summary, operator_labels(directory)))
@@ -795,6 +797,24 @@ def _load_set(
 
 
 def _batch(args: argparse.Namespace) -> int:
+    if args.resume:
+        if args.out and Path(args.out).resolve() != Path(args.resume).resolve():
+            raise manifest.ResumeRefused(
+                f"--out {args.out} and --resume {args.resume} name different directories; a "
+                "resumed batch goes on in its own directory (leave --out out)"
+            )
+        args.out = args.resume
+    elif not args.out:
+        raise ValueError("batch needs --out DIR for the runs, or --resume DIR to finish a batch")
+    if args.redial_unrecorded and not args.resume:
+        raise ValueError("--redial-unrecorded only means something with --resume DIR")
+    if args.dry_run:
+        return _batch_locked(args)  # places nothing and writes nothing
+    with batchlock.hold(args.out):
+        return _batch_locked(args)
+
+
+def _batch_locked(args: argparse.Namespace) -> int:
     from synthiq_caller.target import exceeds_allowance
 
     target = _target(args)
@@ -858,26 +878,73 @@ def _batch(args: argparse.Namespace) -> int:
             "REHEARSAL: these calls go to a scripted stand-in, not an agent. Every run is "
             "marked as a rehearsal and no gate can be met by one.\n"
         )
+    bank = _bank(args)
+    resumed: manifest.Resume | None = None
+    if args.resume:
+        # Reading the stored batch places nothing, so it runs before the phone leg opens; the
+        # guards below then see only the calls still to place.
+        resumed = manifest.plan_resume(
+            out,
+            manifest.settings_for(args, args.scenarios, scenarios, chains, bank),
+            redial_unrecorded=args.redial_unrecorded,
+        )
     phone = None
     if args.leg == "phone":
-        from synthiq_caller.phone_batch import environment, open_phone_batch
+        from synthiq_caller.phone_batch import (
+            environment,
+            open_phone_batch,
+            refuse_long_scenarios,
+        )
 
+        # The cap counts the calls this run will place: a resume places only what is missing.
         line_guard.check_call_cap(
-            line_guard.planned_calls(scenarios, chains, args.repeats),
+            line_guard.remaining_calls(resumed.remaining, chains)
+            if resumed is not None
+            else line_guard.planned_calls(scenarios, chains, args.repeats),
             args.repeats,
             max_calls=args.max_calls,
             allow_many=args.allow_many_calls,
         )
-        from synthiq_caller.phone_batch import refuse_long_scenarios
-
         refuse_long_scenarios(
             scenarios, chains, line_guard.from_arguments(args, environment(args.env_file))
         )
+        # The same dial guard, allow-list and settings as a first run: resuming is not a way
+        # round any of them. The line lock and gap are taken by the leg for each call placed.
         phone = open_phone_batch(args, environment(args.env_file), out)
-    bank = _bank(args)
-    batch_id = manifest.open_for(args, out, args.scenarios, scenarios, chains, bank)
-
     result = BatchResult(out=str(out), rehearsal=rehearsal)
+    if resumed is not None:
+        manifest.reopen_batch(out, resumed, argv=list(args.argv_raw), stored=resumed.ran)
+        batch_id = resumed.entry_id
+        result.ran, result.chains = resumed.ran, resumed.chains
+        print(
+            f"RESUMING batch {batch_id}: {resumed.ran + resumed.chains} stored call(s) stay as "
+            f"they are; {len(resumed.remaining)} to place."
+        )
+        names = {file: s.name for file, s in scenarios} | {file: c.name for file, c in chains}
+        for unit in resumed.unrecorded:
+            result.blocked.append(
+                Blocked(
+                    str(unit["file"]),
+                    names.get(str(unit["file"]), ""),
+                    int(unit["repeat"]),
+                    "placed, outcome not recorded: the call was started but the process stopped "
+                    "before its result was stored, so it may have rung; not checked and not "
+                    "dialled again (--redial-unrecorded dials it again)",
+                )
+            )
+        if resumed.unrecorded:
+            print(
+                f"{len(resumed.unrecorded)} call(s) were placed but their outcome was never "
+                "recorded. They are NOT dialled again and are counted as not run; pass "
+                "--redial-unrecorded to dial them again."
+            )
+        if resumed.redialled:
+            print(
+                f"--redial-unrecorded: {len(resumed.redialled)} slot(s) that may already have "
+                "rung are dialled again."
+            )
+    else:
+        batch_id = manifest.open_for(args, out, args.scenarios, scenarios, chains, bank)
     status = "interrupted"
 
     async def go() -> BatchResult:
@@ -911,6 +978,7 @@ def _batch(args: argparse.Namespace) -> int:
                 batch_id=batch_id,
                 result=result,
                 write_tools=(target or {}).get("write_tools") or None,
+                skip=resumed.skip if resumed is not None else (),
             )
             status = "finished"
             return result
@@ -945,7 +1013,8 @@ def _batch(args: argparse.Namespace) -> int:
         print(
             f"\nINTERRUPTED: {result.ran} call(s) placed, {len(result.blocked)} held back, "
             f"of {planned} planned. This directory is marked incomplete: a gate, an acceptance "
-            "report or a comparison over it will say so."
+            "report or a comparison over it will say so. "
+            f"Finish it with: batch --resume {out}"
         )
         return 143 if stopped_by else 130
     finally:
@@ -1213,7 +1282,23 @@ def _main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="place calls for scenarios that state no expectations; they can only be ungraded",
     )
-    bat.add_argument("--out", required=True)
+    bat.add_argument("--out", default="", help="where the runs go (or --resume DIR)")
+    bat.add_argument(
+        "--resume",
+        default="",
+        metavar="DIR",
+        help="finish an interrupted batch in DIR: place only the calls it has no run for. Refused "
+        "(exit 2) if the scenarios or settings are not the ones it began with, or if a chain "
+        "was cut off half-way. Every stored call stays as it is. A call that was started but "
+        "left no run (the process stopped in flight) may already have rung: it is NOT dialled "
+        "again, and is counted as not run (see --redial-unrecorded)",
+    )
+    bat.add_argument(
+        "--redial-unrecorded",
+        action="store_true",
+        help="with --resume: also dial again the calls that were started but left no run. "
+        "They may already have rung, so a real line can ring twice for one planned call",
+    )
     bat.add_argument("--env-file", default=None)
     add_region_argument(bat)
     bat.add_argument("--no-trace", action="store_true")

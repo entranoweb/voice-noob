@@ -175,12 +175,14 @@ def test_a_failure_part_way_is_recorded_as_incomplete_and_exits_non_zero(
     locked = world["bank"] / "locked"
     write_wav(locked / "a1.wav")  # a second copy of the clip, where nothing can be deleted
     locked.chmod(0o555)
-    (world["results"] / "run-001.json").chmod(0o444)
+    world["results"].chmod(
+        0o555
+    )  # a run is replaced by rename, so the directory is what must refuse
     try:
         code = cli.main(forget_args(world, "a1"))
     finally:
         locked.chmod(0o755)
-        (world["results"] / "run-001.json").chmod(0o644)
+        world["results"].chmod(0o755)
     out = capsys.readouterr().out
     assert code == 1 and "INCOMPLETE" in out
     # the work that could be done was done

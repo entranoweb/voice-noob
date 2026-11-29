@@ -230,6 +230,12 @@ def planned_calls(scenarios: Sequence[Any], chains: Sequence[Any], repeats: int)
     return repeats * per_round
 
 
+def remaining_calls(units: Sequence[Mapping[str, Any]], chains: Sequence[Any]) -> int:
+    """The calls a resumed batch will place: one per run unit, one per step of each chain unit."""
+    steps = {file: len(chain.calls) for file, chain in chains}
+    return sum(steps.get(u.get("file"), 1) if u.get("kind") == "chain" else 1 for u in units)
+
+
 def check_call_cap(planned: int, repeats: int, *, max_calls: int, allow_many: bool) -> None:
     """Refuse a batch of more calls to a real line than the defaults, unless overridden.
 

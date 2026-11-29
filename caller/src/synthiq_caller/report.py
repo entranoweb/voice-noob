@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from synthiq_caller.completeness import Completeness, read_object, read_run
+from synthiq_caller.completeness import Completeness, read_object, read_runs
 from synthiq_caller.grading import NOT_REACHED, RIG_CONNECT_FAILED, UNSCRIPTED
 from synthiq_caller.mutation_watch import describe as describe_writes
 from synthiq_caller.mutation_watch import tally as tally_writes
@@ -289,8 +289,7 @@ def summarise(directory: str | Path, only: Key | None = None) -> Summary:
     root = Path(directory)
     summary = Summary()
     stored: list[dict[str, Any]] = []
-    for path in sorted(root.glob("run-*.json")):
-        payload = read_run(path)
+    for path, payload in read_runs(root, need=("grade",)):
         if only is not None and key_of(payload) != only:
             continue
         stored.append(payload)
@@ -407,8 +406,7 @@ def summarise(directory: str | Path, only: Key | None = None) -> Summary:
         if payload.get("clips_removed"):
             summary.removed_clip_calls += 1
     summary.writes = tally_writes(stored)
-    for path in sorted(root.glob("chain-*.json")) if only is None else []:
-        chain = read_object(path)
+    for path, chain in read_runs(root, "chain-*.json") if only is None else []:
         chain_tally = summary.chains.setdefault(chain["chain"], [0, 0, 0])
         if chain["outcome"] == "passed":
             chain_tally[0] += 1
