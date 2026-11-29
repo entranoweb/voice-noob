@@ -183,12 +183,16 @@ class TestStructlogAndTelephonyUrls:
     def test_structlog_rendered_json_line(self) -> None:
         url, token = _stream_url()
         stream = io.StringIO()
-        structlog.configure(
-            processors=[redact_event_dict, structlog.processors.JSONRenderer()],
-            logger_factory=structlog.PrintLoggerFactory(stream),
-            cache_logger_on_first_use=False,
-        )
-        structlog.get_logger().info("stream_url_built", url=url)
+        saved = structlog.get_config()  # global: restore it, other tests read it
+        try:
+            structlog.configure(
+                processors=[redact_event_dict, structlog.processors.JSONRenderer()],
+                logger_factory=structlog.PrintLoggerFactory(stream),
+                cache_logger_on_first_use=False,
+            )
+            structlog.get_logger().info("stream_url_built", url=url)
+        finally:
+            structlog.configure(**saved)
         assert token not in stream.getvalue()
 
 
