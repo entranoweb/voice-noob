@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
-import structlog.testing
+import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -232,13 +232,23 @@ class TestCampaignUpdateFailureIsNotSilent:
             raise RuntimeError(message)
 
         monkeypatch.setattr("app.api.telephony.update_campaign_contact_from_call", _boom)
-        with structlog.testing.capture_logs() as logs:
-            async with open_call.call() as call:
-                await call.media()
-                await call.stop()
-                await _carrier_closed(call, deadline_s=2.0)
-                await _closed_within(_session(), 2.0)
-            await asyncio.sleep(0.2)
+        # The module's logger may already be bound and cached by an earlier test
+        # (capture_logs cannot see those), so give it one that records.
+        logs: list[dict[str, Any]] = []
+
+        def _record(_logger: Any, method: str, event_dict: Any) -> Any:
+            logs.append({**event_dict, "log_level": method})
+            raise structlog.DropEvent
+
+        monkeypatch.setattr(
+            "app.api.telephony.logger", structlog.wrap_logger(None, processors=[_record])
+        )
+        async with open_call.call() as call:
+            await call.media()
+            await call.stop()
+            await _carrier_closed(call, deadline_s=2.0)
+            await _closed_within(_session(), 2.0)
+        await asyncio.sleep(0.2)
 
         record = await open_call.record()
         assert record.status == CallStatus.COMPLETED.value
