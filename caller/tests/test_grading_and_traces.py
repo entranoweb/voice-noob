@@ -193,8 +193,15 @@ def test_a_correct_trace_passes_and_a_missing_trace_is_ungraded() -> None:
                 ok=True,
             )
         ],
+        # The scenario's "book is not called" check holds only on a trace read to its end
+        # of a call in which the agent was heard (PC12).
+        final=True,
+        agent_lines=["What is your full name?"],
     )
     assert grade(SCENARIO, record_with("5th July, 1987."), good).outcome == "passed"
+    unread = Trace(call_ref="c", tool_calls=good.tool_calls)
+    not_final = grade(SCENARIO, record_with("5th July, 1987."), unread)
+    assert not_final.outcome == "ungraded" and "not final" in not_final.reason
     ungraded = grade(SCENARIO, record_with("5th July, 1987."), None)
     assert ungraded.outcome == "ungraded"
     assert [row.verdict for row in ungraded.fields] == ["no trace", "no trace"]
