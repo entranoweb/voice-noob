@@ -136,7 +136,7 @@ def provider_error_fields(event: Any, openai_session_id: str | None = None) -> d
 
 def _handshake_request_id(headers: Any) -> str | None:
     """OpenAI's ``x-request-id`` from handshake response headers, if present."""
-    with contextlib.suppress(AttributeError, TypeError):
+    with contextlib.suppress(Exception):  # diagnostics only
         value = headers.get("x-request-id")
         if value:
             return str(value)[:100]
@@ -150,8 +150,11 @@ def _connection_request_id(connection: Any) -> str | None:
     ``response`` the handshake response (a private SDK attribute, so every step
     tolerates its absence).
     """
-    response = getattr(getattr(connection, "_connection", None), "response", None)
-    return _handshake_request_id(getattr(response, "headers", None))
+    try:
+        response = getattr(getattr(connection, "_connection", None), "response", None)
+        return _handshake_request_id(getattr(response, "headers", None))
+    except Exception:  # diagnostics only: a private attribute must never break a connect
+        return None
 
 
 def _failed_handshake_request_id(exc: BaseException) -> str | None:
@@ -477,13 +480,12 @@ class GPTRealtimeSession:
 
         connect_started = time.monotonic()
         try:
-            self.connection = await self._open_connection_with_retry(model)
-            # Total time, retries and backoff included.
-            record_realtime_connect(
-                provider=self._openai_provider,
-                tier=self.agent_config.get("pricing_tier"),
-                seconds=time.monotonic() - connect_started,
-            )
+            try:
+                self.connection = await self._open_connection_with_retry(model)
+            except BaseException:
+                self._observe_connect(connect_started, ok=False)
+                raise
+            self._observe_connect(connect_started, ok=True)
             self.openai_request_id = _connection_request_id(self.connection)
             if self.openai_request_id:
                 self.logger = self.logger.bind(openai_request_id=self.openai_request_id)
@@ -504,6 +506,15 @@ class GPTRealtimeSession:
                 with contextlib.suppress(Exception):
                     await connection.close()
             raise
+
+    def _observe_connect(self, started: float, *, ok: bool) -> None:
+        """Total connect time, retries and backoff included, by outcome."""
+        record_realtime_connect(
+            provider=self._openai_provider,
+            tier=self.agent_config.get("pricing_tier"),
+            seconds=time.monotonic() - started,
+            ok=ok,
+        )
 
     async def _open_connection_with_retry(self, model: str) -> Any:
         """Open the Realtime websocket, retrying a refused handshake briefly.

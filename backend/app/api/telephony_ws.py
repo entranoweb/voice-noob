@@ -1064,6 +1064,9 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         log = log.bind(call_id=row_key)
     clock = _CallClock()
     clock.start()  # the start frame has been read: that is when the call began
+    # Same instant, on the clock the first-audio histogram reads. Taken here,
+    # before the model connects, so a slow or retried connect is in the number.
+    stream_started_at = time.monotonic()
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
@@ -1142,6 +1145,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
             ) as realtime_session:
                 # Handle Twilio media stream and capture call_sid
                 call_sid, termination = await _handle_twilio_stream(
+                    stream_started_at=stream_started_at,
                     websocket=websocket,
                     realtime_session=realtime_session,
                     log=log,
@@ -1246,6 +1250,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
     enable_transcript: bool = False,
     on_call_start: Any | None = None,
     initial_start: dict[str, Any] | None = None,
+    stream_started_at: float | None = None,
 ) -> tuple[str, TerminationReason]:
     """Handle Twilio Media Stream messages.
 
@@ -1265,7 +1270,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
     stream_sid = ""
     call_sid = ""
     should_end_call = False  # Flag to signal call should end
-    state = _BridgeState()
+    state = _BridgeState(stream_started_at=stream_started_at)
     already_read: list[dict[str, Any]] = [initial_start] if initial_start else []
 
     async def twilio_to_realtime() -> None:
@@ -1585,6 +1590,10 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     call_control_id: str = ""
     call_start_time: float = time.time()
     clock = _CallClock()  # started by the stream's start frame
+    # The earliest the carrier is known to be there: the socket is accepted.
+    # Taken before the agent loads and the model connects, so a slow or retried
+    # connect is part of time to first audio (the start frame follows at once).
+    stream_started_at = time.monotonic()
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
@@ -1676,6 +1685,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
             ) as realtime_session:
                 # Handle Telnyx media stream and capture call_control_id
                 call_control_id, termination = await _handle_telnyx_stream(
+                    stream_started_at=stream_started_at,
                     websocket=websocket,
                     realtime_session=realtime_session,
                     log=log,
@@ -1786,6 +1796,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
     on_call_start: Any | None = None,
     recorder: AudioTurnRecorder | None = None,
     clock: _CallClock | None = None,
+    stream_started_at: float | None = None,
 ) -> tuple[str, TerminationReason]:
     """Handle Telnyx Media Stream messages.
 
@@ -1805,7 +1816,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
     stream_id = ""
     call_control_id = ""
     should_end_call = False  # Flag to signal call should end
-    state = _BridgeState()
+    state = _BridgeState(stream_started_at=stream_started_at)
 
     async def telnyx_to_realtime() -> None:
         """Forward audio from Telnyx to GPT Realtime."""

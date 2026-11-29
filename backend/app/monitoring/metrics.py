@@ -77,7 +77,7 @@ CALLS_DURATION = Histogram(
 REALTIME_CONNECT_SECONDS = Histogram(
     "synthiq_realtime_connect_seconds",
     "Time to open the OpenAI Realtime connection, retries and backoff included",
-    ["provider", "tier"],
+    ["provider", "tier", "outcome"],
     buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 20),
     registry=REGISTRY,
 )
@@ -193,22 +193,27 @@ def _provider_label(provider: object) -> str:
     return provider if isinstance(provider, str) and provider in _KNOWN_PROVIDERS else "other"
 
 
-def record_realtime_connect(provider: object, tier: object, seconds: float) -> None:
+def record_realtime_connect(
+    provider: object, tier: object, seconds: float, *, ok: bool = True
+) -> None:
     """Observe how long opening the Realtime connection took, retries included.
 
-    Only connections that opened are observed; a refusal is counted by
-    ``record_fatal_provider_error``.
+    ``outcome`` is ``ok`` or ``failed``: a call that gave up after 20 s of
+    retries is the slow case this exists to show. A refusal is also counted by
+    code in ``record_fatal_provider_error``.
     """
     if not settings.ENABLE_PROMETHEUS_METRICS:
         return
 
     REALTIME_CONNECT_SECONDS.labels(
-        provider=_provider_label(provider), tier=_tier_label(tier)
+        provider=_provider_label(provider),
+        tier=_tier_label(tier),
+        outcome="ok" if ok else "failed",
     ).observe(seconds)
 
 
 def record_first_audio(carrier: object, tier: object, seconds: float) -> None:
-    """Observe stream start to first assistant audio sent to the carrier."""
+    """Observe carrier stream start (before the model connects) to first audio sent."""
     if not settings.ENABLE_PROMETHEUS_METRICS:
         return
 

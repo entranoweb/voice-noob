@@ -260,7 +260,7 @@ class TestHistograms:
     ) -> None:
         monkeypatch.setattr("app.services.gpt_realtime._CONNECT_BACKOFF_BASE_S", 0.05)
         refused = InvalidStatus(Response(503, "x", Headers(), b""))
-        labels = {"provider": "openai", "tier": "premium"}
+        labels = {"provider": "openai", "tier": "premium", "outcome": "ok"}
         count = "synthiq_realtime_connect_seconds_count"
         total = "synthiq_realtime_connect_seconds_sum"
         before = (_sample(count, labels), _sample(total, labels))
@@ -300,3 +300,105 @@ class TestHistograms:
         assert websocket.send_text.await_count == 2
         assert _sample(count, labels) == before[0] + 1
         assert 0.03 <= _sample(total, labels) - before[1] < 5
+
+
+class _Headers:
+    """Headers that record which names were asked for."""
+
+    def __init__(self, values: dict[str, str]) -> None:
+        self.values = values
+        self.asked: list[str] = []
+
+    def get(self, name: str, default: Any = None) -> Any:
+        self.asked.append(name)
+        return self.values.get(name, default)
+
+    def __iter__(self) -> Any:
+        raise AssertionError("headers must not be enumerated")
+
+    def items(self) -> Any:
+        raise AssertionError("headers must not be enumerated")
+
+
+class _RaisingConnection:
+    @property
+    def _connection(self) -> Any:
+        raise RuntimeError("sdk changed")
+
+
+class TestRequestIdIsBestEffort:
+    @pytest.mark.asyncio
+    async def test_only_x_request_id_is_read_from_the_headers(self) -> None:
+        headers = _Headers(
+            {"x-request-id": "req_1", "authorization": "Bearer sk-secret", "set-cookie": "s=1"}
+        )
+        connection = SimpleNamespace(
+            _connection=SimpleNamespace(response=SimpleNamespace(headers=headers))
+        )
+        session = _connectable([connection], connection)
+
+        with capture_logs() as logs:
+            await session._connect_realtime_api()
+
+        assert headers.asked == ["x-request-id"]
+        assert "sk-secret" not in json.dumps(logs, default=str)
+
+    @pytest.mark.asyncio
+    async def test_a_connection_without_the_private_attribute_still_connects(self) -> None:
+        connection = object()
+        session = _connectable([connection], connection)
+
+        with capture_logs() as logs:
+            await session._connect_realtime_api()
+
+        assert session.connection is connection
+        assert session.openai_request_id is None
+        assert "openai_request_id" not in _record(logs, "realtime_connection_established")
+
+    @pytest.mark.asyncio
+    async def test_a_connection_whose_attribute_raises_still_connects_silently(self) -> None:
+        connection = _RaisingConnection()
+        session = _connectable([connection], connection)
+
+        with capture_logs() as logs:
+            await session._connect_realtime_api()
+
+        assert session.connection is connection
+        assert session.openai_request_id is None
+        assert not [r for r in logs if r["log_level"] in ("warning", "error")]
+
+
+class TestConnectOutcome:
+    @pytest.mark.asyncio
+    async def test_a_connect_that_gave_up_is_observed_as_failed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "REALTIME_CONNECT_RETRY_BUDGET_S", 0.3)
+        monkeypatch.setattr("app.services.gpt_realtime._CONNECT_BACKOFF_BASE_S", 0.05)
+        refused = InvalidStatus(Response(503, "x", Headers(), b""))
+        failed = {"provider": "openai", "tier": "premium", "outcome": "failed"}
+        ok = {**failed, "outcome": "ok"}
+        count = "synthiq_realtime_connect_seconds_count"
+        total = "synthiq_realtime_connect_seconds_sum"
+        before = (_sample(count, failed), _sample(total, failed), _sample(count, ok))
+
+        with pytest.raises(RealtimeConnectError):
+            await _connectable([refused], object())._connect_realtime_api()
+
+        assert _sample(count, failed) == before[0] + 1
+        assert _sample(total, failed) - before[1] >= 0.2  # the retries are inside it
+        assert _sample(count, ok) == before[2]
+
+
+class TestLabelFallback:
+    def test_an_unknown_provider_or_tier_is_labelled_other(self) -> None:
+        connect = {"provider": "other", "tier": "other", "outcome": "ok"}
+        audio = {"provider": "other", "tier": "other"}
+        c0 = _sample("synthiq_realtime_connect_seconds_count", connect)
+        a0 = _sample("synthiq_realtime_first_audio_seconds_count", audio)
+
+        metrics.record_realtime_connect("customer-supplied-9", {"x": 1}, 0.1)
+        metrics.record_first_audio("sip-42", "enterprise-77", 0.1)
+
+        assert _sample("synthiq_realtime_connect_seconds_count", connect) == c0 + 1
+        assert _sample("synthiq_realtime_first_audio_seconds_count", audio) == a0 + 1
