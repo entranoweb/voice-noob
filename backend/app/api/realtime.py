@@ -8,7 +8,6 @@ from http import HTTPStatus
 from typing import Any
 
 import httpx
-import jwt
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
@@ -30,6 +29,12 @@ from app.core.limits import (
 from app.core.log_redaction import redact_arguments
 from app.core.ownership import get_owned_agent, owned_agent_workspace_id, parse_uuid
 from app.core.safe_errors import provider_refusal, public_error
+from app.core.ws_ticket import (
+    TICKET_TTL_SECONDS,
+    TicketStoreUnavailableError,
+    mint_ws_ticket,
+    redeem_ws_ticket,
+)
 from app.db.session import get_db
 from app.models.agent import Agent
 from app.models.user import User
@@ -144,21 +149,16 @@ REALTIME_SOCKET_UNAUTHENTICATED = 4401
 REALTIME_SOCKET_FORBIDDEN = 4403
 
 
-async def _user_from_socket_token(token: str | None, db: AsyncSession) -> User | None:
-    """The signed-in user a socket's access token belongs to, or None.
+async def _user_from_socket_ticket(ticket: str | None, db: AsyncSession) -> User | None:
+    """The signed-in user a socket's single-use ticket was minted for, or None.
 
-    The same check `get_current_user` makes for HTTP requests: a token this
-    application signed, not expired, naming a user that still exists and is
-    active.
+    The ticket is consumed whether or not the user turns out to be usable. The
+    user must still exist and be active, as `get_current_user` requires for HTTP
+    requests. An access token (JWT) is not accepted here, in any parameter: it
+    would end up in access logs.
     """
-    if not token:
-        return None
-    try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        user_id = int(payload.get("sub") or 0)
-    except (jwt.PyJWTError, TypeError, ValueError):
-        return None
-    if not user_id:
+    user_id = await redeem_ws_ticket(ticket)
+    if user_id is None:
         return None
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
@@ -200,10 +200,12 @@ async def realtime_websocket(  # noqa: PLR0911, PLR0915
     # This socket is for a signed-in dashboard user talking to their own agent.
     # It used to accept anyone: an agent id and a workspace id were enough to
     # open a model session on the owner's key with the agent's tools. A browser
-    # cannot set an Authorization header on a websocket, so the user's access
-    # token travels as the `token` query parameter and is checked, along with
-    # ownership of the agent, before the connection is accepted.
-    user = await _user_from_socket_token(websocket.query_params.get("token"), db)
+    # cannot set an Authorization header on a websocket, so the client first
+    # POSTs /api/v1/realtime/ticket (normal header) and presents the single-use
+    # ticket it gets as the `ticket` query parameter. It is checked, along with
+    # ownership of the agent, before the connection is accepted. The access
+    # token itself never goes in the URL.
+    user = await _user_from_socket_ticket(websocket.query_params.get("ticket"), db)
     if user is None:
         client_logger.warning("realtime_socket_rejected", reason="unauthenticated")
         await websocket.close(code=REALTIME_SOCKET_UNAUTHENTICATED)
@@ -618,6 +620,24 @@ async def create_webrtc_session(
         raise HTTPException(
             status_code=500, detail=public_error(e, "Failed to connect to the voice provider")
         ) from e
+
+
+@webrtc_router.post("/ticket")
+@limiter.limit(REALTIME_TOKEN_LIMIT)
+async def create_socket_ticket(request: Request, current_user: CurrentUser) -> dict[str, Any]:
+    """A single-use ticket for opening ``/ws/realtime/{agent_id}``.
+
+    Send the normal ``Authorization`` header; pass the result as ``?ticket=`` on
+    the socket within ``expires_in`` seconds. It works once.
+    """
+    del request  # the limiter reads it
+    try:
+        ticket = await mint_ws_ticket(current_user.id)
+    except TicketStoreUnavailableError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail="Realtime is unavailable"
+        ) from exc
+    return {"ticket": ticket, "expires_in": TICKET_TTL_SECONDS}
 
 
 @webrtc_router.get("/token/{agent_id}")

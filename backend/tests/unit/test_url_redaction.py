@@ -97,7 +97,7 @@ class TestAccessLogs:
             logger.removeFilter(f)
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
-        self.addCleanup = (logger, handler)  # noqa: B010
+        self.addCleanup = (logger, handler)
         return stream
 
     def teardown_method(self) -> None:
@@ -173,7 +173,8 @@ class TestStructlogAndTelephonyUrls:
 
     def test_the_telnyx_stream_token_is_masked_in_the_url_the_webhook_builds(self) -> None:
         url, token = _stream_url()
-        assert token and token in url
+        assert token
+        assert token in url
         assert token not in redact_query_secrets(url)
         out = redact_event_dict(None, "info", {"event": "answering", "stream_url": url})
         assert token not in str(out)

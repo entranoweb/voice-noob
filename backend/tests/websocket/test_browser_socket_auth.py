@@ -23,6 +23,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Self
 
+import fakeredis
 import jwt
 import pytest
 import pytest_asyncio
@@ -31,7 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api import embed, realtime
-from app.core import stream_token_use
+from app.core import stream_token_use, ws_ticket
 from app.core.config import settings
 from app.core.embed_session import (
     DIRECT,
@@ -160,6 +161,12 @@ async def env(test_engine: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(embed, "GPTRealtimeSession", _FakeRealtimeSession)
     _FakeRealtimeSession.opened = 0
     _FakeRealtimeSession.configs = []
+    store = fakeredis.FakeAsyncRedis(decode_responses=True)
+
+    async def _fake_store() -> Any:
+        return store
+
+    monkeypatch.setattr(ws_ticket, "_store", _fake_store)
 
     async def override_get_db() -> Any:
         async with session_maker() as session:
@@ -173,6 +180,7 @@ async def env(test_engine: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
             "agent": agent,
             "workspace": workspace,
             "sessions": session_maker,
+            "store": store,
         }
     finally:
         app.dependency_overrides.clear()
@@ -182,15 +190,21 @@ def _dashboard_path(env: dict[str, Any]) -> str:
     return f"/ws/realtime/{env['agent'].id}"
 
 
-def _dashboard_query(env: dict[str, Any], token: str | None) -> str:
+def _dashboard_query(env: dict[str, Any], ticket: str | None, param: str = "ticket") -> str:
     query = f"workspace_id={env['workspace'].id}"
-    return f"{query}&token={token}" if token else query
+    return f"{query}&{param}={ticket}" if ticket else query
+
+
+async def _ticket(user_id: int) -> str:
+    return await ws_ticket.mint_ws_ticket(user_id)
 
 
 class TestDashboardSocket:
-    async def _refused(self, env: dict[str, Any], token: str | None, code: int) -> None:
+    async def _refused(
+        self, env: dict[str, Any], ticket: str | None, code: int, param: str = "ticket"
+    ) -> None:
         async with ASGIWebSocketClient(
-            app, _dashboard_path(env), query_string=_dashboard_query(env, token)
+            app, _dashboard_path(env), query_string=_dashboard_query(env, ticket, param)
         ) as ws:
             assert not ws.accepted, "an unauthorised socket was accepted"
             assert ws.close_code == code
@@ -204,24 +218,80 @@ class TestDashboardSocket:
         await self._refused(env, None, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
 
     @pytest.mark.asyncio
-    async def test_an_expired_login_is_refused(self, env: dict[str, Any]) -> None:
-        stale = _access_token(env["owner"].id, expires_in=-60)
-        await self._refused(env, stale, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
+    async def test_an_unknown_ticket_is_refused(self, env: dict[str, Any]) -> None:
+        await self._refused(env, "wst_never-minted", realtime.REALTIME_SOCKET_UNAUTHENTICATED)
 
     @pytest.mark.asyncio
-    async def test_a_token_signed_with_another_key_is_refused(self, env: dict[str, Any]) -> None:
-        forged = jwt.encode(
-            {"sub": str(env["owner"].id), "exp": datetime.now(UTC) + timedelta(minutes=5)},
-            "not-this-deployments-key",
-            algorithm=settings.ALGORITHM,
+    @pytest.mark.parametrize("param", ["token", "ticket", "access_token"])
+    async def test_an_access_token_is_not_accepted_in_the_url(
+        self, env: dict[str, Any], param: str
+    ) -> None:
+        """The leak this closes: a valid dashboard JWT in the query string used to
+        open the socket. Valid and unexpired, it must now be refused everywhere."""
+        await self._refused(
+            env, _access_token(env["owner"].id), realtime.REALTIME_SOCKET_UNAUTHENTICATED, param
         )
-        await self._refused(env, forged, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
+
+    @pytest.mark.asyncio
+    async def test_a_ticket_works_once(self, env: dict[str, Any]) -> None:
+        ticket = await _ticket(env["owner"].id)
+        async with ASGIWebSocketClient(
+            app, _dashboard_path(env), query_string=_dashboard_query(env, ticket)
+        ) as ws:
+            assert ws.accepted
+        assert _FakeRealtimeSession.opened == 1
+        _FakeRealtimeSession.opened = 0  # _refused asserts no new session was opened
+        await self._refused(env, ticket, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
+
+    @pytest.mark.asyncio
+    async def test_a_refused_attempt_still_spends_the_ticket(self, env: dict[str, Any]) -> None:
+        ticket = await _ticket(env["other"].id)
+        await self._refused(env, ticket, realtime.REALTIME_SOCKET_FORBIDDEN)
+        assert await ws_ticket.redeem_ws_ticket(ticket) is None
+
+    @pytest.mark.asyncio
+    async def test_a_ticket_lives_thirty_seconds_and_is_stored_hashed(
+        self, env: dict[str, Any]
+    ) -> None:
+        ticket = await _ticket(env["owner"].id)
+        keys = [k async for k in env["store"].scan_iter("*")]
+        assert len(keys) == 1
+        assert ticket not in keys[0]
+        assert 0 < await env["store"].ttl(keys[0]) <= ws_ticket.TICKET_TTL_SECONDS == 30
+
+    @pytest.mark.asyncio
+    async def test_an_expired_ticket_is_refused(self, env: dict[str, Any]) -> None:
+        ticket = await _ticket(env["owner"].id)
+        await env["store"].flushall()  # what the TTL does at 30 s
+        await self._refused(env, ticket, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_account_cannot_use_a_ticket(self, env: dict[str, Any]) -> None:
+        ticket = await _ticket(env["owner"].id)
+        async with env["sessions"]() as session:
+            owner = await session.get(User, env["owner"].id)
+            assert owner is not None
+            owner.is_active = False
+            await session.commit()
+        await self._refused(env, ticket, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
+
+    @pytest.mark.asyncio
+    async def test_with_the_store_down_nothing_is_admitted(
+        self, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ticket = await _ticket(env["owner"].id)
+
+        async def _down() -> Any:
+            raise ConnectionError("redis is down")
+
+        monkeypatch.setattr(ws_ticket, "_store", _down)
+        await self._refused(env, ticket, realtime.REALTIME_SOCKET_UNAUTHENTICATED)
 
     @pytest.mark.asyncio
     async def test_another_signed_in_user_cannot_reach_this_agent(
         self, env: dict[str, Any]
     ) -> None:
-        await self._refused(env, _access_token(env["other"].id), realtime.REALTIME_SOCKET_FORBIDDEN)
+        await self._refused(env, await _ticket(env["other"].id), realtime.REALTIME_SOCKET_FORBIDDEN)
 
     @pytest.mark.asyncio
     async def test_the_owner_is_admitted(self, env: dict[str, Any]) -> None:
@@ -229,7 +299,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=_dashboard_query(env, _access_token(env["owner"].id)),
+            query_string=_dashboard_query(env, await _ticket(env["owner"].id)),
         ) as ws:
             assert ws.accepted
             ready = await ws.receive_json()
@@ -248,7 +318,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=_dashboard_query(env, _access_token(env["owner"].id)),
+            query_string=_dashboard_query(env, await _ticket(env["owner"].id)),
         ) as ws:
             assert ws.accepted
             await ws.receive_json()
@@ -271,7 +341,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=f"workspace_id={foreign.id}&token={_access_token(env['owner'].id)}",
+            query_string=f"workspace_id={foreign.id}&ticket={await _ticket(env['owner'].id)}",
         ) as ws:
             first = await ws.receive_json() if ws.accepted else None
             assert first is None or first["type"] == "error"
@@ -300,7 +370,7 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=_dashboard_query(env, _access_token(env["owner"].id)),
+            query_string=_dashboard_query(env, await _ticket(env["owner"].id)),
         ) as ws:
             first = await ws.receive_json() if ws.accepted else None
             assert first is not None
@@ -310,13 +380,64 @@ class TestDashboardSocket:
         async with ASGIWebSocketClient(
             app,
             _dashboard_path(env),
-            query_string=f"workspace_id={second.id}&token={_access_token(env['owner'].id)}",
+            query_string=f"workspace_id={second.id}&ticket={await _ticket(env['owner'].id)}",
         ) as ws:
             assert ws.accepted
             ready = await ws.receive_json()
             assert ready is not None
             assert ready["type"] == "session.ready"
         assert _FakeRealtimeSession.opened == 1
+
+
+class TestTicketEndpoint:
+    @pytest.mark.asyncio
+    async def test_it_needs_the_normal_login(self, env: dict[str, Any]) -> None:
+        async with _client() as client:
+            none = await client.post("/api/v1/realtime/ticket")
+            bad = await client.post(
+                "/api/v1/realtime/ticket", headers={"Authorization": "Bearer nonsense"}
+            )
+        assert none.status_code in (401, 403)
+        assert bad.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_a_login_gets_a_ticket_that_opens_the_socket_once(
+        self, env: dict[str, Any]
+    ) -> None:
+        jwt_value = _access_token(env["owner"].id)
+        async with _client() as client:
+            response = await client.post(
+                "/api/v1/realtime/ticket", headers={"Authorization": f"Bearer {jwt_value}"}
+            )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["expires_in"] == 30
+        assert body["ticket"] != jwt_value
+        assert jwt_value not in response.text
+        async with ASGIWebSocketClient(
+            app, _dashboard_path(env), query_string=_dashboard_query(env, body["ticket"])
+        ) as ws:
+            assert ws.accepted
+            ready = await ws.receive_json()
+            assert ready is not None
+            assert ready["type"] == "session.ready"
+        assert _FakeRealtimeSession.opened == 1
+
+    @pytest.mark.asyncio
+    async def test_with_the_store_down_it_says_so_instead_of_returning_a_dead_ticket(
+        self, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _down() -> Any:
+            raise ConnectionError("redis is down")
+
+        monkeypatch.setattr(ws_ticket, "_store", _down)
+        async with _client() as client:
+            response = await client.post(
+                "/api/v1/realtime/ticket",
+                headers={"Authorization": f"Bearer {_access_token(env['owner'].id)}"},
+            )
+        assert response.status_code == 503
+        assert "ticket" not in response.json()
 
 
 def _client() -> AsyncClient:
