@@ -507,7 +507,12 @@ class GPTRealtimeSession:
         # the tool is done instead of when the call is.
         async with self._db_scope() as db:
             registry = self.tool_registry.with_db(db)
-            result = await registry.execute_tool(tool_name, arguments)
+            try:
+                result = await registry.execute_tool(tool_name, arguments)
+            finally:
+                # The bound registry builds its integration clients lazily and
+                # is discarded with this call: close what it opened.
+                await registry.close()
 
         return result
 

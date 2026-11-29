@@ -80,9 +80,12 @@ class _FakeRealtimeSession:
 
     opened: ClassVar[int] = 0
     configs: ClassVar[list[dict[str, Any]]] = []
+    # "model_open" here and "db_close" from a patched AsyncSession.close, in order.
+    events: ClassVar[list[str]] = []
 
     def __init__(self, **kwargs: Any) -> None:
         type(self).opened += 1
+        type(self).events.append("model_open")
         type(self).configs.append(kwargs.get("agent_config", {}))
         self.connection = _Connection()
 
@@ -167,6 +170,7 @@ async def env(test_engine: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         return store
 
     monkeypatch.setattr(ws_ticket, "_store", _fake_store)
+    _FakeRealtimeSession.events = []
 
     async def override_get_db() -> Any:
         async with session_maker() as session:
@@ -318,6 +322,29 @@ class TestDashboardSocket:
             assert ready is not None
             assert ready["type"] == "session.ready"
         assert _FakeRealtimeSession.opened == 1
+
+    @pytest.mark.asyncio
+    async def test_the_request_connection_is_released_before_the_model_session_opens(
+        self, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The conversation lasts minutes; the admission session must not span it."""
+        real_close = AsyncSession.close
+
+        async def _close(self: AsyncSession) -> None:
+            _FakeRealtimeSession.events.append("db_close")
+            await real_close(self)
+
+        monkeypatch.setattr(AsyncSession, "close", _close)
+        async with ASGIWebSocketClient(
+            app,
+            _dashboard_path(env),
+            query_string=_dashboard_query(env, await _ticket(env, env["owner"].id)),
+        ) as ws:
+            assert (await ws.receive_json() or {}).get("type") == "session.ready"
+
+        events = _FakeRealtimeSession.events
+        assert "db_close" in events
+        assert events.index("db_close") < events.index("model_open")
 
     @pytest.mark.asyncio
     async def test_the_session_is_told_the_agents_tier(self, env: dict[str, Any]) -> None:

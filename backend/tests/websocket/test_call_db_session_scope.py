@@ -294,3 +294,37 @@ class TestToolCallsUseTheirOwnSession:
             assert result == {"success": True}
 
         assert len({id(db) for db in ran_on}) == 3, "each tool call gets its own session"
+
+    @pytest.mark.asyncio
+    async def test_tool_calls_leave_no_integration_client_open(
+        self,
+        one_connection_pool: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Each call's registry builds its integration clients lazily; none may outlive it."""
+        from app.services.gpt_realtime import GPTRealtimeSession
+        from app.services.tools.registry import ToolRegistry
+
+        session = GPTRealtimeSession(
+            None,
+            1,
+            {"enabled_tools": ["crm"], "enabled_tool_ids": {"crm": ["search_customer"]}},
+            db_scope=one_connection_pool,
+        )
+        creds = {"gohighlevel": {"access_token": "t", "location_id": "loc"}}
+        session.tool_registry = ToolRegistry(None, 1, integrations=creds)  # type: ignore[arg-type]
+        opened: list[Any] = []
+
+        async def _execute(self: ToolRegistry, _name: str, _args: dict[str, Any]) -> dict[str, Any]:
+            tools = self._get_ghl_tools()
+            assert tools is not None
+            opened.append(await tools._get_client())
+            return {"success": True}
+
+        monkeypatch.setattr(ToolRegistry, "execute_tool", _execute)
+
+        for _ in range(3):
+            await session.handle_tool_call({"name": "search_customer", "arguments": {}})
+
+        assert len(opened) == 3
+        assert all(client.is_closed for client in opened)
