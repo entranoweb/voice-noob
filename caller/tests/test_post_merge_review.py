@@ -452,7 +452,7 @@ async def test_a_request_the_caller_cannot_answer_is_recorded_as_unanswered(bank
     leg = FakeLeg([AgentLine("Please tell me your shoe size.", patience_s=0.8)])
     done = await Director(scenario(), leg, bank, turn_settings=FAST).run()
     assert done.unanswered and "shoe size" in done.unanswered[0]
-    assert grade(scenario(), done, None).outcome == "void"
+    assert grade(scenario(), done, None).outcome == "unscripted"
 
 
 # --- G4. answering only what was asked ------------------------------------------------------
@@ -560,11 +560,12 @@ def test_a_time_window_across_midnight_is_not_an_empty_window() -> None:
 # --- G7. a scenario with no line to hang up on ----------------------------------------------
 
 
-def test_a_call_the_rig_went_silent_on_is_void_even_with_no_hangup_line() -> None:
+def test_a_call_the_rig_went_silent_on_is_unscripted_even_with_no_hangup_line() -> None:
     open_ended = scenario(hangup_after=None, expect={"tools": [{"name": "book"}]})
     silent = record("agent ended the call", unanswered=["What is your shoe size?"])
     result = grade(open_ended, silent, trace(CHECK))  # the booking never happened
-    assert (result.outcome, result.fault) == ("void", "rig")
+    assert (result.outcome, result.fault) == ("unscripted", "scenario")
+    assert result.unscripted == ["What is your shoe size?"]
     # With nothing unanswered the same call is the agent's failure.
     assert grade(open_ended, record("agent ended the call"), trace(CHECK)).fault == "agent"
 

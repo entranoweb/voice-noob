@@ -82,6 +82,8 @@ def test_every_class_has_its_own_count_and_both_rates_show_counts(tmp_path: Path
         "void": 1,
         "ungradeable": 1,
         "ungraded": 1,
+        "unscripted": 0,
+        "not_reached": 0,
         "not_run": 1,
     }
     assert card["attempted"] == 6 and card["graded"] == 3

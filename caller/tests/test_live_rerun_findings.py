@@ -55,8 +55,8 @@ def test_a_question_the_caller_could_not_answer_is_the_rigs_even_when_the_agent_
     assert run["graded_then"] == {"outcome": "failed", "fault": "agent"}  # what it was charged
 
     result = regraded("unanswered_then_goodbye")
-    assert (result.outcome, result.fault) == ("void", "rig")
-    assert "for you or someone else" in result.reason
+    assert (result.outcome, result.fault) == ("unscripted", "scenario")
+    assert result.unscripted and "for you or someone else" in result.reason
 
 
 # --- (ii) the system under test was not in the state the scenario needs -----------------------

@@ -193,9 +193,9 @@ async def test_an_unanswered_call_is_a_failed_call_not_a_crashed_batch(
     result = await run_batch([("a.json", scenario())], make, bank, out, turn_settings=FAST)
     assert result.ran == 1 and (out / "batch.json").exists()
     stored = json.loads((out / "run-001.json").read_text(encoding="utf-8"))["grade"]
-    assert (stored["outcome"], stored["fault"]) == ("failed", "unknown")
+    assert (stored["outcome"], stored["fault"]) == ("not_reached", "")
     summary = summarise(out)
-    assert (summary.failed, summary.faults) == (1, {"unknown": 1})
+    assert (summary.failed, summary.not_reached) == (0, 1)
 
 
 def test_a_call_that_died_before_its_end_with_no_trace_is_a_failure() -> None:
@@ -241,7 +241,7 @@ def test_the_headline_shows_graded_and_attempted_and_lists_what_was_left_out(
 # --- 3. the rig's own silence is not the agent's failure -------------------------
 
 
-async def test_a_question_the_scenario_cannot_answer_voids_the_call(bank: ClipBank) -> None:
+async def test_a_question_the_scenario_cannot_answer_is_unscripted(bank: ClipBank) -> None:
     leg = FakeLeg(
         [
             AgentLine("Hi, how can I help you today?", speech_s=0.2),
@@ -251,8 +251,8 @@ async def test_a_question_the_scenario_cannot_answer_voids_the_call(bank: ClipBa
     run = await Director(scenario(), leg, bank, turn_settings=FAST).run()
     assert run.unanswered == ["Could I take your surname first?"]
     result = grade(scenario(), run, trace())
-    assert (result.outcome, result.fault) == ("void", "rig")
-    assert "surname" in result.reason
+    assert (result.outcome, result.fault) == ("unscripted", "scenario")
+    assert "surname" in result.reason and result.unscripted == ["Could I take your surname first?"]
 
 
 async def test_a_fallback_answers_what_no_step_matches(bank: ClipBank) -> None:

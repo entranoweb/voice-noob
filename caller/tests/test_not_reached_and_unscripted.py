@@ -66,6 +66,9 @@ def stored(
             "record": {"scenario": scenario_name, "call_ref": "c", "timeline": [], "said": []},
             "trace": {"call_ref": "c", "tool_calls": [], "step_path": ["S1"], "termination": ""},
             "trace_error": "",
+            "labels_unverified": [],
+            "synthetic_clips": [],
+            "states_expectations": True,
             "grade": grade_,
         },
     )

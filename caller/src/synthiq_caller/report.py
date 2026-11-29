@@ -201,9 +201,12 @@ def fail_under_exit(
             "scripted stand-in, not an agent"
         )
     counted = summary.runs - summary.void - summary.not_reached
-    left_out = ""
-    if summary.void or summary.not_reached:
-        left_out = f" ({summary.void} void, {summary.not_reached} not reached: left out)"
+    gone = [
+        f"{n} {what} left out"
+        for n, what in ((summary.void, "void"), (summary.not_reached, "not reached"))
+        if n
+    ]
+    left_out = f" ({', '.join(gone)})" if gone else ""
     if counted <= 0:
         return 1, (
             f"threshold: no calls to count{left_out}, so {fail_under:g}% cannot be shown "
