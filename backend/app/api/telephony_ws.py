@@ -101,6 +101,13 @@ class _BridgeState:
     tools_in_flight: int = 0
     tools_running: list[str] = field(default_factory=list)
     tools_idle: asyncio.Event = field(default_factory=asyncio.Event)
+    # True once the model has confirmed the session configuration
+    # (``session.updated``). Until then the session still has its defaults,
+    # PCM16 at 24 kHz, and anything said on it reaches a phone line as noise.
+    session_ready: bool = False
+    # The last ``error`` event the provider sent, benign or not, so a session
+    # that never became ready can say what the provider last complained about.
+    last_provider_error: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.tools_idle.set()
@@ -194,7 +201,7 @@ BENIGN_PROVIDER_ERROR_CODES = frozenset(
 )
 
 
-def _provider_error_ends_call(event: Any, log: Any) -> bool:
+def _provider_error_ends_call(event: Any, log: Any, state: _BridgeState | None = None) -> bool:
     """Log an OpenAI Realtime ``error`` event and say whether the call must end.
 
     The payload is ``{"error": {"type", "code", "message", "param"}}``. ``param``
@@ -210,12 +217,36 @@ def _provider_error_ends_call(event: Any, log: Any) -> bool:
         "error_code": code,
         "error_message": getattr(error, "message", None),
     }
+    if state is not None:
+        state.last_provider_error = fields
     if code in BENIGN_PROVIDER_ERROR_CODES:
         log.warning("realtime_provider_error_ignored", **fields)
         record_benign_provider_error(code)
         return False
     log.error("realtime_provider_error", **fields)
     return True
+
+
+def _session_ready_left(state: _BridgeState, started: float, now: float, log: Any) -> float | None:
+    """Seconds left to wait for ``session.updated``; None once it has arrived.
+
+    The greeting waits on that event. If it never comes the session is still on
+    its default audio format, so greeting on it would be noise: at zero this ends
+    the call (PIPELINE_ERROR) instead of leaving the caller in silence until the
+    idle timeout, which a talking caller keeps resetting.
+    """
+    if state.session_ready:
+        return None
+    limit = settings.REALTIME_SESSION_READY_TIMEOUT_S
+    left = started + limit - now
+    if left <= 0:
+        log.error(
+            "realtime_session_not_ready",
+            timeout_s=limit,
+            last_provider_error=state.last_provider_error,
+        )
+        state.end(TerminationReason.PIPELINE_ERROR)
+    return left
 
 
 async def _run_bridge(
@@ -254,6 +285,11 @@ async def _run_bridge(
                 state.end(TerminationReason.MAX_DURATION)
                 log.warning("call_max_duration_reached", max_duration_s=max_s)
                 break
+            ready_left = _session_ready_left(state, started, now, log)
+            if ready_left is not None:
+                if ready_left <= 0:
+                    break
+                timeout = min(timeout, ready_left)
             if idle_s > 0:
                 # While a tool runs the line is quiet on purpose. Look again
                 # after a full idle period; the tool's end restarts the clock.
@@ -1058,12 +1094,13 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                 # This avoids race condition where audio events arrive before listener is ready
                 if event_type == "session.updated" and not greeting_triggered:
                     greeting_triggered = True
+                    state.session_ready = True
                     triggered = await realtime_session.trigger_initial_greeting()
                     if triggered:
                         log.info("initial_greeting_triggered_after_session_update")
 
                 elif event_type == "error":
-                    if _provider_error_ends_call(event, log):
+                    if _provider_error_ends_call(event, log, state):
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
 
@@ -1524,12 +1561,13 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                 # This avoids race condition where audio events arrive before listener is ready
                 if event_type == "session.updated" and not greeting_triggered:
                     greeting_triggered = True
+                    state.session_ready = True
                     triggered = await realtime_session.trigger_initial_greeting()
                     if triggered:
                         log.info("initial_greeting_triggered_after_session_update")
 
                 elif event_type == "error":
-                    if _provider_error_ends_call(event, log):
+                    if _provider_error_ends_call(event, log, state):
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
 

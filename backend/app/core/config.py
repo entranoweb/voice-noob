@@ -431,6 +431,10 @@ class Settings(BaseSettings):
     # Seconds with no conversation (nobody speaking, no agent audio, no tool
     # running) before the bridge ends the call (SILENCE_TIMEOUT). 0 turns it off.
     CALL_IDLE_TIMEOUT_S: float = 120.0
+    # Seconds the bridge waits for the model's ``session.updated`` before it ends
+    # the call (PIPELINE_ERROR). The greeting is held until then; without a limit
+    # a session that never confirms leaves the caller in silence.
+    REALTIME_SESSION_READY_TIMEOUT_S: float = Field(default=5.0, gt=0)
     # When the call ends while a tool is running (a booking write, say), how long
     # the tool may keep running before it is cancelled.
     CALL_TOOL_GRACE_S: float = 10.0
