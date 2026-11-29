@@ -7,6 +7,7 @@ Feature-flagged via ENABLE_PROMETHEUS_METRICS.
 from __future__ import annotations
 
 import hmac
+import os
 import re
 
 import structlog
@@ -18,6 +19,7 @@ from prometheus_client import (
     Gauge,
     Histogram,
     generate_latest,
+    multiprocess,
 )
 
 from app.core.config import settings
@@ -26,6 +28,14 @@ logger = structlog.get_logger()
 
 # Create custom registry to avoid conflicts
 REGISTRY = CollectorRegistry(auto_describe=True)
+
+# Several gunicorn workers each hold their own copy of every metric below. When
+# PROMETHEUS_MULTIPROC_DIR is set (docker-compose.prod.yml does), prometheus_client
+# keeps each process's values in files in that directory and /metrics adds them
+# up (see render_metrics). Only metric types that mode supports may live here:
+# Counter, Histogram, Gauge with an explicit multiprocess_mode. No Info or Enum,
+# no Gauge.set_function, no custom collector registered on REGISTRY.
+MULTIPROC_ENV = "PROMETHEUS_MULTIPROC_DIR"
 
 # Counters
 CALLS_INITIATED = Counter(
@@ -102,6 +112,9 @@ ACTIVE_CALLS = Gauge(
     "synthiq_active_calls_current",
     "Current number of active calls",
     registry=REGISTRY,
+    # Calls in flight across the live workers: sum them. "live" drops a worker's
+    # share when it dies (its calls died with it) instead of counting them forever.
+    multiprocess_mode="livesum",
 )
 
 
@@ -262,6 +275,21 @@ def record_call_failed(agent_id: str, error_type: str) -> None:
     )
 
 
+def render_metrics() -> bytes:
+    """The text exposition for /metrics.
+
+    With PROMETHEUS_MULTIPROC_DIR set, a fresh registry reads every worker's
+    files and sums them. A new registry per scrape is what the client documents:
+    the collector must not be added to the registry the metrics live in, or
+    they would be exported twice. Without it, this process's REGISTRY.
+    """
+    if not os.environ.get(MULTIPROC_ENV):
+        return generate_latest(REGISTRY)
+    registry = CollectorRegistry()
+    multiprocess.MultiProcessCollector(registry)  # type: ignore[no-untyped-call]
+    return generate_latest(registry)
+
+
 def metrics_request_allowed(authorization: str | None) -> bool:
     """Whether a request may read the metrics.
 
@@ -300,7 +328,7 @@ def get_metrics_router() -> APIRouter:
             return Response(status_code=404)
 
         return Response(
-            content=generate_latest(REGISTRY),
+            content=render_metrics(),
             media_type=CONTENT_TYPE_LATEST,
         )
 

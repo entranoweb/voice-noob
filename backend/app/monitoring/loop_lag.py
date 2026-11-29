@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 
 # One gauge per process — exactly the unit (a single event loop) being sized.
 # A bounded window of recent samples is enough for percentiles; no metrics
@@ -77,6 +78,9 @@ def snapshot() -> dict[str, float | int | bool]:
     """Current lag statistics. Never raises; safe to call before ``start()``."""
     ordered = sorted(_samples)
     return {
+        # Each gunicorn worker has its own loop and answers for itself; the pid
+        # says which one this is. Repeat the request to see the others.
+        "pid": os.getpid(),
         "running": _task is not None and not _task.done(),
         "samples": len(ordered),
         "window_seconds": round(_WINDOW * _INTERVAL, 1),
