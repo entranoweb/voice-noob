@@ -45,7 +45,7 @@ def regraded(name: str) -> Any:
 # --- (i) the caller had no answer, the agent gave up and said goodbye -------------------------
 
 
-def test_a_question_the_caller_could_not_answer_is_the_rigs_even_when_the_agent_said_goodbye() -> (
+def test_a_question_the_caller_could_not_answer_is_unscripted_even_when_the_agent_said_goodbye() -> (
     None
 ):
     run = saved("unanswered_then_goodbye")

@@ -369,7 +369,10 @@ def _gate(
     for note in read.warnings:
         print(f"warning: {note}")
     if read.not_enough:
-        print("NOT ENOUGH CALLS: no reached call could be judged, so nothing is claimed (not met).")
+        if read.reached == 0:
+            print(f"NOT ENOUGH CALLS: none of {read.placed} calls were reached (not met).")
+        else:
+            print("NOT ENOUGH CALLS: no reached call was left to judge, so nothing is claimed.")
     print(
         f"held back: {read.held_back} of {shape.planned or read.attempted} planned call(s)"
         + (

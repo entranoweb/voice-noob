@@ -240,8 +240,10 @@ def build(
         "calls": summary.runs,
         "passed": summary.passed,
         "failed": summary.failed,
-        # One key per class: "ungraded" is only the calls with no trace or nothing asked.
-        "ungraded": summary.ungraded,
+        # "ungraded" keeps its old meaning (no verdict: ungraded + void + ungradeable); the split
+        # is in the new keys "ungraded_only" and "classes", which a reader of the old key ignores.
+        "ungraded": summary.ungraded + summary.void + summary.ungradeable,
+        "ungraded_only": summary.ungraded,
         "void": summary.void,
         "ungradeable": summary.ungradeable,
         "unscripted": summary.unscripted,
@@ -282,7 +284,11 @@ def build(
                 "scenario": name,
                 "passed": passed,
                 "graded": total,
-                "ungraded": scenario_classes.get(name, {}).get("ungraded", 0),
+                "ungraded": sum(
+                    scenario_classes.get(name, {}).get(k, 0)
+                    for k in ("ungraded", "void", "ungradeable")
+                ),
+                "ungraded_only": scenario_classes.get(name, {}).get("ungraded", 0),
                 "void": scenario_classes.get(name, {}).get("void", 0),
                 "ungradeable": scenario_classes.get(name, {}).get("ungradeable", 0),
                 "unscripted": scenario_classes.get(name, {}).get(UNSCRIPTED, 0),
@@ -622,7 +628,7 @@ def render_html(card: dict[str, Any]) -> str:
         f'<p class="meta">{card["calls"]} calls attempted: {card["reached"]} reached, '
         f"{card['graded']} graded, {card['passed']} passed. Not reached: {card['not_reached']}. "
         f"Failed {card['failed']}, void {card['void']}, ungradeable {card['ungradeable']}, "
-        f"ungraded {card['ungraded']}, unscripted {card['unscripted']}. Not run: "
+        f"ungraded {card['ungraded_only']}, unscripted {card['unscripted']}. Not run: "
         f"{sum(n['count'] for n in card['not_run'])}.</p>",
     ]
     if card["not_reached"]:
@@ -654,7 +660,7 @@ def render_html(card: dict[str, Any]) -> str:
                     if s["graded"]
                     else _span("muted", "-"),
                     str(s["not_reached"]),
-                    str(s["ungraded"] + s["void"] + s["ungradeable"] + s["unscripted"]),
+                    str(s["ungraded"] + s["unscripted"]),
                     _range(s["passed"], s["graded"], s["interval"]),
                 ]
                 for s in card["scenarios"]

@@ -147,7 +147,6 @@ def build_bundle(
         chain = completeness.read_object(path)
         chains.append({**chain, "file": path.name} if isinstance(chain, dict) else {})
     summary = summarise(root)
-    summary = summarise(root)
     started, ended = _times(runs)
     marker = _marker(root, run_id, started, ended)
     # Calls placed against a scripted stand-in (``batch --leg fake``). Said at the

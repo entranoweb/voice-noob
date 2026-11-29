@@ -1133,11 +1133,18 @@ def outcome_checks(
     ], False
 
 
-def agent_spoke(record: RunRecord, trace: Trace | None) -> bool:
-    """Whether the agent said anything at all: words or speech heard, or words in its own trace."""
+def agent_unheard(record: RunRecord, trace: Trace | None) -> bool:
+    """Positive evidence that nothing of the agent's was there to judge.
+
+    Only a trace that WAS read can show it: it holds no agent line, no tool call and no
+    flow step, and the rig itself heard no agent words or speech. Without a trace we cannot
+    tell a silent agent from one whose trace we could not read, so the answer is no.
+    """
+    if trace is None:
+        return False
     if any(e.get("kind") in ("agent", "agent_speech") for e in record.timeline):
-        return True
-    return bool(trace is not None and trace.agent_lines)
+        return False
+    return not (trace.agent_lines or trace.tool_calls or trace.step_path)
 
 
 def _unscripted(result: Grade, unanswered: list[str]) -> Grade:
@@ -1177,9 +1184,9 @@ def grade(
         result.reason = f"the call never connected: {ended}"
         return result
     unanswered = list(record.unanswered)
-    if not ended.startswith(ENDED_NORMALLY) and not agent_spoke(record, trace):
-        # Connected, and the agent never said a word (no greeting, no line, no tool, no
-        # speech heard). There is nothing of the agent's to judge.
+    if not ended.startswith(ENDED_NORMALLY) and agent_unheard(record, trace):
+        # Connected, and a trace that was read shows nothing of the agent: no line, no tool,
+        # no step, and the rig heard nothing. There is nothing of the agent's to judge.
         result.outcome, result.cause = NOT_REACHED, AGENT_NEVER_SPOKE
         result.reason = "the call connected but the agent never spoke" + (
             f" (ended: {ended})" if ended else " (no ending was recorded)"
@@ -1352,7 +1359,8 @@ def grade(
     agent_wrong = [c for c in wrong if not any(mark in c.what for mark in how_it_ended)]
 
     spoiled = not acceptable or bool(wrong) or bool(unknown)
-    if unanswered and not said_forbidden:
+    result.unscripted = list(unanswered)  # kept on a failed call too: the words are still listed
+    if unanswered and not said_forbidden and not agent_wrong:
         # The caller went silent on a question. However the call then ended, and
         # even when every check held, it is not a pass and not the agent's fault:
         # the scenario has no answer to what the agent asked. A call that held

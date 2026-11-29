@@ -207,6 +207,13 @@ def fail_under_exit(
         if n
     ]
     left_out = f" ({', '.join(gone)})" if gone else ""
+    if summary.runs and summary.not_reached / summary.runs > NOT_REACHED_WARN:
+        # The exit code is not changed by it, but a pass is never silent about it.
+        left_out += (
+            f"; warning: {summary.not_reached} of {summary.runs} calls were not reached "
+            f"({summary.not_reached / summary.runs:.0%}, more than {NOT_REACHED_WARN:.0%}): "
+            "find out why before trusting the rate"
+        )
     if counted <= 0:
         return 1, (
             f"threshold: no calls to count{left_out}, so {fail_under:g}% cannot be shown "
@@ -268,6 +275,10 @@ def summarise(directory: str | Path) -> Summary:
                 tally[0] += 1
             else:
                 summary.failed += 1
+                said = [str(w) for w in graded.get("unscripted") or []]
+                if said:
+                    # Charged to the agent, but the scenario still had no answer to this.
+                    summary.unscripted_calls.append(Unscripted(path.name, name, said))
                 fault = graded.get("fault") or "agent"
                 summary.faults[fault] = summary.faults.get(fault, 0) + 1
                 summary.failures.append(
@@ -413,7 +424,7 @@ class GateReading:
     @property
     def not_enough(self) -> bool:
         """No reached call was judged: nothing can be claimed, whatever the thresholds say."""
-        return self.scenarios == 0
+        return self.scenarios == 0 or self.counted <= 0
 
     @property
     def met(self) -> bool:
@@ -485,10 +496,16 @@ def gate_reading(
         refused.append(
             f"{summary.rehearsals} call(s) are rehearsals against a scripted stand-in, not an agent"
         )
-    if summary.reached == 0 and summary.runs:
-        by_call = by_scenario = (
-            f"not enough calls: none of the {summary.runs} placed call(s) was reached"
-        )
+    if counted <= 0 and summary.runs:
+        # Nothing was left to judge: every call was reached by nobody (not reached) or spoiled
+        # by the rig (void). No count of failures is meaningful, so none is printed.
+        if summary.reached == 0:
+            by_call = by_scenario = f"not enough calls: none of {summary.runs} calls were reached"
+        else:
+            by_call = by_scenario = (
+                f"not enough calls: none of {summary.runs} calls was left to judge "
+                f"({summary.void} void, {summary.not_reached} not reached)"
+            )
         met_calls = met = False
     if summary.not_reached:
         total = summary.not_reached / attempted if attempted else 0.0
@@ -503,7 +520,7 @@ def gate_reading(
                 "calls are not connecting before trusting the rest"
             )
         warnings.append(note)
-    if share > max_unjudged:
+    if share > max_unjudged and counted > 0:
         refused.append(
             f"{share:.0%} of what was attempted was not judged, more than the "
             f"{max_unjudged:.0%} allowed (--max-unjudged); the numbers above describe only "
@@ -585,9 +602,10 @@ def render(summary: Summary) -> str:
         )
         for left in summary.not_reached_calls:
             lines.append(f"  {left.run}  {left.scenario}: {left.reason}")
-    if summary.unscripted:
+    if summary.unscripted_calls:
         lines.append(
-            f"UNSCRIPTED QUESTIONS: {summary.unscripted} call(s). The agent asked something the "
+            f"UNSCRIPTED QUESTIONS: {len(summary.unscripted_calls)} call(s) ({summary.unscripted} "
+            "graded unscripted; the rest failed on a check). The agent asked something the "
             "scenario has no answer to. Not a pass, and re-running will not help: fix the "
             "scenario. The agent's words, per scenario:"
         )

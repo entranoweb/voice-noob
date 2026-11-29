@@ -27,8 +27,9 @@ from synthiq_caller.director import Director
 from synthiq_caller.grading import grade
 from synthiq_caller.jsonio import write_json
 from synthiq_caller.legs.fake import AgentLine, FakeLeg
-from synthiq_caller.report import fail_under_exit, gate_reading, render, summarise
+from synthiq_caller.report import Summary, fail_under_exit, gate_reading, render, summarise
 from synthiq_caller.scorecard import build, render_html
+from synthiq_caller.traces.base import Trace
 from synthiq_caller.upload import build_bundle
 
 WORDS = "Which side do you part your hair on, left or right?"
@@ -101,14 +102,48 @@ def test_a_call_nobody_answered_is_not_reached_with_its_reason_and_no_fault() ->
     assert result.fault == "" and "busy" in result.reason
 
 
-def test_a_call_in_which_the_agent_never_spoke_is_not_reached() -> None:
-    silent = record("caller hung up: time limit", timeline=[])
-    result = grade(scenario(), silent, trace(CHECK))
-    assert (result.outcome, result.cause) == ("not_reached", "agent never spoke")
-    assert "never spoke" in result.reason and "time limit" in result.reason
-    # The same ending after the agent spoke is judged as before.
+ENDINGS = [
+    "agent ended the call",
+    "line dropped: socket closed",
+    "closed: 1006",
+    "caller hung up: time limit",
+]
+
+
+def test_a_call_in_which_a_read_trace_shows_no_agent_is_not_reached() -> None:
+    empty = Trace(call_ref="c1")  # read, and holds no line, no tool call and no step
+    for ended in ENDINGS:
+        result = grade(scenario(), record(ended, timeline=[]), empty)
+        assert (result.outcome, result.cause) == ("not_reached", "agent never spoke"), ended
+        assert result.fault == "" and "never spoke" in result.reason
+    # The same ending after the rig heard the agent is judged as before.
     spoke = record("caller hung up: time limit", timeline=[{"kind": "agent", "text": "Hello"}])
-    assert grade(scenario(), spoke, trace(CHECK)).outcome == "failed"
+    assert grade(scenario(), spoke, empty).outcome == "failed"
+
+
+def test_any_tool_call_or_step_in_the_trace_means_the_agent_was_reached() -> None:
+    # Reviewer repro: no timeline at all, but the agent's own trace shows it working.
+    shown = [
+        Trace(call_ref="c1", tool_calls=[CHECK], step_path=["S1"]),
+        Trace(call_ref="c1", tool_calls=[CHECK]),
+        Trace(call_ref="c1", step_path=["S1"]),
+    ]
+    for ended in ENDINGS:
+        for seen in shown:
+            result = grade(scenario(), record(ended, timeline=[]), seen)
+            assert result.outcome != "not_reached", (ended, seen)
+    result = grade(scenario(), record("agent ended the call", timeline=[]), shown[0])
+    assert result.outcome == "failed"
+
+
+def test_without_a_trace_a_silent_agent_cannot_be_told_from_an_unread_trace() -> None:
+    # No trace and nothing heard by the rig: not evidence the agent did not answer, so the
+    # grading is main's: a call that ended early leaving no trace is a failure, not a gap.
+    for ended in ENDINGS:
+        result = grade(scenario(), record(ended, timeline=[]), None)
+        assert result.outcome != "not_reached", ended
+    early = grade(scenario(), record("agent ended the call", timeline=[]), None)
+    assert (early.outcome, early.fault) == ("failed", "unknown")
 
 
 def test_an_unscripted_question_on_a_call_whose_checks_all_held_is_not_a_pass() -> None:
@@ -191,7 +226,12 @@ def test_an_all_not_reached_batch_is_not_enough_calls_never_met(
     out = batch_of(tmp_path, [("a", "not_reached")] * 61)
     assert cli.main(["gate", str(out), "--max-unjudged", "1"]) == 1
     text = capsys.readouterr().out
-    assert "NOT ENOUGH CALLS" in text and "none of the 61 placed call(s) was reached" in text
+    assert "NOT ENOUGH CALLS: none of 61 calls were reached" in text
+    assert (
+        "NOT met" not in text
+        and "failure" not in text
+        and "not judged" not in text.split("NOT ENOUGH CALLS")[1]
+    )
     found = acceptance.build([out], generated="2026-11-28 09:00 UTC", allow_no_manifest=True)
     assert found["verdict"] == acceptance.NOT_ENOUGH and found["gate"]["met"] is False
     assert found["counts"]["not_reached"] == 61 and found["counts"]["reached"] == 0
@@ -288,3 +328,60 @@ async def test_the_unanswered_words_are_the_agents_own_not_a_placeholder(bank: C
     result = grade(scenario(), done, None)
     assert result.outcome == "unscripted" and result.unscripted == [WORDS]
     assert json.loads(json.dumps(result.to_json()))["unscripted"] == [WORDS]
+
+
+# --- review findings --------------------------------------------------------------------------
+
+
+def test_an_unscripted_question_does_not_hide_a_failed_agent_check() -> None:
+    asked = record(unanswered=[WORDS])
+    wrong = grade(scenario(), asked, trace())  # the tool the scenario expects was never called
+    assert (wrong.outcome, wrong.fault) == ("failed", "agent")
+    assert wrong.unscripted == [WORDS], "the words are still recorded"
+    # Only a call that would otherwise pass becomes unscripted.
+    assert grade(scenario(), asked, trace(CHECK)).outcome == "unscripted"
+
+
+def test_the_words_of_a_failed_call_are_listed_with_the_scenario_to_fix(tmp_path: Path) -> None:
+    out = tmp_path / "d"
+    out.mkdir()
+    stored(out, 1, "a", "failed", words=[WORDS])
+    stored(out, 2, "b", "unscripted", words=["What is your shoe size?"])
+    write_json(out / "batch.json", {"ran": 2, "blocked": []})
+    summary = summarise(out)
+    assert (summary.failed, summary.unscripted) == (1, 1)
+    assert summary.unscripted_words() == {"a": [WORDS], "b": ["What is your shoe size?"]}
+    text = render(summary)
+    assert WORDS in text and "shoe size" in text and "fix the scenario" in text
+    assert build([out])["unscripted_words"]["a"] == [WORDS]
+
+
+def test_a_gate_with_only_void_and_not_reached_calls_claims_no_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = batch_of(tmp_path, [("a", "void"), ("b", "not_reached"), ("b", "not_reached")])
+    assert cli.main(["gate", str(out)]) == 1
+    text = capsys.readouterr().out
+    assert "NOT ENOUGH CALLS" in text and "failure" not in text
+    assert "NOT met: 100% of what was attempted" not in text
+
+
+def test_the_fail_under_path_prints_the_not_reached_warning() -> None:
+    summary = Summary(runs=10, passed=6, not_reached=4)  # 40% not reached
+    code, text = fail_under_exit(summary, 95)
+    assert code == 0, "the exit code is the threshold's alone"
+    assert "warning: 4 of 10 calls were not reached (40%" in text
+    assert "warning" not in fail_under_exit(Summary(runs=10, passed=9, not_reached=1), 95)[1]
+
+
+def test_the_scorecard_keeps_the_old_meaning_of_ungraded_and_adds_the_split(
+    tmp_path: Path,
+) -> None:
+    out = batch_of(tmp_path, [("a", "void"), ("a", "ungradeable"), ("a", "ungraded")] + MIXED)
+    card = build([out])
+    # Old contract: ungraded = ungraded + void + ungradeable, by card and by scenario.
+    assert card["ungraded"] == 5  # void 2 + ungradeable 1 + ungraded 2
+    assert card["ungraded_only"] == 2 and card["classes"]["ungraded"] == 2
+    assert card["unscripted"] == 1 and card["not_reached"] == 2
+    scenario_a = next(row for row in card["scenarios"] if row["scenario"] == "a")
+    assert scenario_a["ungraded"] == 3 and scenario_a["ungraded_only"] == 1
