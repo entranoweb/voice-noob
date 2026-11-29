@@ -103,13 +103,14 @@ async def load_call_context(
 ) -> CallContext | None:
     """Build the context for a call from the row its signed webhook wrote.
 
-    Looked up by the carrier call id AND the agent, as the other per-call
+    Looked up by the carrier, the carrier call id AND the agent, as the other per-call
     lookups in ``telephony_ws`` are, so a stream cannot be given another
     agent's call. None when there is no such row; the caller then runs with no
     context and the tools that need one refuse.
     """
     result = await db.execute(
         select(CallRecord).where(
+            CallRecord.provider == provider,
             CallRecord.provider_call_id == call_id,
             CallRecord.agent_id == agent_id,
         )

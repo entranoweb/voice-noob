@@ -57,6 +57,14 @@ def _send_rejection(
 
     The provider's message can quote the number back, so it is not passed on.
     """
+    if (
+        response.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR
+        and response.status_code != HTTPStatus.SERVICE_UNAVAILABLE
+    ):
+        # The provider failed after taking the request (500, 502, 504); it may have
+        # queued the text. A 503 is the provider saying it did not take it.
+        logger.warning("sms_send_outcome_unknown", provider=provider, status=response.status_code)
+        return _unconfirmed()
     codes = _provider_codes(response)
     if codes & temporary_codes:
         return upstream_failure("text messaging service", 503)
@@ -73,6 +81,35 @@ def _send_rejection(
         response.status_code,
         message="The text message could not be sent.",
     )
+
+
+UNCONFIRMED = "unconfirmed"
+_UNCONFIRMED_MESSAGE = (
+    "I couldn't confirm whether that text message was sent. It may still arrive, so "
+    "I won't send it again."
+)
+
+# The request had left us when these were raised, so the provider may have acted on
+# it. A connect error or pool timeout is not here: nothing was sent.
+_OUTCOME_UNKNOWN = (
+    httpx.ReadTimeout,
+    httpx.ReadError,
+    httpx.WriteTimeout,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+)
+
+
+def _unconfirmed() -> dict[str, Any]:
+    """Not success, and not a clean failure: the send may have happened."""
+    return {"success": False, "error": _UNCONFIRMED_MESSAGE, "error_code": UNCONFIRMED}
+
+
+def _failed_send(exc: Exception) -> dict[str, Any]:
+    """Tool result for an exception raised while sending."""
+    if isinstance(exc, _OUTCOME_UNKNOWN):
+        return _unconfirmed()
+    return tool_failure(exc, "text messaging service")
 
 
 ToolHandler = Callable[..., Awaitable[dict[str, Any]]]
@@ -106,8 +143,11 @@ async def send_to_caller_only(
     Without a context (no carrier call, or a withheld caller ID) nothing is sent.
 
     A call has at most ``SMS_MAX_PER_CALL`` texts. A slot is held while the send
-    is in flight and given back unless the provider accepted the message, so a
-    refused or failed send neither reports success nor uses the allowance.
+    is in flight and given back only when the text certainly was not sent: the
+    provider refused it, or the request never left. When the request was sent
+    and the outcome is unknown (a read timeout, a dropped connection, a 500, 502
+    or 504, a cancelled task) the slot is kept and the result says "not
+    confirmed", so repeated timeouts cannot send more texts than the cap.
     """
     if call_context is None or call_context.caller_number is None:
         return _refusal(_NO_CALLER_MESSAGE, "no_caller_number")
@@ -125,12 +165,10 @@ async def send_to_caller_only(
     if not call_context.reserve_sms(settings.SMS_MAX_PER_CALL):
         return _refusal(_CAP_MESSAGE, "per_call_cap")
 
-    try:
-        result = await send(call_context.caller_number, body)
-    except BaseException:
-        call_context.release_sms()
-        raise
-    if result.get("success") is not True:
+    # No try/except: if this is cancelled or raises mid-send the request may have
+    # gone out, so the slot stays taken.
+    result = await send(call_context.caller_number, body)
+    if result.get("success") is not True and result.get("error_code") != UNCONFIRMED:
         call_context.release_sms()
     return result
 
@@ -248,7 +286,7 @@ class TwilioSMSTools:
 
         except Exception as e:
             log_exception(logger, "twilio_send_sms_error", e)
-            return tool_failure(e, "text messaging service")
+            return _failed_send(e)
 
     async def get_message_status(self, message_sid: str) -> dict[str, Any]:
         """Get the status of a sent message."""
@@ -430,7 +468,7 @@ class TelnyxSMSTools:
 
         except Exception as e:
             log_exception(logger, "telnyx_send_sms_error", e)
-            return tool_failure(e, "text messaging service")
+            return _failed_send(e)
 
     async def get_message_status(self, message_id: str) -> dict[str, Any]:
         """Get the status of a sent message."""
