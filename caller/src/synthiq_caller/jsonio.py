@@ -8,8 +8,11 @@ Run files are UTF-8 text with the characters the agent actually used.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -18,15 +21,80 @@ def to_text(payload: Any) -> str:
     return json.dumps(payload, indent=1, ensure_ascii=False)
 
 
+def _fsync_directory(directory: Path) -> None:
+    """Make a rename in ``directory`` survive a power cut. A platform that cannot open a
+    directory (Windows) skips this: its rename is already journalled."""
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def _umask() -> int:
+    current = os.umask(0)
+    os.umask(current)
+    return current
+
+
+def write_text_atomic(path: Path, text: str, *, replace: bool = True) -> None:
+    """Write ``text`` so that ``path`` is the old file or the whole new one, never part of it.
+
+    The text goes to a temporary file in the same directory (a rename across file systems is
+    not atomic), is flushed to the disk, and is then renamed over ``path``; the directory is
+    flushed last so the rename itself is not lost. Killed at any step, ``path`` still holds
+    what it held before. A killed process can leave its hidden ``.<name>.*.tmp`` behind: no
+    reader looks at one, and it is removed when the write fails in-process.
+
+    With ``replace=False`` the file must not exist yet and is never replaced: it is made
+    visible by a hard link, which fails with ``FileExistsError`` instead of overwriting.
+    """
+    directory = path.parent
+    descriptor, name = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.", suffix=".tmp")
+    temporary = Path(name)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, 0o666 & ~_umask())
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if replace:
+            os.replace(temporary, path)
+        else:
+            _publish_new(temporary, path)
+        _fsync_directory(directory)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    temporary.unlink(missing_ok=True)
+
+
+def _publish_new(temporary: Path, path: Path) -> None:
+    try:
+        os.link(temporary, path)
+    except FileExistsError:
+        raise
+    except OSError:
+        # A file system with no hard links: the check and the rename are two steps there.
+        if path.exists():
+            raise FileExistsError(errno.EEXIST, "file exists", str(path)) from None
+        os.replace(temporary, path)
+
+
 def write_json(path: Path, payload: Any) -> None:
-    """UTF-8, real characters, and the same line endings on every platform."""
-    path.write_text(to_text(payload), encoding="utf-8", newline="\n")
+    """UTF-8, real characters, and the same line endings on every platform. Atomic."""
+    write_text_atomic(path, to_text(payload))
 
 
 def write_new_json(path: Path, payload: Any) -> None:
     """Write a file that must not exist yet. A run already stored is never replaced."""
-    with path.open("x", encoding="utf-8", newline="\n") as handle:
-        handle.write(to_text(payload))
+    write_text_atomic(path, to_text(payload), replace=False)
 
 
 def write_run(path: Path, payload: dict[str, Any]) -> None:

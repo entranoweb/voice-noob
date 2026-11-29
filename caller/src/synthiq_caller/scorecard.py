@@ -33,7 +33,7 @@ from typing import Any
 
 from synthiq_caller.compare import Baseline, compare, make_baseline
 from synthiq_caller.completeness import check as check_completeness
-from synthiq_caller.completeness import combine, read_json, read_run
+from synthiq_caller.completeness import combine, read_json, read_runs
 from synthiq_caller.grading import NOT_REACHED, UNSCRIPTED
 from synthiq_caller.jsonio import write_json
 from synthiq_caller.mutation_watch import describe as describe_writes
@@ -164,8 +164,7 @@ def build(
     unavailable_calls = unverified_calls = 0
     class_reasons: dict[str, dict[str, int]] = {}
     for root in roots:
-        for path in sorted(root.glob("run-*.json")):
-            payload = read_run(path)
+        for path, payload in read_runs(root, need=("grade",)):
             grade = payload["grade"]
             name, key = grade["scenario"], f"{root.name}/{path.name}"
             if _has_unavailable(payload):
