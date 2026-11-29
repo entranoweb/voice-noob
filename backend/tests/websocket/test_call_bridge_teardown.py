@@ -88,6 +88,7 @@ class _LiveSession:
     # driver connection is invalidated and the session refuses to be used until
     # it is rolled back. SQLAlchemy raises PendingRollbackError for it.
     invalidate_db_on_cancel: ClassVar[bool] = False
+    call_context: Any = None
 
     def __init__(self, **kwargs: Any) -> None:
         self.db = kwargs.get("db")
@@ -99,6 +100,9 @@ class _LiveSession:
         self.tool_finished = False
         self.tool_cancelled = False
         type(self).instances.append(self)
+
+    def set_call_context(self, call_context: Any) -> None:
+        self.call_context = call_context
 
     async def __aenter__(self) -> Self:
         return self
@@ -348,6 +352,31 @@ class TestCallerHangsUp:
         assert registry["unregistered"] == [open_call.provider_call_id]
         assert (await open_call.record()).termination_reason == "caller_hangup"
         await _no_bridge_tasks_left()
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestCallContextBinding:
+    @pytest.mark.asyncio
+    async def test_the_session_is_told_who_is_on_the_line_and_nothing_is_logged_as_an_error(
+        self, open_call: Any
+    ) -> None:
+        # The whole call is under capture, not a window inside it: binding the
+        # call context runs a query after the model session opens, so its log
+        # line lands whenever that query returns. A test that captures only
+        # part of the call sees an error from it on a slow runner.
+        with structlog.testing.capture_logs() as logs:
+            async with open_call.call() as call:
+                session = _session()
+                for _ in range(200):
+                    if session.call_context is not None:
+                        break
+                    await asyncio.sleep(0.01)
+                await call.stop()
+                await _closed_within(session, HANG_UP_BUDGET_S)
+
+        assert session.call_context is not None, "the session was never told who is calling"
+        assert session.call_context.call_id == open_call.provider_call_id
+        assert not [e for e in logs if e.get("log_level") == "error"]
 
 
 @pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
