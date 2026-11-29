@@ -90,7 +90,7 @@ Anything that uploads or displays runs must show that mark.
 - A scenario passes only when every call placed for it passed, void calls aside. A call
   that was placed and could not be graded counts against.
 - The gate is refused, whatever the numbers, when more than `--max-unjudged` of what was
-  attempted went unjudged (void, ungraded, ungradeable, not run). The default is 10%.
+  attempted went unjudged (void, ungraded, ungradeable, unscripted, not run). Calls never reached are left out of the count and named, not judged. The default is 10%.
 - A rehearsal never meets a gate.
 
 ## Commands the rig runs
