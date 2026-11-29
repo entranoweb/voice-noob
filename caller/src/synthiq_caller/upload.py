@@ -146,6 +146,8 @@ def build_bundle(
     for path in sorted(root.glob("chain-*.json")):
         chain = completeness.read_object(path)
         chains.append({**chain, "file": path.name} if isinstance(chain, dict) else {})
+    summary = summarise(root)
+    summary = summarise(root)
     started, ended = _times(runs)
     marker = _marker(root, run_id, started, ended)
     # Calls placed against a scripted stand-in (``batch --leg fake``). Said at the
@@ -168,7 +170,12 @@ def build_bundle(
         # This package's own reading of the directory, sent beside the raw files
         # so the server can show it without knowing how it was worked out.
         "summary": {
-            **asdict(summarise(root)),
+            **asdict(summary),
+            # The three counts, whatever the server makes of the rest: not-reached calls are in
+            # "runs" and in neither "graded" nor "passed".
+            "reached": summary.reached,
+            "graded": summary.graded,
+            "unscripted_words": summary.unscripted_words(),
             # Whether what is sent is the whole of what was planned, so that a part of a run
             # is not shown as the whole of it. ``override`` is true when --allow-incomplete
             # sent a directory that was known not to be complete.

@@ -32,7 +32,7 @@ VERSION = 2
 class Baseline:
     created: str
     source: str
-    # name -> [passed, graded]; ungraded and not-run calls are in neither number.
+    # name -> [passed, graded]; ungraded, not-run and not-reached calls are in neither number.
     scenarios: dict[str, list[int]] = field(default_factory=dict)
     chains: dict[str, list[int]] = field(default_factory=dict)
     version: int = VERSION
@@ -41,6 +41,10 @@ class Baseline:
     # {"allowed": True, "count": n} when it was made over calls the rig held back, with
     # --allow-held-back; empty otherwise.
     held_back: dict[str, Any] = field(default_factory=dict)
+    # Calls that never connected, or in which the agent never spoke. They are in no scenario's
+    # numbers above, so this is the only place a baseline says how much of its batch that was.
+    # None: a baseline made before the class existed did not record it (it is not zero).
+    not_reached: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +58,7 @@ def make_baseline(
         held_back={"allowed": True, "count": held_back} if held_back else {},
         created=datetime.now(UTC).isoformat(timespec="seconds"),
         source=source,
+        not_reached=summary.not_reached,
         scenarios={name: [p, t] for name, (p, t) in summary.by_scenario.items()},
         chains={name: [tally[0], tally[1]] for name, tally in summary.chains.items()},
     )
@@ -61,6 +66,10 @@ def make_baseline(
 
 def save_baseline(baseline: Baseline, path: str | Path) -> None:
     write_json(Path(path), baseline.to_json())
+
+
+def _count_or_none(value: Any) -> int | None:
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def load_baseline(path: str | Path) -> Baseline:
@@ -75,6 +84,7 @@ def load_baseline(path: str | Path) -> Baseline:
         source=str(data.get("source", "")),
         completeness=str(data.get("completeness", "")),
         held_back=dict(data.get("held_back") or {}),
+        not_reached=_count_or_none(data.get("not_reached")),
         scenarios={str(k): [int(v[0]), int(v[1])] for k, v in data.get("scenarios", {}).items()},
         chains={str(k): [int(v[0]), int(v[1])] for k, v in data.get("chains", {}).items()},
     )
@@ -155,8 +165,17 @@ def _total(changes: list[Change], side: str) -> tuple[int, int]:
     return (sum(c[0] for c in counts), sum(c[1] for c in counts))
 
 
-def render_comparison(baseline: Baseline, changes: list[Change]) -> str:
+def render_comparison(
+    baseline: Baseline, changes: list[Change], summary: Summary | None = None
+) -> str:
     lines = [f"baseline: {baseline.created}  {baseline.source}".rstrip()]
+    if summary is not None:
+        before = "not recorded" if baseline.not_reached is None else str(baseline.not_reached)
+        lines.append(
+            f"not reached (in no count below): before {before}, now {summary.not_reached} "
+            f"of {summary.runs} attempted; {summary.reached} reached, {summary.graded} graded, "
+            f"{summary.passed} passed"
+        )
     was, now = _total(changes, "before"), _total(changes, "after")
     lines.append(
         f"scenarios in both: before {_rate(was)}, now {_rate(now)}  "

@@ -113,6 +113,10 @@ class Said:
     played: bool = True
 
 
+# Most of an unanswered question kept (the end of it: the question is the last thing said).
+UNANSWERED_CHARS = 600
+
+
 @dataclass
 class RunRecord:
     scenario: str
@@ -121,8 +125,8 @@ class RunRecord:
     duration_s: float = 0.0
     timeline: list[dict[str, Any]] = dc_field(default_factory=list)
     said: list[Said] = dc_field(default_factory=list)
-    # Questions from the agent the caller had nothing to say to. A call that
-    # goes wrong after one of these went wrong because of the test rig.
+    # Questions from the agent the caller had nothing to say to, in the agent's own words.
+    # A call with one of these is graded "unscripted": never a pass, and the scenario's to fix.
     unanswered: list[str] = dc_field(default_factory=list)
     # Times the agent started speaking over the caller's answer. An agent fault,
     # counted here so it shows in the run file and not only in the timeline.
@@ -210,7 +214,7 @@ class Director:
             await self.leg.connect()
         except Exception as refused:  # noqa: BLE001 - an unanswered call is a result, not a crash
             # Refused, engaged, never picked up, over a concurrency limit: the
-            # caller dialled and nobody answered. Recorded as a call that failed.
+            # caller dialled and nobody answered. Graded "not reached", not failed.
             self._note("not_answered", text=repr(refused))
             self.record.ended = f"not answered: {refused!r}"
             with contextlib.suppress(Exception):
@@ -438,8 +442,10 @@ class Director:
                     continue
                 # A question the scenario has no answer for (reworded, or asked
                 # once too often). A person would answer; the caller cannot.
-                self.record.unanswered.append(text[-200:])
-                self._note("unanswered", agent=text[-200:])
+                # The agent's own words, as the rig read them: this is what the report
+                # shows the scenario's author, so it is not cut to a fragment.
+                self.record.unanswered.append(text[-UNANSWERED_CHARS:])
+                self._note("unanswered", agent=text[-UNANSWERED_CHARS:])
                 continue
             for index, step in self._asked_together(text, match):
                 self._uses[index] = self._uses.get(index, 0) + 1
