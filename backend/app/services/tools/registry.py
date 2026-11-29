@@ -4,6 +4,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.call_context import CallContext
 from app.services.tools.calendly_tools import CalendlyTools
 from app.services.tools.call_control_tools import CallControlTools
 from app.services.tools.crm_tools import CRMTools
@@ -41,12 +42,20 @@ class ToolRegistry:
         self.user_id = user_id
         self.integrations = integrations or {}
         self.workspace_id = workspace_id
+        # Who is on the line, set by the server once the carrier call is known
+        # (``set_call_context``). None on a channel with no carrier call, and
+        # the tools bound to the caller refuse without it.
+        self.call_context: CallContext | None = None
         self.crm_tools = CRMTools(db, user_id, workspace_id=workspace_id)
         self._ghl_tools: GoHighLevelTools | None = None
         self._calendly_tools: CalendlyTools | None = None
         self._shopify_tools: ShopifyTools | None = None
         self._twilio_sms_tools: TwilioSMSTools | None = None
         self._telnyx_sms_tools: TelnyxSMSTools | None = None
+
+    def set_call_context(self, call_context: CallContext | None) -> None:
+        """Bind this registry to the verified caller of the current call."""
+        self.call_context = call_context
 
     def _get_ghl_tools(self) -> GoHighLevelTools | None:
         """Get GoHighLevel tools if credentials are available."""
@@ -335,7 +344,9 @@ class ToolRegistry:
                     "success": False,
                     "error": "Twilio SMS integration not configured. Please add your API credentials.",
                 }
-            return await twilio_tools.execute_tool(tool_name, arguments)
+            return await twilio_tools.execute_tool(
+                tool_name, arguments, call_context=self.call_context
+            )
 
         # Telnyx SMS tools
         telnyx_tool_names = {
@@ -350,7 +361,9 @@ class ToolRegistry:
                     "success": False,
                     "error": "Telnyx SMS integration not configured. Please add your API credentials.",
                 }
-            return await telnyx_tools.execute_tool(tool_name, arguments)
+            return await telnyx_tools.execute_tool(
+                tool_name, arguments, call_context=self.call_context
+            )
 
         # Unknown tool
         return {"success": False, "error": f"Unknown tool: {tool_name}"}

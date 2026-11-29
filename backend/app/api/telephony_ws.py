@@ -56,6 +56,7 @@ from app.monitoring.metrics import (
     record_call_failed,
     record_call_initiated,
 )
+from app.services.call_context import load_call_context
 from app.services.call_registry import is_shutting_down, register_call, unregister_call
 from app.services.gpt_realtime import GPTRealtimeSession
 
@@ -849,6 +850,14 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                     log.warning("call_registration_refused", call_sid=sid)
             except Exception:
                 log_exception(log, "call_registration_failed", None, call_sid=sid)
+            await _bind_call_context(
+                realtime_session,
+                db,
+                provider="twilio",
+                call_id=sid,
+                agent_id=agent.id,
+                log=log,
+            )
 
         # Initialize GPT Realtime session
         conversation_over = False
@@ -914,6 +923,29 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
             except Exception:
                 log_exception(log, "call_unregistration_failed", None, call_sid=call_sid)
         log.info("twilio_websocket_closed", stream_sid=stream_sid, call_sid=call_sid)
+
+
+async def _bind_call_context(
+    realtime_session: GPTRealtimeSession,
+    db: AsyncSession,
+    *,
+    provider: str,
+    call_id: str,
+    agent_id: uuid.UUID,
+    log: Any,
+) -> None:
+    """Tell the session's tools who is on the line, from the signed webhook's row.
+
+    Failing to find or read it leaves the session without a context, which the
+    tools bound to the caller treat as "refuse", so an error here costs the call
+    its texts and nothing else.
+    """
+    try:
+        realtime_session.set_call_context(
+            await load_call_context(db, provider=provider, call_id=call_id, agent_id=agent_id)
+        )
+    except Exception:
+        log_exception(log, "call_context_load_failed", None)
 
 
 async def _handle_twilio_stream(  # noqa: PLR0915
@@ -1299,6 +1331,14 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                     log.warning("call_registration_refused", call_control_id=cid)
             except Exception:
                 log_exception(log, "call_registration_failed", None, call_control_id=cid)
+            await _bind_call_context(
+                realtime_session,
+                db,
+                provider="telnyx",
+                call_id=webhook_call_id or cid,
+                agent_id=agent.id,
+                log=log,
+            )
 
         # Initialize GPT Realtime session
         conversation_over = False
