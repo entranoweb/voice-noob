@@ -56,7 +56,7 @@ from synthiq_caller.chain import (
     variables_in,
 )
 from synthiq_caller.clips import ClipBank, ClipExcluded
-from synthiq_caller.completeness import Unreadable, read_json, read_object, read_run, read_runs
+from synthiq_caller.completeness import Unreadable, read_json, read_run, read_runs
 from synthiq_caller.director import Director, RunRecord
 from synthiq_caller.external import ExternalFailed, run_blocking, safe_id
 from synthiq_caller.grading import Grade, grade
@@ -1033,8 +1033,7 @@ def regrade_chains(out: Path, chains: list[tuple[str, Chain]]) -> int:
             payload["grade"] = fresh
             write_run(path, payload)
             changed += 1
-    for path in sorted(out.glob("chain-*.json")):
-        stored = read_object(path)
+    for path, stored in read_runs(out, "chain-*.json"):
         moved = False
         for row in stored["calls"]:
             if row["run"] and (out / row["run"]).exists():

@@ -89,6 +89,23 @@ def read_run(path: Path, need: tuple[str, ...] = ()) -> dict[str, Any]:
     return data
 
 
+def read_chain(path: Path) -> dict[str, Any]:
+    """A stored chain: an object with a name, an outcome and a list of calls that each have one.
+
+    One that parses but has another shape is named here, not met later as a KeyError.
+    """
+    data = read_object(path)
+    for part in ("chain", "outcome"):
+        if not isinstance(data.get(part), str):
+            raise Unreadable(f"{path}: has no '{part}' text (not a stored chain)")
+    calls = data.get("calls")
+    if not isinstance(calls, list) or not all(
+        isinstance(c, dict) and isinstance(c.get("outcome"), str) for c in calls
+    ):
+        raise Unreadable(f"{path}: 'calls' is not a list of calls with an outcome")
+    return data
+
+
 def joined(problems: list[str]) -> Unreadable:
     """One ``Unreadable`` that names every file in ``problems`` with its reason."""
     if len(problems) == 1:
@@ -121,7 +138,9 @@ def read_runs(
     found: list[tuple[Path, dict[str, Any]]] = []
     for path in sorted(root.glob(pattern)):
         try:
-            found.append((path, read_run(path, need)))
+            found.append(
+                (path, read_chain(path) if pattern.startswith("chain") else read_run(path, need))
+            )
         except Unreadable as error:
             problems.append(str(error))
     if problems:

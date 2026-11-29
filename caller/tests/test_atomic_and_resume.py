@@ -686,3 +686,21 @@ def test_resume_refuses_a_changed_allow_list_or_recording_flag(
     arguments[arguments.index("--allowed-numbers") + 1] = f"{TO},+447700900004"
     assert cli.main(arguments) == 2
     assert "phone.allowed_numbers" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "command", [["report", "{d}"], ["gate", "{d}"], ["scorecard", "{d}", "--out", "{o}/card.html"]]
+)
+def test_a_chain_file_of_the_wrong_shape_is_named_not_a_key_error(
+    work: Path, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    out = work / "runs"
+    (out / "chain-abc-1.json").write_text(
+        json.dumps({"chain": "x", "calls": [1]}), encoding="utf-8"
+    )
+    capsys.readouterr()
+    assert cli.main([part.format(d=out, o=work) for part in command]) == 2
+    shown = capsys.readouterr()
+    text = shown.out + shown.err
+    assert "Traceback" not in text and "KeyError" not in text and "TypeError" not in text
+    assert "chain-abc-1.json" in text

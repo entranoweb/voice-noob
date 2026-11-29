@@ -356,8 +356,7 @@ def summarise(directory: str | Path, only: Key | None = None) -> Summary:
         if payload.get("clips_removed"):
             summary.removed_clip_calls += 1
     summary.writes = tally_writes(stored)
-    for path in sorted(root.glob("chain-*.json")) if only is None else []:
-        chain = read_object(path)
+    for path, chain in read_runs(root, "chain-*.json") if only is None else []:
         chain_tally = summary.chains.setdefault(chain["chain"], [0, 0, 0])
         if chain["outcome"] == "passed":
             chain_tally[0] += 1
