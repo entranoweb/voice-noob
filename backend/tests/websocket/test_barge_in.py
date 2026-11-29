@@ -19,6 +19,8 @@ Event shapes: OpenAI ``conversation.item.truncate`` (client event) and
 ``content_index``); Twilio ``clear`` (media stream websocket message).
 """
 
+# ruff: noqa: F811  (fixtures imported from the teardown suite are re-declared as test parameters)
+
 from __future__ import annotations
 
 import asyncio
@@ -28,6 +30,7 @@ from typing import Any
 
 import pytest
 
+from app.api import telephony_ws
 from tests.websocket.test_call_bridge_teardown import (
     CARRIERS,
     _session,
@@ -39,6 +42,28 @@ from tests.websocket.test_call_bridge_teardown import (
 )
 
 MS = 8  # bytes of 8 kHz µ-law per millisecond
+
+
+class _Clock:
+    """The playback clock, moved by the test: the carrier plays at wall-clock speed."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def advance_ms(self, ms: int) -> None:
+        # Let the bridge handle the events already pushed before time moves.
+        await asyncio.sleep(0.05)
+        self.now += ms / 1000
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(telephony_ws, "_playback_now", fake)
+    return fake
 
 
 class _Item:
@@ -68,6 +93,14 @@ def _delta(item_id: str, ms: int, content_index: int = 0) -> None:
     )
 
 
+def _response_done() -> None:
+    _session().connection.push("response.done", response=None)
+
+
+def _media(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [f for f in frames if f.get("event") == "media"]
+
+
 def _speech_started() -> None:
     _session().connection.push("input_audio_buffer.speech_started", item_id="user-1")
 
@@ -85,12 +118,14 @@ class TestBargeIn:
     @pytest.mark.asyncio
     async def test_interrupting_playback_truncates_at_exactly_the_audio_sent(
         self,
-        open_call: Any,  # noqa: F811
+        open_call: Any,
+        clock: _Clock,
     ) -> None:
         async with open_call.call() as call:
             truncates = _watch_truncates()
             _delta("item-a", 100)
             _delta("item-a", 60)
+            await clock.advance_ms(1000)
             _speech_started()
             await _settle()
             frames = await call.ws.drain(deadline_s=0.3)
@@ -105,9 +140,14 @@ class TestBargeIn:
             assert clears[0] == {"event": "clear"}
 
     @pytest.mark.asyncio
-    async def test_speech_with_nothing_playing_truncates_nothing(self, open_call: Any) -> None:  # noqa: F811
+    async def test_speech_with_nothing_playing_truncates_nothing(
+        self,
+        open_call: Any,
+        clock: _Clock,
+    ) -> None:
         async with open_call.call() as call:
             truncates = _watch_truncates()
+            await clock.advance_ms(1000)
             _speech_started()
             await _settle()
             frames = await call.ws.drain(deadline_s=0.3)
@@ -116,11 +156,16 @@ class TestBargeIn:
         assert _clears(frames) == []
 
     @pytest.mark.asyncio
-    async def test_a_new_item_starts_its_count_from_zero(self, open_call: Any) -> None:  # noqa: F811
+    async def test_a_new_item_starts_its_count_from_zero(
+        self,
+        open_call: Any,
+        clock: _Clock,
+    ) -> None:
         async with open_call.call() as call:
             truncates = _watch_truncates()
             _delta("item-a", 200)
             _delta("item-b", 40, content_index=1)
+            await clock.advance_ms(1000)
             _speech_started()
             await _settle()
             await call.ws.drain(deadline_s=0.2)
@@ -128,10 +173,15 @@ class TestBargeIn:
         assert truncates == [{"item_id": "item-b", "content_index": 1, "audio_end_ms": 40}]
 
     @pytest.mark.asyncio
-    async def test_the_same_interruption_is_not_truncated_twice(self, open_call: Any) -> None:  # noqa: F811
+    async def test_the_same_interruption_is_not_truncated_twice(
+        self,
+        open_call: Any,
+        clock: _Clock,
+    ) -> None:
         async with open_call.call() as call:
             truncates = _watch_truncates()
             _delta("item-a", 80)
+            await clock.advance_ms(1000)
             _speech_started()
             _speech_started()
             await _settle()
@@ -140,12 +190,18 @@ class TestBargeIn:
         assert len(truncates) == 1
 
     @pytest.mark.asyncio
-    async def test_a_response_after_an_interruption_counts_afresh(self, open_call: Any) -> None:  # noqa: F811
+    async def test_a_response_after_an_interruption_counts_afresh(
+        self,
+        open_call: Any,
+        clock: _Clock,
+    ) -> None:
         async with open_call.call() as call:
             truncates = _watch_truncates()
             _delta("item-a", 80)
+            await clock.advance_ms(1000)
             _speech_started()
             _delta("item-c", 30)
+            await clock.advance_ms(1000)
             _speech_started()
             await _settle()
             await call.ws.drain(deadline_s=0.2)
@@ -154,3 +210,86 @@ class TestBargeIn:
             ("item-a", 80),
             ("item-c", 30),
         ]
+
+    @pytest.mark.asyncio
+    async def test_the_cut_point_is_what_could_have_played_not_what_was_generated(
+        self,
+        open_call: Any,
+        clock: _Clock,
+    ) -> None:
+        """30 s of audio generated in 3 s; the caller cuts in 5 s after it began."""
+        async with open_call.call() as call:
+            truncates = _watch_truncates()
+            for _ in range(30):
+                _delta("item-a", 1000)
+                await clock.advance_ms(100)
+            await clock.advance_ms(2000)
+            _speech_started()
+            await _settle()
+            await call.ws.drain(deadline_s=0.2)
+
+        assert truncates == [{"item_id": "item-a", "content_index": 0, "audio_end_ms": 5000}]
+
+    @pytest.mark.asyncio
+    async def test_deltas_in_flight_after_the_cut_are_dropped_and_never_truncated(
+        self,
+        open_call: Any,
+        clock: _Clock,
+    ) -> None:
+        async with open_call.call() as call:
+            truncates = _watch_truncates()
+            _delta("item-a", 80)
+            await clock.advance_ms(1000)
+            _speech_started()
+            await _settle()
+            before = await call.ws.drain(deadline_s=0.2)
+            _delta("item-a", 50)
+            _delta("item-a", 50)
+            _response_done()  # the cancelled response closes after its last delta
+            await _settle()
+            late = await call.ws.drain(deadline_s=0.2)
+            await clock.advance_ms(1000)
+            _speech_started()
+            await _settle()
+            after = await call.ws.drain(deadline_s=0.2)
+
+        assert len(_media(before)) == 1
+        assert _media(late) == []
+        assert _clears(after) == []
+        assert [t["audio_end_ms"] for t in truncates] == [80]
+
+    @pytest.mark.asyncio
+    async def test_a_finished_item_that_has_played_out_is_not_an_interruption(
+        self,
+        open_call: Any,
+        clock: _Clock,
+    ) -> None:
+        async with open_call.call() as call:
+            truncates = _watch_truncates()
+            _delta("item-a", 100)
+            _response_done()
+            await clock.advance_ms(5000)
+            _speech_started()
+            await _settle()
+            frames = await call.ws.drain(deadline_s=0.3)
+
+        assert truncates == []
+        assert _clears(frames) == []
+
+    @pytest.mark.asyncio
+    async def test_a_finished_response_still_buffered_at_the_carrier_is_cut(
+        self,
+        open_call: Any,
+        clock: _Clock,
+    ) -> None:
+        async with open_call.call() as call:
+            truncates = _watch_truncates()
+            _delta("item-a", 4000)
+            _response_done()
+            await clock.advance_ms(1500)
+            _speech_started()
+            await _settle()
+            frames = await call.ws.drain(deadline_s=0.3)
+
+        assert truncates == [{"item_id": "item-a", "content_index": 0, "audio_end_ms": 1500}]
+        assert len(_clears(frames)) == 1

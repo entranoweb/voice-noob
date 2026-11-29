@@ -90,45 +90,79 @@ ACTIVITY_EVENTS = frozenset(
 ULAW_BYTES_PER_MS = 8
 
 
+def _playback_now() -> float:
+    """The clock playback is measured on. A function so tests can drive it."""
+    return time.monotonic()
+
+
 @dataclass
 class _Playback:
-    """How much of the assistant item now playing was sent to the carrier.
+    """How much of the assistant item now playing the caller can have heard.
 
-    The model produces audio faster than real time, so at the moment the caller
-    cuts in it has generated (and the bridge has forwarded) more than they heard.
-    ``conversation.item.truncate`` takes the point to cut the item at; this
-    counts bytes forwarded per item so it never names a point past what was sent,
-    which the model rejects. A delta for a different item starts a fresh count.
+    The model produces audio faster than real time, so when the caller cuts in
+    the bridge has forwarded more than they heard (30 s of audio in 3 s, caller
+    cuts in at 5 s). ``conversation.item.truncate`` takes the point to cut the
+    item at, and the carrier plays at wall-clock speed from the first byte, so
+    the cut point is the smaller of what was sent and the time since the item's
+    first byte went out. Never past what was sent: the model rejects that.
+
+    An item that was cut is remembered: deltas of it still in flight when the
+    caller spoke are dropped, not forwarded after the clear or counted afresh.
     """
 
     item_id: str | None = None
     content_index: int = 0
     sent_bytes: int = 0
+    first_sent_at: float = 0.0
+    response_finished: bool = False
+    truncated_items: set[str] = field(default_factory=set)
+
+    def is_cut(self, item_id: str | None) -> bool:
+        return item_id is not None and item_id in self.truncated_items
 
     def sent(self, item_id: str | None, content_index: int, byte_count: int) -> None:
-        if not item_id or byte_count <= 0:
+        if not item_id or byte_count <= 0 or self.is_cut(item_id):
             return
         if item_id != self.item_id or content_index != self.content_index:
             self.item_id, self.content_index, self.sent_bytes = item_id, content_index, 0
+            self.first_sent_at = _playback_now()
+        self.response_finished = False
         self.sent_bytes += byte_count
+
+    def response_done(self) -> None:
+        self.response_finished = True
+
+    def _sent_ms(self) -> int:
+        return self.sent_bytes // ULAW_BYTES_PER_MS
+
+    def _played_ms(self) -> int:
+        return int((_playback_now() - self.first_sent_at) * 1000)
 
     @property
     def active(self) -> bool:
-        return self.item_id is not None and self.sent_bytes > 0
+        """Whether the carrier may still be playing this item's audio.
+
+        Not once the response is done and wall-clock playback has caught up with
+        everything sent: the caller then heard it all and speaking is a normal
+        turn, not an interruption.
+        """
+        if self.item_id is None or self.sent_bytes <= 0:
+            return False
+        return not (self.response_finished and self._played_ms() >= self._sent_ms())
 
     def interrupt(self) -> tuple[str, int, int] | None:
         """(item_id, content_index, audio_end_ms) to truncate at, or None.
 
-        None when nothing of an item was sent. Consumes the playback, so the
-        same interruption (or a second speech-start before more audio) cannot
-        truncate twice.
+        Consumes the playback and remembers the item as cut, so the same
+        interruption cannot truncate twice and its late deltas are dropped.
         """
         if not self.active or self.item_id is None:
             return None
-        audio_end_ms = self.sent_bytes // ULAW_BYTES_PER_MS
-        result = (self.item_id, self.content_index, audio_end_ms)
+        item_id, content_index = self.item_id, self.content_index
+        audio_end_ms = min(self._sent_ms(), self._played_ms())
+        self.truncated_items.add(item_id)
         self.item_id, self.content_index, self.sent_bytes = None, 0, 0
-        return result if audio_end_ms > 0 else None
+        return (item_id, content_index, audio_end_ms) if audio_end_ms > 0 else None
 
 
 async def _truncate_to_playback(
@@ -1180,6 +1214,10 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                             has_delta=hasattr(event, "delta"),
                         )
                         continue
+                    if playback.is_cut(getattr(event, "item_id", None)):
+                        # In flight when the caller spoke: the carrier was told
+                        # to drop this item's audio, so do not send more of it.
+                        continue
 
                     try:
                         audio_bytes = base64.b64decode(delta_data)
@@ -1254,6 +1292,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
                 # Handle response completion - check if we should end the call
                 elif event_type == "response.done":
+                    playback.response_done()
                     # Log full response details for debugging
                     response_data = getattr(event, "response", None)
                     if response_data:
@@ -1653,6 +1692,8 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
                 # Handle audio output
                 elif event_type == "response.output_audio.delta":
+                    if playback.is_cut(getattr(event, "item_id", None)):
+                        continue
                     if hasattr(event, "delta") and event.delta:
                         audio_bytes = base64.b64decode(event.delta)
                         payload = base64.b64encode(audio_bytes).decode("utf-8")
@@ -1700,6 +1741,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
                 # Handle response completion - check if we should end the call
                 elif event_type == "response.done":
+                    playback.response_done()
                     log.debug("realtime_event", event_type=event_type)
                     turns.agent_turn_ended(interrupted=_response_was_cancelled(event))
                     if pending_end_call:
