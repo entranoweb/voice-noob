@@ -424,6 +424,12 @@ class Settings(BaseSettings):
     SHUTDOWN_DRAIN_TIMEOUT: int = 15
     CALL_REGISTRY_TTL: int = 1800  # 30 minutes TTL for call entries
 
+    # Admission cap: live phone calls one gunicorn worker will carry. Past it the
+    # answering webhook tells the caller the lines are busy instead of connecting
+    # a stream, and a media socket that still arrives is closed. 0 turns the cap
+    # off. See app/services/call_admission.py for how the webhook counts.
+    MAX_ACTIVE_CALLS_PER_WORKER: int = 20
+
     # How long one phone call may run before the bridge ends it (MAX_DURATION).
     # The model provider's own ceiling is 60 minutes; the default leaves room
     # for a long booking call without letting a stuck one hold a model session.

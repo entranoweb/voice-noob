@@ -49,6 +49,13 @@ CALLS_FAILED = Counter(
     registry=REGISTRY,
 )
 
+CALLS_REFUSED = Counter(
+    "synthiq_calls_refused_total",
+    "Calls turned away because the active-call cap was reached",
+    ["provider", "stage"],
+    registry=REGISTRY,
+)
+
 PROVIDER_ERRORS_IGNORED = Counter(
     "synthiq_realtime_provider_errors_ignored_total",
     "Realtime provider error events that did not end the call",
@@ -112,6 +119,20 @@ def record_call_completed(agent_id: str, duration_seconds: float) -> None:
         agent_id=agent_id,
         duration=duration_seconds,
     )
+
+
+def record_call_refused(provider: str, stage: str) -> None:
+    """Count a call refused at the admission cap.
+
+    Args:
+        provider: ``telnyx`` or ``twilio``.
+        stage: ``webhook`` (answered with a busy message) or ``socket`` (media
+            stream closed after the webhook let it through).
+    """
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    CALLS_REFUSED.labels(provider=provider, stage=stage).inc()
 
 
 def record_benign_provider_error(error_code: str) -> None:

@@ -58,6 +58,8 @@ from app.models.phone_number import PhoneNumber as PhoneNumberRecord
 from app.models.phone_number import PhoneNumberStatus
 from app.models.privacy_settings import PrivacySettings
 from app.models.workspace import AgentWorkspace
+from app.monitoring.metrics import record_call_refused
+from app.services.call_admission import BUSY_DOCUMENT, webhook_at_capacity
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
 from app.services.telephony.telnyx_service import TelnyxService
@@ -1373,6 +1375,13 @@ async def twilio_voice_webhook(
         log.warning("answer_webhook_for_existing_call", call_sid=call_sid)
         return _refuse_answer(existing_age)
 
+    # At the cap: say so and hang up, before any row is written, so a refused
+    # call never looks like a conversation.
+    if await webhook_at_capacity():
+        record_call_refused("twilio", "webhook")
+        log.warning("call_refused_at_capacity", stage="webhook", call_sid=call_sid)
+        return await _answer_response(request, BUSY_DOCUMENT)
+
     # Get workspace for the agent
     agent_workspace_id = await get_agent_workspace_id(agent.id, db)
 
@@ -1615,6 +1624,13 @@ async def telnyx_voice_webhook(
     if existing_age is not None:
         log.warning("answer_webhook_for_existing_call", call_control_id=event.call_id)
         return _refuse_answer(existing_age)
+
+    # At the cap: say so and hang up, before any row is written, so a refused
+    # call never looks like a conversation.
+    if await webhook_at_capacity():
+        record_call_refused("telnyx", "webhook")
+        log.warning("call_refused_at_capacity", stage="webhook", call_control_id=event.call_id)
+        return await _answer_response(request, BUSY_DOCUMENT)
 
     # Get workspace for the agent
     agent_workspace_id = await get_agent_workspace_id(agent.id, db)

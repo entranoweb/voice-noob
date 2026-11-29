@@ -76,7 +76,9 @@ from app.monitoring.metrics import (
     record_call_failed,
     record_call_initiated,
     record_fatal_provider_error,
+    record_call_refused,
 )
+from app.services.call_admission import SOCKET_CAPACITY_CLOSE, SocketSlot
 from app.services.call_context import load_call_context
 from app.services.call_registry import is_shutting_down, register_call, unregister_call
 from app.services.gpt_realtime import GPTRealtimeSession, RealtimeConnectError
@@ -1044,6 +1046,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
     registration = _CallRegistration()
     call_failed: bool = False
     termination = TerminationReason.UNKNOWN
+    slot = SocketSlot()
 
     try:
         # Load agent configuration
@@ -1057,6 +1060,23 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         if not agent.is_active:
             log.error("agent_not_active")
             await websocket.close(code=4003, reason="Agent is not active")
+            return
+
+        if not slot.acquire():
+            # Past the cap: refuse cleanly. The webhook wrote a ringing row; it
+            # is closed failed, never completed, and no model session is opened.
+            record_call_refused("twilio", "socket")
+            log.warning("call_refused_at_capacity", stage="socket", call_sid=row_key)
+            await websocket.close(code=SOCKET_CAPACITY_CLOSE, reason="At capacity")
+            await _close_call_record(
+                provider="twilio",
+                record_key=row_key,
+                agent_id=agent_id,
+                failed=True,
+                duration_seconds=0,
+                db_scope=db_scope,
+                log=log,
+            )
             return
 
         log.info("agent_loaded", agent_name=agent.name)
@@ -1150,6 +1170,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         call_failed = True
         log_exception(log, "twilio_websocket_error", e)
     finally:
+        slot.release()
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
@@ -1553,6 +1574,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
+    slot = SocketSlot()
     recorder = AudioTurnRecorder()
     # The recorder times on the monotonic clock and the trace is anchored to the
     # wall clock; both start here, so turn offsets and span timestamps line up
@@ -1575,6 +1597,23 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         if not agent.is_active:
             log.error("agent_not_active")
             await websocket.close(code=4003, reason="Agent is not active")
+            return
+
+        if not slot.acquire():
+            # Past the cap: refuse cleanly. The webhook wrote a ringing row; it
+            # is closed failed, never completed, and no model session is opened.
+            record_call_refused("telnyx", "socket")
+            log.warning("call_refused_at_capacity", stage="socket", call_control_id=webhook_call_id)
+            await websocket.close(code=SOCKET_CAPACITY_CLOSE, reason="At capacity")
+            await _close_call_record(
+                provider="telnyx",
+                record_key=webhook_call_id,
+                agent_id=agent_id,
+                failed=True,
+                duration_seconds=0,
+                db_scope=db_scope,
+                log=log,
+            )
             return
 
         log.info("agent_loaded", agent_name=agent.name)
@@ -1674,6 +1713,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         call_failed = True
         log_exception(log, "telnyx_websocket_error", e)
     finally:
+        slot.release()
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
