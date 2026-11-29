@@ -616,3 +616,32 @@ def test_the_scorecard_and_acceptance_pages_show_reached_counts(tmp_path: Path) 
     assert "Not reached" in html
     _, text = page(out)
     assert "59 reached, 1 not reached" in text
+
+
+def test_an_unscripted_call_of_one_version_beside_passes_of_another_is_mixed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # #91 counts an unscripted call as unjudged, not graded, but it bears on the verdict (it
+    # is part of the unjudged share the gate refuses on), so its version counts.
+    out = run_directory(tmp_path, ["unscripted"] + ["passed"] * 59, extra=tagged([V1] + [V2] * 59))
+    assert gate(out) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR:") and "ver-1" in err and "ver-2" in err
+    assert "1 unscripted" in err
+    assert gate(out, "--allow-mixed-versions") == 1  # ver-1 alone has nothing graded
+    from synthiq_caller import scorecard
+
+    card = scorecard.build([out])
+    assert card["versions_mixed_graded"] is True
+    assert {v["agent_version"]: v["unscripted"] for v in card["versions"]} == {
+        "ver-1": 1,
+        "ver-2": 0,
+    }
+
+
+def test_unscripted_calls_of_the_same_version_are_not_a_second_group(tmp_path: Path) -> None:
+    out = run_directory(
+        tmp_path, ["unscripted"] + ["passed"] * 59, name="same", extra=tagged([V1] * 60)
+    )
+    # One version, so judged (exit 1: the unscripted call counts against the rate), not refused.
+    assert gate(out) == 1

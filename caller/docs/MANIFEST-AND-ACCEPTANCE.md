@@ -130,3 +130,7 @@ disagrees with the observed version.
   `graded`, `passed`, `failed`, `not_graded`. A call that was not reached (never connected, or
   the agent never spoke) is in no graded count, so it never makes a batch "mixed": only groups
   with a passed or failed call are counted when `gate` and `acceptance` decide to refuse.
+- `gate` and `acceptance` count a group when it has a graded call (passed or failed) or an
+  unscripted one: an unscripted call is not in `graded` but counts against the pass rate, so a
+  version-1 unscripted call beside version-2 passes is a mixed batch. Not-reached calls never
+  count.

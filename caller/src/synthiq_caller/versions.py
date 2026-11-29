@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from synthiq_caller.grading import NOT_REACHED
+from synthiq_caller.grading import NOT_REACHED, UNSCRIPTED
 from synthiq_caller.traces.meta import group_key, is_known, label, unknown
 
 Key = tuple[str, str, str, str]
@@ -50,6 +50,10 @@ class VersionTally:
     failed: int = 0
     # Placed and neither passed nor failed (void, ungraded, ungradeable, unscripted).
     other: int = 0
+    # Calls the scenario could not follow (``grading.UNSCRIPTED``). Not in ``graded`` (#91
+    # counts them as unjudged), but a verdict-bearing call all the same: the gate's unjudged
+    # share is made of them, so they count toward which versions a batch spans.
+    unscripted: int = 0
     # Calls that never connected or in which the agent never spoke. In no graded count, and
     # never what makes a batch "mixed": like an ungraded call they carry no result.
     not_reached: int = 0
@@ -61,6 +65,11 @@ class VersionTally:
     @property
     def graded(self) -> int:
         return self.passed + self.failed
+
+    @property
+    def counted(self) -> int:
+        """Calls that bear on the verdict: graded, and unscripted. Not-reached never do."""
+        return self.graded + self.unscripted
 
     @property
     def reached(self) -> int:
@@ -84,6 +93,8 @@ class VersionTally:
             self.failed += 1
         elif outcome == NOT_REACHED:
             self.not_reached += 1
+        elif outcome == UNSCRIPTED:
+            self.unscripted += 1
         else:
             self.other += 1
         reason = meta.get("version_unknown_reason")
@@ -119,6 +130,7 @@ class VersionTally:
             "calls": self.runs,
             "reached": self.reached,
             "not_reached": self.not_reached,
+            "unscripted": self.unscripted,
             "passed": self.passed,
             "failed": self.failed,
             "graded": self.graded,
@@ -151,13 +163,14 @@ def merge(into: dict[Key, VersionTally], other: dict[Key, VersionTally]) -> None
         total.failed += one.failed
         total.other += one.other
         total.not_reached += one.not_reached
+        total.unscripted += one.unscripted
         for reason, count in one.reasons.items():
             total.note_reason(reason, count)
 
 
 def graded_groups(versions: dict[Key, VersionTally]) -> list[VersionTally]:
-    """The groups with a graded call in them, in a fixed order."""
-    return [versions[k] for k in sorted(versions) if versions[k].graded]
+    """The groups with a verdict-bearing call in them (graded or unscripted), in a fixed order."""
+    return [versions[k] for k in sorted(versions) if versions[k].counted]
 
 
 def spans(versions: dict[Key, VersionTally]) -> bool:
@@ -167,7 +180,9 @@ def spans(versions: dict[Key, VersionTally]) -> bool:
 
 def mixed_error(versions: dict[Key, VersionTally], *, what: str = "gate") -> str:
     groups = graded_groups(versions)
-    listed = "; ".join(f"{g.label()} ({g.graded} graded)" for g in groups)
+    listed = "; ".join(
+        f"{g.label()} ({g.graded} graded, {g.unscripted} unscripted)" for g in groups
+    )
     return (
         f"the graded calls reached {len(groups)} different agent versions, so one pass rate "
         f"over them is not a claim about any one version: {listed}. Judge each version on its "
@@ -198,6 +213,7 @@ def lines(versions: dict[Key, VersionTally], labels: list[str] | None = None) ->
             f"  {one.label()}: {one.runs} call(s), {one.reached} reached, "
             f"{one.passed} passed of {one.graded} graded"
             + (f", {one.not_reached} not reached" if one.not_reached else "")
+            + (f", {one.unscripted} unscripted" if one.unscripted else "")
             + (f", {one.other} not graded" if one.other else "")
         )
     if len(versions) > 1:
