@@ -211,7 +211,7 @@ def test_gate_prints_the_counts_and_warns_above_the_threshold_but_does_not_fail_
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     out = batch_of(tmp_path, [("a", "passed")] * 7 + [("a", "not_reached")] * 3)
-    cli.main(["gate", str(out)])
+    cli.main(["gate", str(out), "--min-reached", "0.7"])
     text = capsys.readouterr().out
     assert "reached 7; graded 7; passed 7; counted 7" in text
     assert "Not reached: 3" in text
@@ -371,8 +371,8 @@ def test_a_gate_with_only_void_and_not_reached_calls_claims_no_failure(
 
 def test_the_fail_under_path_prints_the_not_reached_warning() -> None:
     summary = Summary(runs=10, passed=6, not_reached=4)  # 40% not reached
-    code, text = fail_under_exit(summary, 95)
-    assert code == 0, "the exit code is the threshold's alone"
+    code, text = fail_under_exit(summary, 95, min_reached=0.5)
+    assert code == 0, "with the reached share allowed, the exit code is the threshold's alone"
     assert "warning: 4 of 10 calls were not reached (40%" in text
     assert "warning" not in fail_under_exit(Summary(runs=10, passed=9, not_reached=1), 95)[1]
 

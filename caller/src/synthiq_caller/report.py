@@ -583,7 +583,8 @@ def gate_reading(
             )
         warnings.append(note)
     short = reached_short(summary.reached, summary.runs, min_reached)
-    if short:
+    if short and summary.reached:
+        # (None reached is said, once, as "not enough calls".)
         refused.append(short)
     if share > max_unjudged and counted > 0:
         refused.append(
