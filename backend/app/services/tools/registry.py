@@ -292,7 +292,9 @@ class ToolRegistry:
                     "success": False,
                     "error": "GoHighLevel integration not configured. Please add your API credentials.",
                 }
-            return await ghl_tools.execute_tool(tool_name, arguments)
+            return await ghl_tools.execute_tool(
+                tool_name, arguments, call_context=self.call_context
+            )
 
         # Calendly tools
         calendly_tool_names = {
@@ -311,7 +313,9 @@ class ToolRegistry:
                     "success": False,
                     "error": "Calendly integration not configured. Please add your API credentials.",
                 }
-            return await calendly_tools.execute_tool(tool_name, arguments)
+            return await calendly_tools.execute_tool(
+                tool_name, arguments, call_context=self.call_context
+            )
 
         # Shopify tools
         shopify_tool_names = {
@@ -331,7 +335,9 @@ class ToolRegistry:
                     "success": False,
                     "error": "Shopify integration not configured. Please add your API credentials.",
                 }
-            return await shopify_tools.execute_tool(tool_name, arguments)
+            return await shopify_tools.execute_tool(
+                tool_name, arguments, call_context=self.call_context
+            )
 
         # Twilio SMS tools
         twilio_tool_names = {

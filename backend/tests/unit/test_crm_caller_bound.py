@@ -339,3 +339,25 @@ def test_the_spoken_number_must_be_the_callers(spoken: str | None, expected: boo
     from app.services.tools.crm_tools import is_callers_number
 
     assert is_callers_number(spoken, CALLER) is expected
+
+
+@pytest.mark.asyncio
+class TestSearchCustomerByNumber:
+    async def test_the_callers_number_spoken_with_dashes_finds_the_record(
+        self, test_session: AsyncSession, world: World
+    ) -> None:
+        result = await _tools(test_session, world).search_customer(
+            "555-000-1111", call_context=_ctx(world.ws_a)
+        )
+
+        assert result["found"] is True
+        assert [c["id"] for c in result["customers"]] == [world.mine]
+
+    async def test_another_number_finds_nothing(
+        self, test_session: AsyncSession, world: World
+    ) -> None:
+        result = await _tools(test_session, world).search_customer(
+            "555-000-2222", call_context=_ctx(world.ws_a)
+        )
+
+        assert result["found"] is False
