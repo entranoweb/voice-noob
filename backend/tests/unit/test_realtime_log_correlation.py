@@ -154,10 +154,15 @@ class TestErrorMessageIsSafe:
         event = _error(f"rejected wss://host/ws?token={secret}&x=1")
 
         with capture_logs() as logs:
-            ends = _provider_error_ends_call(event, structlog.get_logger(), None, OPENAI_SESSION)
+            ends = _provider_error_ends_call(event, structlog.get_logger())
 
         assert ends is True
         assert secret not in json.dumps(logs, default=str)
+
+    def test_the_phone_bridge_logs_the_session_param_and_causing_event(self) -> None:
+        with capture_logs() as logs:
+            _provider_error_ends_call(_error(), structlog.get_logger(), None, OPENAI_SESSION)
+
         record = _record(logs, "realtime_provider_error")
         assert record["openai_session_id"] == OPENAI_SESSION
         assert record["error_event_id"] == "event_client_42"
