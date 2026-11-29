@@ -63,6 +63,24 @@ by `batch`, not by the single-call command, and not by the leg itself, which
 checks again before it contacts the carrier. Only a dry run (`dry_run=True`, a
 stand-in carrier) goes without a list, and its numbers must still be strict.
 
+### One line, one call at a time
+
+Every number has a lock file, shared by all processes on the machine, so two
+sessions (or two batches) never ring the same line together: the second call is
+refused at once (`LineNotFree`), nothing is sent to the carrier. The lock is a
+kernel `flock`, so a crashed process frees it. The file also records when the
+last call to that number started or ended, and the next call waits until
+`--min-gap` seconds (default 20) have passed, holding the lock while it waits.
+
+Locks live in `--line-lock-dir`, else `$SYNTHIQ_CALLER_LOCK_DIR`, else
+`$XDG_STATE_HOME/synthiq-caller/line-locks` (`~/.local/state/...`), never inside
+a run directory, so runs with different `--out` still meet at one lock.
+
+A batch with `--leg phone` plans at most 20 calls (`--max-calls`) and at most 10
+repeats of each scenario; more needs `--allow-many-calls`. The refusal comes
+before anything is dialled. The leg itself refuses to dial without a line
+guard, as it does without a list; only a dry run goes without.
+
 ### Check first, without a call
 
 ```

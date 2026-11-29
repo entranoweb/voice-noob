@@ -46,6 +46,7 @@ from websockets.http11 import Request, Response
 from synthiq_caller import dtmf
 from synthiq_caller.grading import RIG_ERROR
 from synthiq_caller.leg import AgentAudio, AgentText, Closed, LegEvent
+from synthiq_caller.line_guard import LineBusy, LineGuard, LineHold
 from synthiq_caller.mulaw import lin2ulaw, ulaw2lin
 from synthiq_caller.numbers import is_allowed, is_e164
 from synthiq_caller.recording import CallRecorder
@@ -60,6 +61,10 @@ MULAW_SILENCE = 0xFF
 
 class CallNotConnected(RuntimeError):
     pass
+
+
+class LineNotFree(CallNotConnected):
+    """Another call to this number is in progress, or there is no line guard. Nothing was sent."""
 
 
 class NumberNotAllowed(CallNotConnected):
@@ -88,6 +93,9 @@ class PhoneConfig:
     # No carrier is called (the control is a stand-in): the list is not required.
     # The numbers must still be written in full.
     dry_run: bool = False
+    # Lock and pause for the number dialled (see line_guard). Required to place a
+    # call: None refuses, as no list does. A dry run places no call and needs none.
+    line_guard: LineGuard | None = None
     # Where to write each side of the call as its own WAV. Empty: keep no audio.
     audio_dir: str = ""
 
@@ -147,6 +155,7 @@ class TwilioMediaLeg:
         self._sender: asyncio.Task[None] | None = None
         self._call_ended = False
         self._rig_fault = ""
+        self._line: LineHold | None = None
         self.log = PhoneLog(to_number=config.to_number, from_number=config.from_number)
 
     # ----- Leg protocol -------------------------------------------------
@@ -219,6 +228,28 @@ class TwilioMediaLeg:
                 f"{to_number} is not on the list of numbers "
                 "this caller may dial; nothing was sent to the carrier"
             )
+        if not self.config.dry_run:
+            if self.config.line_guard is None:
+                raise LineNotFree(
+                    "no line guard is set, so nothing stops two calls to one number; "
+                    "nothing was sent to the carrier"
+                )
+            try:
+                self._line = await self.config.line_guard.acquire(to_number)
+            except LineBusy as error:
+                raise LineNotFree(f"{error}; nothing was sent to the carrier") from error
+        try:
+            await self._place_call()
+        except BaseException:
+            self._release_line()
+            raise
+
+    def _release_line(self) -> None:
+        if self._line is not None:
+            line, self._line = self._line, None
+            line.release()
+
+    async def _place_call(self) -> None:
         await self.start_server()
         await self._transcriber.start(self._on_agent_text)
         self.log.dialled_at_unix = time.time()
@@ -291,6 +322,7 @@ class TwilioMediaLeg:
             self._server = None
         with contextlib.suppress(Exception):
             await self._transcriber.close()
+        self._release_line()
         self._emit_closed("(caller hung up)")
         self._save_audio()
 

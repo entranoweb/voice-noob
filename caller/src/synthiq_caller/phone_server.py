@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from synthiq_caller import line_guard
 from synthiq_caller.batch import ALLOWED
 from synthiq_caller.cli_guard import guarded
 from synthiq_caller.clips import ClipBank
@@ -171,6 +172,7 @@ async def run_real(args: argparse.Namespace, scenario: Scenario, env: Mapping[st
             listen_port=args.port,
             record=not args.no_record,
             allowed_to=allowed,
+            line_guard=line_guard.from_arguments(args, env),
         ),
         rest,
         auth_token=credentials.auth_token,
@@ -286,6 +288,7 @@ def _main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -
     )
     parser.add_argument("--agent-lines", default=None, help="one agent line per row")
     parser.add_argument("--language", default="en-GB")
+    line_guard.add_arguments(parser)
     parser.add_argument("--no-record", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)

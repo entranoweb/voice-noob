@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 import httpx
 import websockets
 
+from synthiq_caller import line_guard
 from synthiq_caller.leg import Leg
 from synthiq_caller.legs.twilio_media import PhoneConfig, PhoneExchange, TwilioMediaLeg
 from synthiq_caller.numbers import ALLOWED_ENV, allowed_numbers, is_allowed, is_e164
@@ -179,6 +180,7 @@ def open_phone_batch(args: argparse.Namespace, env: Mapping[str, str], out: Path
         listen_port=args.port,
         record=not args.no_record,
         allowed_to=allowed,
+        line_guard=line_guard.from_arguments(args, env),
         audio_dir="" if args.no_audio else str(out / AUDIO_DIR),
     )
     make = phone_leg_factory(
