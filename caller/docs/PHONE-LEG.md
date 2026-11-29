@@ -157,12 +157,24 @@ The caller holds the carrier's id for its own outbound leg. The agent's
 platform files the call under another id, for the inbound leg it answered, so
 the trace has to be looked for.
 
-For ElevenLabs the lookup lists conversations that started within
-`--trace-window` seconds (default 15, a clock-skew allowance) either side of the call's own dial and hang-up times, so the call before it on the same pair of numbers is outside the window; conversations an earlier call of the batch (or an earlier run in the directory) already took are left out. A lookup that finds nothing is repeated with growing pauses for a bounded time (about 45 s, lookups included); one that finds two stops at once. It is limited to
-`--agent` when given, and keeps those whose `metadata.phone_call` shows an
-inbound call to the dialled number (`agent_number`) from the caller's number
+For ElevenLabs the lookup lists conversations that started inside the call's
+own span: from `--trace-window` seconds (default 15, a clock-skew allowance)
+before the dial to the same allowance after the hang-up. The call before it on
+the same pair of numbers is outside that window. Conversations an earlier call
+of the batch, or another run in the same directory, already took are left out
+(`regrade --reread` sets aside the other runs' conversations the same way and
+skips calls nobody answered). It is limited to `--agent` when given, and keeps
+those whose `metadata.phone_call` shows an inbound call to the dialled number (`agent_number`) from the caller's number
 (`external_number`). `--trace-ignore-caller-number` drops the last condition,
 for a line that withholds the caller's number.
+
+A lookup that finds nothing is repeated, with pauses of 2, 4, 8 then 10 s, for
+at most 45 s counting the lookups themselves; the call is not asked about again
+after that. The real worst case per call is therefore about 45 s plus the
+duration of the one lookup in progress when the allowance runs out (each
+request to the platform times out at 30 s). A lookup that finds two matches
+stops at once. Two batch directories run at the same time against the same pair
+of numbers do not share claims, so keep one directory per number pair.
 
 Exactly one conversation must match. None, or more than one, and the call is
 **ungraded: trace not found**. It is never passed, never failed, and never
