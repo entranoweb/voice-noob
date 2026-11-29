@@ -46,7 +46,7 @@ from websockets.http11 import Request, Response
 from synthiq_caller import dtmf
 from synthiq_caller.leg import AgentAudio, AgentText, Closed, LegEvent
 from synthiq_caller.mulaw import lin2ulaw, ulaw2lin
-from synthiq_caller.numbers import is_allowed
+from synthiq_caller.numbers import is_allowed, is_e164
 from synthiq_caller.recording import CallRecorder
 from synthiq_caller.transcribe import NullTranscriber, Transcriber
 from synthiq_caller.twilio_rest import ENDED_STATUSES, CallControl, stream_twiml, valid_signature
@@ -81,9 +81,12 @@ class PhoneConfig:
     stream_grace_s: float = 15.0
     # Send frames of pure silence too. Off by default: the carrier fills the gap.
     send_silence: bool = False
-    # The only numbers this leg may dial. None leaves the check to whoever built
-    # the leg (tests, the dry run); an empty tuple allows nothing.
+    # The only numbers this leg may dial. None allows nothing (and so does an
+    # empty tuple): the leg checks for itself, whoever built it.
     allowed_to: tuple[str, ...] | None = None
+    # No carrier is called (the control is a stand-in): the list is not required.
+    # The numbers must still be written in full.
+    dry_run: bool = False
     # Where to write each side of the call as its own WAV. Empty: keep no audio.
     audio_dir: str = ""
 
@@ -190,10 +193,20 @@ class TwilioMediaLeg:
     async def connect(self) -> None:
         if not self.public_url:
             raise CallNotConnected("public_url is not set: Twilio needs an address it can reach")
-        allowed = self.config.allowed_to
-        if allowed is not None and not is_allowed(self.config.to_number, allowed):
+        to_number = self.config.to_number
+        if not is_e164(to_number):
             raise NumberNotAllowed(
-                f"{self.config.to_number or '(no number)'} is not on the list of numbers "
+                f"{to_number!r} is not written as +<country><number>; "
+                "nothing was sent to the carrier"
+            )
+        if not is_e164(self.config.from_number):
+            raise NumberNotAllowed(
+                f"the caller number {self.config.from_number!r} is not written as "
+                "+<country><number>; nothing was sent to the carrier"
+            )
+        if not self.config.dry_run and not is_allowed(to_number, self.config.allowed_to or ()):
+            raise NumberNotAllowed(
+                f"{to_number} is not on the list of numbers "
                 "this caller may dial; nothing was sent to the carrier"
             )
         await self.start_server()

@@ -115,6 +115,8 @@ def checked_target(
             "no numbers are allowed. List the numbers this caller may dial with "
             f"--allowed-numbers (a file, or a comma-separated list) or {ALLOWED_ENV}"
         )
+    if not is_e164(to_number):
+        raise _stop(f"--to {to_number!r} is not written as +<country><number>")
     if not is_allowed(to_number, allowed):
         raise _stop(f"{to_number} is not on the list of numbers this caller may dial")
     return allowed
@@ -128,6 +130,8 @@ def open_phone_batch(args: argparse.Namespace, env: Mapping[str, str], out: Path
         raise _stop(f"missing {', '.join(missing)}")
     if args.max_parallel != 1:
         raise _stop("calls over the phone go out one at a time; leave --max-parallel at 1")
+    if not is_e164(args.from_number):
+        raise _stop(f"--from {args.from_number!r} is not written as +<country><number>")
     allowed = checked_target(args.to, args.allowed_numbers, env)
     public_url = check_public_url(args.public_url)
     try:

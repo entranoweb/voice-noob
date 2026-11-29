@@ -13,7 +13,9 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 ALLOWED_ENV = "SYNTHIQ_CALLER_ALLOWED_NUMBERS"
-_E164 = re.compile(r"^\+[1-9]\d{6,14}$")
+# ASCII digits only and a full match: ``$`` would accept a trailing newline and
+# ``\d`` accepts non-ASCII digits. What is dialled must be exactly this string.
+_E164 = re.compile(r"\+[1-9][0-9]{6,14}")
 
 
 def digits(number: str) -> str:
@@ -23,7 +25,22 @@ def digits(number: str) -> str:
 
 
 def is_e164(number: str) -> bool:
-    return bool(_E164.match(number or ""))
+    """Whether ``number`` is, character for character, ``+<country><number>``.
+
+    No spaces, no trailing text, no ``sip:``/``client:`` prefix, no ``00``.
+    """
+    return isinstance(number, str) and _E164.fullmatch(number) is not None
+
+
+def listed_form(entry: str) -> str:
+    """An entry of the operator's list as ``+<digits>``, spaces, dashes and brackets dropped.
+
+    Returns ``""`` for an entry that is not a full international number, which
+    then permits nothing. Only the operator's own list is relaxed this way; the
+    number that is dialled never is.
+    """
+    squeezed = re.sub(r"[ \t().-]", "", entry or "")
+    return squeezed if is_e164(squeezed) else ""
 
 
 def same_number(one: str, other: str) -> bool:
@@ -63,6 +80,13 @@ def allowed_numbers(argument: str, env: Mapping[str, str]) -> tuple[str, ...]:
 
 
 def is_allowed(number: str, allowed: Iterable[str]) -> bool:
-    """Exact digits only: a near match is not permission to dial."""
-    wanted = digits(number)
-    return bool(wanted) and any(digits(entry) == wanted for entry in allowed)
+    """Permission to dial exactly ``number``, as written, and nothing near it.
+
+    ``number`` must itself be strict E.164 (``is_e164``) and equal a listed
+    entry. Comparing digits alone let ``sip:+<listed>@other.example`` through,
+    because the digits matched while the string that was dialled named another
+    host.
+    """
+    if not is_e164(number):
+        return False
+    return any(listed_form(entry) == number for entry in allowed)

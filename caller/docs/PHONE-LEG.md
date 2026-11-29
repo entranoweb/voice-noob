@@ -53,9 +53,15 @@ A real call is placed only to a number the operator has listed beforehand. A
 mistyped digit reaches a stranger; a copied command can reach a live line. The
 list is a file with one number per line (`#` starts a comment), or a
 comma-separated value, given with `--allowed-numbers`; the
-`SYNTHIQ_CALLER_ALLOWED_NUMBERS` variable adds to it. The match is on exact
-digits. With no list, nothing is dialled: not by `batch`, not by the single-call
-command, and not by the leg itself.
+`SYNTHIQ_CALLER_ALLOWED_NUMBERS` variable adds to it. A list entry may be spaced
+(`+44 1111 111111`); an entry that is not a full `+<country><number>` permits
+nothing. `--to` and `--from` must be written exactly as `+<country><number>`
+(ASCII digits, nothing before or after: no spaces, no `00`, no `sip:` or
+`client:` address, no trailing text), and that same string is what is dialled,
+so the string checked is the string sent. With no list, nothing is dialled: not
+by `batch`, not by the single-call command, and not by the leg itself, which
+checks again before it contacts the carrier. Only a dry run (`dry_run=True`, a
+stand-in carrier) goes without a list, and its numbers must still be strict.
 
 ### Check first, without a call
 
