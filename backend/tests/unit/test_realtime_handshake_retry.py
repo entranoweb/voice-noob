@@ -249,7 +249,7 @@ class TestWholeToolTimeout:
         assert json.loads(sent["output"])["success"] is False
         session.connection.response.create.assert_awaited_once()
         timeout_logs = [e for e in logs if e["event"] == "tool_call_timeout"]
-        assert timeout_logs[0]["call_id"] == "fc-1"
+        assert timeout_logs[0]["tool_call_id"] == "fc-1"
         assert timeout_logs[0]["tool_name"] == "book_appointment"
 
     @pytest.mark.asyncio

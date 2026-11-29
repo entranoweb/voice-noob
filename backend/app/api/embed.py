@@ -427,6 +427,7 @@ async def embed_websocket(
                 agent_config=agent_config,
                 session_id=ws_session_id,
                 workspace_id=workspace_id,
+                call_id=ws_session_id,
             ) as realtime_session:
                 await websocket.send_json(
                     {
@@ -514,6 +515,7 @@ async def _bridge_embed_streams(
                         logger.info("realtime_event", event_type=event_type)
                     else:
                         logger.debug("audio_delta_received")
+                    realtime_session.observe_event(event)
 
                     # Handle tool calls internally
                     if event_type == "response.function_call_arguments.done":
