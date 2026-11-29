@@ -43,6 +43,20 @@ def _as_object(value: Any) -> Any:
     return value
 
 
+def _value(result: dict[str, Any]) -> Any:
+    """A tool result's value: ``result_value`` (a string, parsed), else the structured ``result``.
+
+    The SDK's workflow and system results carry both: ``result_value`` is a required string and
+    ``result`` an optional object (workflow: ``{"steps": [...]}``). Recorded conversations have
+    only ``result_value``. A value that is not an object yields to ``result`` when that is one.
+    """
+    value = _as_object(result.get("result_value"))
+    structured = _as_object(result.get("result"))
+    if not isinstance(value, dict) and isinstance(structured, dict):
+        return structured
+    return value
+
+
 def _is_platform(name: str) -> bool:
     return name in _PLATFORM_TOOLS or name.startswith("notify_condition")
 
@@ -101,7 +115,13 @@ def parse_conversation(conversation: dict[str, Any], call_ref: str = "") -> Trac
     )
     for turn in conversation.get("transcript") or []:
         at = turn.get("time_in_call_secs")
-        node = str(turn.get("workflow_node_id") or "")
+        # Recorded conversations carry it on the turn; the SDK's turn model only on agent_metadata.
+        meta = turn.get("agent_metadata")
+        node = str(
+            turn.get("workflow_node_id")
+            or (meta.get("workflow_node_id") if isinstance(meta, dict) else "")
+            or ""
+        )
         said = turn.get("message")
         if turn.get("role") == "agent" and isinstance(said, str) and said.strip():
             trace.agent_lines.append(said)
@@ -113,7 +133,7 @@ def parse_conversation(conversation: dict[str, Any], call_ref: str = "") -> Trac
             for name, call in direct_calls.items()
         }
         for result in turn.get("tool_results") or []:
-            value = _as_object(result.get("result_value"))
+            value = _value(result)
             steps = value.get("steps") if isinstance(value, dict) else None
             if isinstance(steps, list):
                 _walk_steps(trace, steps, at)
@@ -161,7 +181,7 @@ def _walk_steps(trace: Trace, steps: list[Any], at: Any) -> None:
                 request = by_id.get(str(result.get("request_id"))) or (
                     requests[index] if index < len(requests) else {}
                 )
-                value = _as_object(result.get("result_value"))
+                value = _value(result)
                 arguments = _as_object(request.get("params_as_json")) or {}
                 trace.tool_calls.append(
                     ToolCall(
