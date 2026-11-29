@@ -92,6 +92,7 @@ class _LiveSession:
     # handled (the Realtime connect failing).
     enter_delay_s: ClassVar[float] = 0.0
     fail_on_enter: ClassVar[bool] = False
+    enter_error: ClassVar[Exception | None] = None
     call_context: Any = None
 
     def __init__(self, **kwargs: Any) -> None:
@@ -113,6 +114,8 @@ class _LiveSession:
         if type(self).enter_delay_s:
             await asyncio.sleep(type(self).enter_delay_s)
         if type(self).fail_on_enter:
+            if type(self).enter_error is not None:
+                raise type(self).enter_error
             message = "realtime connect failed"
             raise RuntimeError(message)
         return self
@@ -241,6 +244,7 @@ async def open_call(
     _LiveSession.invalidate_db_on_cancel = False
     _LiveSession.enter_delay_s = 0.0
     _LiveSession.fail_on_enter = False
+    _LiveSession.enter_error = None
 
     if carrier == "twilio":
         # The Twilio fixture agent stores no transcript; this one is asked to.
