@@ -1141,6 +1141,64 @@ async def _finish_call(
     return True
 
 
+# Held so the background QA task is not collected before it runs.
+_qa_tasks: set[asyncio.Task[None]] = set()
+
+
+async def finish_call_from_stream(
+    db: AsyncSession,
+    *,
+    provider: str,
+    provider_call_id: str,
+    agent_id: uuid.UUID,
+    failed: bool,
+    duration_seconds: int,
+) -> bool:
+    """End a call's row because its media stream ended, if nothing else has.
+
+    A carrier status callback is not guaranteed for every call (whether Telnyx
+    posts one for an inbound TeXML call is undetermined), and without it the row
+    stays ``ringing`` with a duration of 0 forever. The stream's end is the one
+    thing this process always sees, so it closes the row when it is still open:
+    ``completed``, or ``failed`` when our side ended the call.
+
+    It goes through ``_finish_call``, so it is transition-only in both orders: a
+    row a callback already ended is left alone, and a callback arriving later
+    finds the row ended and is ignored (``_is_terminal``), so it can never move
+    the status backwards. The campaign and QA side effects that a callback fires
+    on the transition fire here instead, once. Scoped to the stream's own
+    provider and agent, because the call identifier arrives from the connection.
+
+    Returns whether this call made the transition.
+    """
+    result = await db.execute(
+        select(CallRecord).where(
+            CallRecord.provider == provider,
+            CallRecord.provider_call_id == provider_call_id,
+            CallRecord.agent_id == agent_id,
+        )
+    )
+    call_record = result.scalar_one_or_none()
+    if call_record is None or _is_terminal(call_record):
+        return False
+    status = CallStatus.FAILED.value if failed else CallStatus.COMPLETED.value
+    if not await _finish_call(db, call_record, status, duration_seconds):
+        return False
+    await db.commit()
+    await update_campaign_contact_from_call(
+        call_record=call_record,
+        call_status=call_record.status,
+        duration_seconds=call_record.duration_seconds or 0,
+        db=db,
+    )
+    await db.commit()
+    if call_record.status == CallStatus.COMPLETED.value:
+        task = asyncio.create_task(trigger_qa_evaluation(call_record.id), name="call_qa")
+        _qa_tasks.add(task)
+        task.add_done_callback(_qa_tasks.discard)
+    return True
+
+
 _NO_ROW: Any = object()
 
 

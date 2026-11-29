@@ -19,7 +19,17 @@ at different moments:
   frame, so the socket has to be accepted first; the token is then required in
   the first start frame, within a deadline, before anything else happens.
 
-Both refusals close with 4401.
+A bad Telnyx token is therefore an HTTP 403 on the upgrade request: the socket
+is closed before it is accepted, so no WebSocket close frame is ever sent and
+the carrier sees the failed handshake (``STREAM_TOKEN_REJECTED``, 4401, appears
+only in the server's own close call and log). That covers a missing, forged,
+expired or replayed token, and any token while Redis cannot record its claim.
+Only Twilio's refusal is a real close frame, with code 4401.
+
+The row of a call whose stream ends is closed here when no carrier status
+callback has closed it first (``finish_call_from_stream``): ``failed`` when our
+side ended the call, ``completed`` otherwise. A callback arriving afterwards
+finds the call ended and changes nothing.
 """
 
 import asyncio
@@ -37,6 +47,7 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.telephony import finish_call_from_stream
 from app.core.config import settings
 from app.core.limits import TRANSCRIPT_MAX_CHARS, truncate_with_marker
 from app.core.log_redaction import log_exception
@@ -84,6 +95,102 @@ ACTIVITY_EVENTS = frozenset(
         "conversation.item.input_audio_transcription.completed",
     }
 )
+
+
+# Both carriers play 8 kHz µ-law: one byte per sample, 8 samples per millisecond.
+ULAW_BYTES_PER_MS = 8
+
+
+def _playback_now() -> float:
+    """The clock playback is measured on. A function so tests can drive it."""
+    return time.monotonic()
+
+
+@dataclass
+class _Playback:
+    """How much of the assistant item now playing the caller can have heard.
+
+    The model produces audio faster than real time, so when the caller cuts in
+    the bridge has forwarded more than they heard (30 s of audio in 3 s, caller
+    cuts in at 5 s). ``conversation.item.truncate`` takes the point to cut the
+    item at, and the carrier plays at wall-clock speed from the first byte, so
+    the cut point is the smaller of what was sent and the time since the item's
+    first byte went out. Never past what was sent: the model rejects that.
+
+    An item that was cut is remembered: deltas of it still in flight when the
+    caller spoke are dropped, not forwarded after the clear or counted afresh.
+    """
+
+    item_id: str | None = None
+    content_index: int = 0
+    sent_bytes: int = 0
+    first_sent_at: float = 0.0
+    response_finished: bool = False
+    truncated_items: set[str] = field(default_factory=set)
+
+    def is_cut(self, item_id: str | None) -> bool:
+        return item_id is not None and item_id in self.truncated_items
+
+    def sent(self, item_id: str | None, content_index: int, byte_count: int) -> None:
+        if not item_id or byte_count <= 0 or self.is_cut(item_id):
+            return
+        if item_id != self.item_id or content_index != self.content_index:
+            self.item_id, self.content_index, self.sent_bytes = item_id, content_index, 0
+            self.first_sent_at = _playback_now()
+        self.response_finished = False
+        self.sent_bytes += byte_count
+
+    def response_done(self) -> None:
+        self.response_finished = True
+
+    def _sent_ms(self) -> int:
+        return self.sent_bytes // ULAW_BYTES_PER_MS
+
+    def _played_ms(self) -> int:
+        return int((_playback_now() - self.first_sent_at) * 1000)
+
+    @property
+    def active(self) -> bool:
+        """Whether the carrier may still be playing this item's audio.
+
+        Not once the response is done and wall-clock playback has caught up with
+        everything sent: the caller then heard it all and speaking is a normal
+        turn, not an interruption.
+        """
+        if self.item_id is None or self.sent_bytes <= 0:
+            return False
+        return not (self.response_finished and self._played_ms() >= self._sent_ms())
+
+    def interrupt(self) -> tuple[str, int, int] | None:
+        """(item_id, content_index, audio_end_ms) to truncate at, or None.
+
+        Consumes the playback and remembers the item as cut, so the same
+        interruption cannot truncate twice and its late deltas are dropped.
+        """
+        if not self.active or self.item_id is None:
+            return None
+        item_id, content_index = self.item_id, self.content_index
+        audio_end_ms = min(self._sent_ms(), self._played_ms())
+        self.truncated_items.add(item_id)
+        self.item_id, self.content_index, self.sent_bytes = None, 0, 0
+        return (item_id, content_index, audio_end_ms) if audio_end_ms > 0 else None
+
+
+async def _truncate_to_playback(
+    realtime_session: GPTRealtimeSession, playback: _Playback, log: Any
+) -> None:
+    """Tell the model where the caller cut in on the assistant item that was playing."""
+    cut = playback.interrupt()
+    if cut is None or not realtime_session.connection:
+        return
+    item_id, content_index, audio_end_ms = cut
+    try:
+        await realtime_session.connection.conversation.item.truncate(
+            item_id=item_id, content_index=content_index, audio_end_ms=audio_end_ms
+        )
+        log.info("barge_in_truncated", item_id=item_id, audio_end_ms=audio_end_ms)
+    except Exception as err:
+        log_exception(log, "barge_in_truncate_failed", err)
 
 
 @dataclass
@@ -150,6 +257,52 @@ def _carrier_disconnect_reason(disconnect: WebSocketDisconnect) -> TerminationRe
     if disconnect.code == _SERVER_RESTART_CLOSE_CODE:
         return TerminationReason.PIPELINE_ERROR
     return TerminationReason.CALLER_HANGUP
+
+
+def _our_side_failed(call_failed: bool, termination: TerminationReason) -> bool:
+    """Whether the call ended through a fault of ours, as opposed to a conversation.
+
+    An exception in the endpoint, or a bridge that ended the call as
+    ``PIPELINE_ERROR`` (the model never became ready, a provider error, a server
+    restart). Those are failed calls for the metrics and for the call's row.
+    """
+    return call_failed or termination is TerminationReason.PIPELINE_ERROR
+
+
+async def _close_call_record(
+    *,
+    provider: str,
+    record_key: str,
+    agent_id: str,
+    failed: bool,
+    duration_seconds: float,
+    db: AsyncSession,
+    log: Any,
+) -> None:
+    """End the call's row now that its stream has ended, unless a callback did.
+
+    Never raises: the call is over, and a database that fails here must not
+    change how the socket is torn down. A session left unusable by whatever
+    ended the call is rolled back first.
+    """
+    if not record_key:
+        return
+    try:
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        closed = await finish_call_from_stream(
+            db,
+            provider=provider,
+            provider_call_id=record_key,
+            agent_id=uuid.UUID(agent_id),
+            failed=failed,
+            duration_seconds=int(duration_seconds),
+        )
+        log.info("call_record_closed_on_stream_end", closed=closed, failed=failed)
+    except Exception:
+        log_exception(log, "call_record_close_failed", None)
+        with contextlib.suppress(Exception):
+            await db.rollback()
 
 
 @dataclass
@@ -832,6 +985,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
+    termination = TerminationReason.UNKNOWN
 
     try:
         # Load agent configuration
@@ -947,8 +1101,10 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         if call_registered and call_sid:
             try:
                 await unregister_call(call_sid)
-                if call_failed:
-                    record_call_failed(agent_id, error_type="websocket_error")
+                if _our_side_failed(call_failed, termination):
+                    record_call_failed(
+                        agent_id, error_type="websocket_error" if call_failed else "pipeline_error"
+                    )
                 else:
                     record_call_completed(agent_id, duration_seconds=call_duration)
                 log.info(
@@ -958,6 +1114,18 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                 )
             except Exception:
                 log_exception(log, "call_unregistration_failed", None, call_sid=call_sid)
+        # After the registry, and independent of it: a Redis that is down must
+        # not leave the row ringing.
+        if call_sid:
+            await _close_call_record(
+                provider="twilio",
+                record_key=call_sid,
+                agent_id=agent_id,
+                failed=_our_side_failed(call_failed, termination),
+                duration_seconds=call_duration,
+                db=db,
+                log=log,
+            )
         log.info("twilio_websocket_closed", stream_sid=stream_sid, call_sid=call_sid)
 
 
@@ -1079,6 +1247,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
             event_count = 0
             pending_end_call = False  # True when end_call requested but waiting for AI to finish
             greeting_triggered = False  # Track if we've triggered the greeting
+            playback = _Playback()
 
             async for event in realtime_session.connection:
                 event_type = event.type
@@ -1117,6 +1286,10 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                             has_delta=hasattr(event, "delta"),
                         )
                         continue
+                    if playback.is_cut(getattr(event, "item_id", None)):
+                        # In flight when the caller spoke: the carrier was told
+                        # to drop this item's audio, so do not send more of it.
+                        continue
 
                     try:
                         audio_bytes = base64.b64decode(delta_data)
@@ -1136,8 +1309,25 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                                 }
                             )
                         )
+                        playback.sent(
+                            getattr(event, "item_id", None),
+                            getattr(event, "content_index", 0),
+                            len(audio_bytes),
+                        )
                     except Exception as audio_err:
                         log_exception(log, "audio_send_error", audio_err)
+
+                elif event_type == "input_audio_buffer.speech_started":
+                    log.debug("realtime_event", event_type=event_type)
+                    if playback.active:
+                        # The model cancels its response, but Twilio has buffered
+                        # what it was sent and keeps playing it over the caller
+                        # until told to drop it.
+                        await websocket.send_text(
+                            json.dumps({"event": "clear", "streamSid": stream_sid})
+                        )
+                        log.info("barge_in_cleared_playback", stream_sid=stream_sid)
+                        await _truncate_to_playback(realtime_session, playback, log)
 
                 # Handle tool calls
                 elif event_type == "response.function_call_arguments.done":
@@ -1174,6 +1364,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
                 # Handle response completion - check if we should end the call
                 elif event_type == "response.done":
+                    playback.response_done()
                     # Log full response details for debugging
                     response_data = getattr(event, "response", None)
                     if response_data:
@@ -1198,7 +1389,6 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                 # Log other events
                 elif event_type in [
                     "response.output_audio.done",
-                    "input_audio_buffer.speech_started",
                     "input_audio_buffer.speech_stopped",
                 ]:
                     log.debug("realtime_event", event_type=event_type)
@@ -1429,8 +1619,10 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         if call_registered and call_control_id:
             try:
                 await unregister_call(call_control_id)
-                if call_failed:
-                    record_call_failed(agent_id, error_type="websocket_error")
+                if _our_side_failed(call_failed, termination):
+                    record_call_failed(
+                        agent_id, error_type="websocket_error" if call_failed else "pipeline_error"
+                    )
                 else:
                     record_call_completed(agent_id, duration_seconds=call_duration)
                 log.info(
@@ -1442,6 +1634,20 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 log_exception(
                     log, "call_unregistration_failed", None, call_control_id=call_control_id
                 )
+
+        # After the registry, and independent of it: a Redis that is down must
+        # not leave the row ringing. Only for a stream that announced itself or
+        # carried audio: a socket that opened and said nothing is not a call.
+        if call_control_id or recorder.has_audio:
+            await _close_call_record(
+                provider="telnyx",
+                record_key=webhook_call_id or call_control_id,
+                agent_id=agent_id,
+                failed=_our_side_failed(call_failed, termination),
+                duration_seconds=call_duration,
+                db=db,
+                log=log,
+            )
 
         # Only for a call that actually carried something: a stream that
         # announced itself, audio that moved, or a failure worth recording. A
@@ -1551,6 +1757,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
             pending_end_call = False  # True when end_call requested but waiting for AI to finish
             greeting_triggered = False  # Track if we've triggered the greeting
+            playback = _Playback()
 
             async for event in realtime_session.connection:
                 event_type = event.type
@@ -1573,6 +1780,8 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
                 # Handle audio output
                 elif event_type == "response.output_audio.delta":
+                    if playback.is_cut(getattr(event, "item_id", None)):
+                        continue
                     if hasattr(event, "delta") and event.delta:
                         audio_bytes = base64.b64decode(event.delta)
                         payload = base64.b64encode(audio_bytes).decode("utf-8")
@@ -1585,6 +1794,11 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                                     "media": {"payload": payload},
                                 }
                             )
+                        )
+                        playback.sent(
+                            getattr(event, "item_id", None),
+                            getattr(event, "content_index", 0),
+                            len(audio_bytes),
                         )
 
                 # Handle tool calls
@@ -1615,6 +1829,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
                 # Handle response completion - check if we should end the call
                 elif event_type == "response.done":
+                    playback.response_done()
                     log.debug("realtime_event", event_type=event_type)
                     turns.agent_turn_ended(interrupted=_response_was_cancelled(event))
                     if pending_end_call:
@@ -1629,7 +1844,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                     # caller's turn closes the agent's.
                     talked_over = turns.agent_is_speaking
                     turns.caller_speech_started()
-                    if talked_over:
+                    if talked_over or playback.active:
                         # Server VAD cancels the response upstream, but Telnyx has
                         # already buffered whatever audio was sent and will keep
                         # playing it over the caller unless the buffer is flushed.
@@ -1637,6 +1852,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                         # interrupted and one that talks through it.
                         await websocket.send_text(json.dumps({"event": "clear"}))
                         log.info("barge_in_cleared_playback")
+                    await _truncate_to_playback(realtime_session, playback, log)
 
                 elif event_type == "input_audio_buffer.speech_stopped":
                     log.debug("realtime_event", event_type=event_type)

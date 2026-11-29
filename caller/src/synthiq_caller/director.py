@@ -20,10 +20,13 @@ from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dc_field
 from typing import Any
 
+import httpx
+
 from synthiq_caller.clips import ClipBank
 from synthiq_caller.leg import AgentAudio, AgentText, Closed, Heard, Interrupted, Leg
 from synthiq_caller.scenario import Scenario, Step
 from synthiq_caller.turns import AgentTurnTracker, TurnSettings
+from synthiq_caller.twilio_rest import MissingCredentials, ProviderRefused
 
 # A line that asks for something without a question mark. The agent's re-asks
 # are often imperatives: "Please could you tell me your date of birth."
@@ -76,6 +79,25 @@ def asked_at(text: str, at: int) -> bool:
                 return False
             return asks_something(sentence.group())
     return False
+
+
+# How a call ends when the rig could not place it (read back by ``grading``).
+RIG_CONNECT_ENDED = "rig error: could not place the call"
+
+
+def _rig_could_not_place(error: BaseException) -> bool:
+    """Whether a failed connect is the rig's (it could not place the call), not the line's.
+
+    A refused, engaged or unanswered call is the far end's and stays "not answered". No public
+    address, a number the rig may not dial, no credentials, or the carrier's API refusing the
+    request never put a call on the line, so no reading of it is a verdict on the agent.
+    """
+    # Imported here: the phone leg imports grading, which imports this module.
+    from synthiq_caller.legs.twilio_media import CallNotConnected, NumberNotAllowed
+
+    if isinstance(error, NumberNotAllowed | MissingCredentials | ProviderRefused | httpx.HTTPError):
+        return True
+    return isinstance(error, CallNotConnected) and "public_url is not set" in str(error)
 
 
 def _line_went_down(error: BaseException) -> bool:
@@ -222,8 +244,13 @@ class Director:
         except Exception as refused:  # noqa: BLE001 - an unanswered call is a result, not a crash
             # Refused, engaged, never picked up, over a concurrency limit: the
             # caller dialled and nobody answered. Graded "not reached", not failed.
-            self._note("not_answered", text=repr(refused))
-            self.record.ended = f"not answered: {refused!r}"
+            if _rig_could_not_place(refused):
+                # The rig's own failure to place the call, which says nothing of the line.
+                self._note("rig_connect_failed", text=repr(refused))
+                self.record.ended = f"{RIG_CONNECT_ENDED}: {refused!r}"
+            else:
+                self._note("not_answered", text=repr(refused))
+                self.record.ended = f"not answered: {refused!r}"
             with contextlib.suppress(Exception):
                 await self.leg.close()
             self.record.call_ref = self.leg.call_ref
