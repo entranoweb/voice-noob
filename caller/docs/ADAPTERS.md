@@ -94,6 +94,23 @@ follows latest, so unknown). The field names for Retell and Vapi come from the
 doc-derived fixtures and the ElevenLabs ones are hand-added to a recorded shape; none
 has been confirmed against a live account. See MANIFEST-AND-ACCEPTANCE.md.
 
+## Cost per call
+
+The same block carries the call's cost, from the call's own trace only: `cost_amount`,
+`cost_unit` (`usd` | `cents` | `credits`), `cost_final`, `cost_source`, and
+`cost_unknown_reason` (set whenever the amount is null). ElevenLabs `metadata.cost_fiat`
+(USD, nullable; `metadata.cost` has no documented unit and is not used), Retell
+`call_cost.combined_cost` (CENTS), Vapi `cost` (USD; `usageComplete: false` anywhere in
+`costs` or `costBreakdown` makes `cost_final` false, a partial cost). None of the three
+documents when a cost becomes final, so `cost_final` is null unless the provider says the
+usage was incomplete. A missing cost is null plus a reason, never 0. Units are never
+converted. Reports, the scorecard, compare and acceptance sum known costs per unit and say
+"n of N costed", per agent version group; a partial or finality-unstated cost is labelled and
+never called exact. Runs stored before this show cost as not recorded. Sources:
+https://elevenlabs.io/docs/api-reference/conversations/get,
+https://docs.retellai.com/api-references/get-call,
+https://docs.vapi.ai/api-reference/calls/get (read 29 Nov 2026).
+
 ## Adding another platform
 
 1. Read the platform's reference for a finished call and note the exact field

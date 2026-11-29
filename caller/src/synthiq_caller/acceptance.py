@@ -722,6 +722,7 @@ def _version_section(report: dict[str, Any]) -> list[str]:
                 (_span("ok", "met") if judged["met"] else _span("bad", "not met"))
                 if judged
                 else "",
+                _e(g["cost"]["text"]),
             ]
         )
     parts = [
@@ -733,6 +734,7 @@ def _version_section(report: dict[str, Any]) -> list[str]:
                 ("Reached", True),
                 ("Passed of graded", True),
                 ("Judged alone", False),
+                ("Cost (per unit; never added across units)", False),
             ],
             rows,
         ),

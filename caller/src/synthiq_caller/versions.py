@@ -26,8 +26,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from synthiq_caller.costs import OLD_COST, CostTally
 from synthiq_caller.grading import NOT_REACHED, UNSCRIPTED
-from synthiq_caller.traces.meta import group_key, is_known, label, unknown
+from synthiq_caller.traces.meta import group_key, is_known, label, no_cost, unknown
 
 Key = tuple[str, str, str, str]
 
@@ -61,6 +62,8 @@ class VersionTally:
     # The group is one (unknown is one version-less group however it came about), but its
     # label says which causes are in it.
     reasons: dict[str, int] = field(default_factory=dict)
+    # What the calls in this group cost, as their own traces state it (``costs.py``).
+    cost: CostTally = field(default_factory=CostTally)
 
     @property
     def graded(self) -> int:
@@ -97,6 +100,7 @@ class VersionTally:
             self.unscripted += 1
         else:
             self.other += 1
+        self.cost.add(meta)
         reason = meta.get("version_unknown_reason")
         if reason:
             self.note_reason(str(reason), 1)
@@ -135,6 +139,7 @@ class VersionTally:
             "failed": self.failed,
             "graded": self.graded,
             "not_graded": self.other,
+            "cost": self.cost.to_json(),
         }
 
 
@@ -142,7 +147,7 @@ def meta_of(payload: dict[str, Any]) -> dict[str, Any]:
     """The run's block, or unknown for a run stored without one."""
     record = payload.get("record")
     found = record.get("provider_meta") if isinstance(record, dict) else None
-    return found if isinstance(found, dict) else unknown(OLD_RUN)
+    return found if isinstance(found, dict) else {**unknown(OLD_RUN), **no_cost(OLD_COST)}
 
 
 def key_of(payload: dict[str, Any]) -> Key:
@@ -164,6 +169,7 @@ def merge(into: dict[Key, VersionTally], other: dict[Key, VersionTally]) -> None
         total.other += one.other
         total.not_reached += one.not_reached
         total.unscripted += one.unscripted
+        total.cost.merge(one.cost)
         for reason, count in one.reasons.items():
             total.note_reason(reason, count)
 
@@ -216,7 +222,12 @@ def lines(versions: dict[Key, VersionTally], labels: list[str] | None = None) ->
             + (f", {one.unscripted} unscripted" if one.unscripted else "")
             + (f", {one.other} not graded" if one.other else "")
         )
+        out.append(f"    cost: {one.cost.text()}")
     if len(versions) > 1:
+        whole = CostTally()
+        for one in versions.values():
+            whole.merge(one.cost)
+        out.append(f"  cost, all groups (each unit on its own): {whole.text()}")
         out.append(
             f"  WARNING: these calls reached {len(versions)} different agent version groups "
             "(unknown counts as its own). Their results are not one test; do not read the "
