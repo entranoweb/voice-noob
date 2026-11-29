@@ -67,6 +67,7 @@ def merged(summaries: list[Summary]) -> Summary:
         for name, count in one.not_reached_by_scenario.items():
             total.not_reached_by_scenario[name] = total.not_reached_by_scenario.get(name, 0) + count
         total.void += one.void
+        total.rig_failed += one.rig_failed
         total.ungradeable += one.ungradeable
         total.synthetic_calls += one.synthetic_calls
         total.consent_missing_calls += one.consent_missing_calls

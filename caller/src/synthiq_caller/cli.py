@@ -72,7 +72,15 @@ from synthiq_caller.manifestcsv import ManifestError
 from synthiq_caller.prereq import CommandChecker, HttpChecker, PrereqChecker
 from synthiq_caller.readback import CommandReadBack, HttpReadBack, NoReadBack, ReadBack
 from synthiq_caller.regions import add_region_argument, api_from_args
-from synthiq_caller.report import fail_under_exit, gate_reading, render, summarise
+from synthiq_caller.report import (
+    ACCEPTANCE_MIN_REACHED,
+    DEFAULT_MIN_REACHED,
+    fail_under_exit,
+    gate_reading,
+    render,
+    rig_failed_line,
+    summarise,
+)
 from synthiq_caller.reset import CommandReset, HttpReset, NoReset, Reset
 from synthiq_caller.scenario import Scenario, ScenarioError, load_scenario
 from synthiq_caller.stats import describe
@@ -190,7 +198,13 @@ def _print_grade(index: int, payload: dict[str, Any]) -> None:
         print(f"  read-back failed, tool calls used for 'stored': {payload['read_back_error']}")
 
 
-def report(directory: str, *, details: bool = True, fail_under: float | None = None) -> int:
+def report(
+    directory: str,
+    *,
+    details: bool = True,
+    fail_under: float | None = None,
+    min_reached: float = DEFAULT_MIN_REACHED,
+) -> int:
     require_runs(directory)
     files = sorted(Path(directory).glob("run-*.json"))
     shape = completeness.check(directory)  # raises Unreadable before anything is printed
@@ -203,7 +217,7 @@ def report(directory: str, *, details: bool = True, fail_under: float | None = N
     print()
     for line in shape.lines():
         print(line)
-    code, line = fail_under_exit(summary, fail_under, shape)
+    code, line = fail_under_exit(summary, fail_under, shape, min_reached)
     if line:
         print(f"\n{line}")
     return code
@@ -340,6 +354,7 @@ def _gate(
     require_complete: bool = False,
     allow_held_back: bool = False,
     allow_mixed_versions: bool = False,
+    min_reached: float = DEFAULT_MIN_REACHED,
 ) -> int:
     """Judge a batch against a claimed pass rate. Exit 0 only when it is demonstrated.
 
@@ -347,7 +362,9 @@ def _gate(
     demonstrated, which includes a directory that is not what was planned (a call
     that never ran, a run file removed or edited) and runs made against different
     versions of one scenario. Exit 2 when a file cannot be read, and when the graded calls
-    reached more than one agent version (``--allow-mixed-versions`` judges each version alone).
+    reached more than one agent version (``--allow-mixed-versions`` judges each version alone),
+    and when the rig could not place a call (a rig failure is never a not-reached call).
+    Below ``min_reached`` of the placed calls reached, the claim is not met (exit 1).
     """
     require_runs(directory)
     root = Path(directory)
@@ -382,12 +399,23 @@ def _gate(
             f"--allow-mixed-versions: the graded calls reached {len(parts)} agent versions; "
             "each is judged on its own below, and the claim is met only if every one meets it."
         )
+    if summary.rig_failed:
+        print(f"ERROR: {rig_failed_line(summary.rig_failed, summary.runs)}", file=sys.stderr)
+        return 2
     met_all = True
     for title, part in parts:
         if title:
             print(f"\n== {title}")
         met_all &= _print_gate(
-            part, shape, root, rate, confidence, max_unjudged, require_complete, allow_held_back
+            part,
+            shape,
+            root,
+            rate,
+            confidence,
+            max_unjudged,
+            require_complete,
+            allow_held_back,
+            min_reached,
         )
     return 0 if met_all else 1
 
@@ -407,20 +435,25 @@ def _print_gate(
     max_unjudged: float,
     require_complete: bool,
     allow_held_back: bool,
+    min_reached: float = DEFAULT_MIN_REACHED,
 ) -> bool:
     """Print one gate reading; whether it was met."""
-    read = gate_reading(summary, rate, confidence, max_unjudged, shape, allow_held_back)
+    read = gate_reading(
+        summary, rate, confidence, max_unjudged, shape, allow_held_back, min_reached
+    )
     if require_complete and shape.unknown:
         read.refused.append(f"completeness could not be shown: {shape.reason}")
     print(f"by call:     {read.by_call}")
     print(f"by scenario: {read.by_scenario}")
     print(
         f"attempted: {read.attempted} call(s); placed {read.placed}; reached {read.reached}; "
-        f"graded {summary.graded}; passed {read.passed}; counted {read.counted}."
+        f"graded {summary.graded}; passed {read.passed}; counted {read.counted}; "
+        f"rig could not place {read.rig_failed}."
     )
     print(
         f"Not reached: {read.not_reached} (the call never connected or the agent never spoke; "
-        "in no pass count and no denominator)."
+        f"in no pass count and no denominator; at least {read.min_reached:.0%} of the placed "
+        "calls must be reached)."
     )
     print(
         f"Not judged: {read.unjudged} ({read.share:.0%} of the reached): void {read.void} "
@@ -496,6 +529,7 @@ def _acceptance(args: argparse.Namespace) -> int:
             max_unjudged=args.max_unjudged,
             allow_mixed=args.allow_mixed_scenarios,
             allow_mixed_versions=args.allow_mixed_versions,
+            min_reached=args.min_reached,
             allow_no_manifest=args.allow_no_manifest,
             require_complete=args.require_complete,
             allow_held_back=args.allow_held_back,
@@ -914,7 +948,7 @@ def _batch(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGTERM, previous)
     print(f"ran {result.ran}, not run {len(result.blocked)}, chains {result.chains}")
     print()
-    code = report(str(out), details=False, fail_under=args.fail_under)
+    code = report(str(out), details=False, fail_under=args.fail_under, min_reached=args.min_reached)
     if result.ran == 0:
         # Every call was held back: nothing was tested, whatever the report's numbers say.
         print("\nNO CALL WAS PLACED: every planned call was held back (see 'not run' above).")
@@ -1057,6 +1091,14 @@ def _main(argv: list[str] | None = None) -> int:
         default=None,
         help="exit 1 when fewer than this percentage of the calls placed passed",
     )
+    rep.add_argument(
+        "--min-reached",
+        type=_share,
+        default=DEFAULT_MIN_REACHED,
+        help="the least share of placed calls that must be reached (connected, the agent "
+        "spoke) for the threshold to be met; fewer is exit 1. Calls the rig could not place "
+        "are exit 2 whatever this says",
+    )
 
     bat = sub.add_parser("batch", help="run a directory of scenarios with the safety guards on")
     bat.add_argument("scenarios")
@@ -1093,6 +1135,14 @@ def _main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         help="exit 1 when fewer than this percentage of the calls placed passed",
+    )
+    bat.add_argument(
+        "--min-reached",
+        type=_share,
+        default=DEFAULT_MIN_REACHED,
+        help="the least share of placed calls that must be reached (connected, the agent "
+        "spoke) for the threshold to be met; fewer is exit 1. Calls the rig could not place "
+        "are exit 2 whatever this says",
     )
     bat.add_argument("--agent", default="")
     bat.add_argument(
@@ -1298,6 +1348,14 @@ def _main(argv: list[str] | None = None) -> int:
         help="judge only the calls that ran when the rig held some planned calls back. "
         "Without it a held-back call means the claim is not met; the output says when this is used",
     )
+    gat.add_argument(
+        "--min-reached",
+        type=_share,
+        default=DEFAULT_MIN_REACHED,
+        help="the least share of placed calls that must be reached (connected, the agent "
+        "spoke) for the threshold to be met; fewer is exit 1. Calls the rig could not place "
+        "are exit 2 whatever this says",
+    )
     gat.add_argument("--rate", type=_fraction, default=0.95, help="a fraction: 0.95, not 95")
     gat.add_argument("--confidence", type=_fraction, default=0.95)
     gat.add_argument(
@@ -1324,6 +1382,14 @@ def _main(argv: list[str] | None = None) -> int:
     acc.add_argument("--confidence", type=_fraction, default=0.95)
     acc.add_argument("--out", required=True, help="the page to write; its data goes beside it")
     acc.add_argument("--title", default="")
+    acc.add_argument(
+        "--min-reached",
+        type=_share,
+        default=ACCEPTANCE_MIN_REACHED,
+        help="the least share of placed calls that must be reached (connected, the agent "
+        "spoke) for the threshold to be met; fewer is exit 1. Calls the rig could not place "
+        "are exit 2 whatever this says",
+    )
     acc.add_argument(
         "--max-unjudged",
         type=_share,
@@ -1466,7 +1532,12 @@ def _main(argv: list[str] | None = None) -> int:
     ):
         return int(args.handler(args))
     if args.command == "report":
-        return report(args.directory, details=not args.summary_only, fail_under=args.fail_under)
+        return report(
+            args.directory,
+            details=not args.summary_only,
+            fail_under=args.fail_under,
+            min_reached=args.min_reached,
+        )
     if args.command == "preflight":
         return _preflight(args)
     if args.command == "batch":
@@ -1636,6 +1707,7 @@ def _main(argv: list[str] | None = None) -> int:
             require_complete=args.require_complete,
             allow_held_back=args.allow_held_back,
             allow_mixed_versions=args.allow_mixed_versions,
+            min_reached=args.min_reached,
         )
 
     # One scenario goes through the same guards as a batch of them.
