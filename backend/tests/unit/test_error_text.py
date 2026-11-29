@@ -10,6 +10,7 @@ neither the placeholder phone, the SQL, nor the key, must keep
 
 from __future__ import annotations
 
+import uuid
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -17,6 +18,7 @@ import pytest
 from sqlalchemy.exc import DBAPIError
 
 from app.core.safe_errors import public_error, tool_failure
+from app.services.call_context import CallContext
 from app.services.tools.calendly_tools import CalendlyTools
 from app.services.tools.crm_tools import CRMTools
 from app.services.tools.gohighlevel_tools import GHL_BASE_URL, GoHighLevelTools
@@ -30,6 +32,16 @@ PHONE = "+15550100042"
 KEY = "sk-placeholder-key-0000"
 SQL = "SELECT * FROM contacts WHERE phone_number = :phone"
 LEAKS = (PHONE, KEY, "SELECT", "contacts", "phone_number", "https://", "Traceback")
+
+
+def _on_a_call() -> CallContext:
+    return CallContext(
+        provider="twilio",
+        call_id="CAerr",
+        direction="inbound",
+        caller_number=PHONE,
+        workspace_id=uuid.uuid4(),
+    )
 
 
 def _db_error() -> DBAPIError:
@@ -73,7 +85,9 @@ def _echoes(request: httpx.Request) -> httpx.Response:
 
 @pytest.mark.asyncio
 async def test_crm_database_error_is_not_returned() -> None:
-    result = await CRMTools(_BrokenDb(), user_id=1).search_customer(PHONE)  # type: ignore[arg-type]
+    result = await CRMTools(_BrokenDb(), user_id=1).search_customer(  # type: ignore[arg-type]
+        PHONE, call_context=_on_a_call()
+    )
     _assert_clean(result)
 
 
@@ -247,12 +261,18 @@ async def test_crm_unknown_contact_does_not_echo_the_number() -> None:
         def scalar_one_or_none(self) -> None:
             return None
 
+        def scalars(self) -> _NoRows:
+            return self
+
+        def all(self) -> list[Any]:
+            return []
+
     class _Db:
         async def execute(self, *_: Any, **__: Any) -> _NoRows:
             return _NoRows()
 
     result = await CRMTools(_Db(), user_id=1).book_appointment(  # type: ignore[arg-type]
-        PHONE, "2030-01-02T10:00:00Z"
+        PHONE, "2030-01-02T10:00:00Z", call_context=_on_a_call()
     )
     assert result["success"] is False
     assert PHONE not in repr(result)

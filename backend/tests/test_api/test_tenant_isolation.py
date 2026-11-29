@@ -583,6 +583,7 @@ class TestCrmToolsStayInTheirWorkspace:
     async def test_an_appointment_id_from_another_workspace_cannot_be_cancelled(
         self, world: World
     ) -> None:
+        from app.services.call_context import CallContext
         from app.services.tools.registry import ToolRegistry
 
         async with world.sessions() as session:
@@ -611,6 +612,17 @@ class TestCrmToolsStayInTheirWorkspace:
         async with world.sessions() as session:
             registry = ToolRegistry(
                 session, world.alice.user.id, workspace_id=world.alice.workspace.id
+            )
+            # Alice's line, calling from the number Bob's patient is listed under:
+            # even the right number does not reach into another workspace.
+            registry.set_call_context(
+                CallContext(
+                    provider="twilio",
+                    call_id="CAtenant",
+                    direction="inbound",
+                    caller_number="+447700900123",
+                    workspace_id=world.alice.workspace.id,
+                )
             )
             cancelled = await registry.execute_tool(
                 "cancel_appointment", {"appointment_id": appointment_id, "reason": "caller said so"}

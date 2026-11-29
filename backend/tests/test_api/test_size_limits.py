@@ -58,6 +58,40 @@ async def _agent(user: User, session: Any) -> Agent:
     return agent
 
 
+class _OnTheLine:
+    """CRM tools as the live call uses them: every call carries the caller's context."""
+
+    def __init__(self, tools: Any, ctx: Any) -> None:
+        self._tools = tools
+        self._ctx = ctx
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self._tools, name)
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            return method(*args, call_context=self._ctx, **kwargs)
+
+        return call
+
+
+async def _on_the_line(session: Any, user: Any, phone: str) -> tuple[Any, uuid.UUID]:
+    """A workspace, plus CRM tools bound to a call from ``phone`` into it."""
+    from app.services.call_context import CallContext
+    from app.services.tools.crm_tools import CRMTools
+
+    workspace = Workspace(id=uuid.uuid4(), user_id=user.id, name="Line")
+    session.add(workspace)
+    await session.commit()
+    ctx = CallContext(
+        provider="twilio",
+        call_id="CAsize",
+        direction="inbound",
+        caller_number=phone,
+        workspace_id=workspace.id,
+    )
+    return _OnTheLine(CRMTools(session, user.id, workspace_id=workspace.id), ctx), workspace.id
+
+
 class TestRealtimeTranscript:
     async def test_a_transcript_over_the_limit_is_stored_cut_with_one_marker(
         self, authenticated_test_client: tuple[AsyncClient, User], test_session: Any
@@ -387,10 +421,12 @@ class TestCancelAppendsToNotesNearTheCap:
         from datetime import UTC, datetime
 
         from app.models.appointment import Appointment
-        from app.services.tools.crm_tools import CRMTools
 
         _, user = authenticated_test_client
-        contact = Contact(user_id=user.id, first_name="Jo", phone_number="+15550003333")
+        tools, ws = await _on_the_line(test_session, user, "+15550003333")
+        contact = Contact(
+            user_id=user.id, workspace_id=ws, first_name="Jo", phone_number="+15550003333"
+        )
         test_session.add(contact)
         await test_session.commit()
         await test_session.refresh(contact)
@@ -405,9 +441,7 @@ class TestCancelAppendsToNotesNearTheCap:
         await test_session.commit()
         await test_session.refresh(appointment)
 
-        result = await CRMTools(test_session, user.id).cancel_appointment(
-            appointment.id, reason="r" * 500
-        )
+        result = await tools.cancel_appointment(appointment.id, reason="r" * 500)
 
         assert result["success"] is True, result
         await test_session.refresh(appointment, ["notes"])
@@ -421,10 +455,9 @@ class TestCrmToolsRefuseOverCapArguments:
     """A live call can send any length. Over the column or cap, the tool says so
     in words the agent can speak and writes nothing."""
 
-    async def _tools(self, user: Any, session: Any) -> Any:
-        from app.services.tools.crm_tools import CRMTools
-
-        return CRMTools(session, user.id)
+    async def _tools(self, user: Any, session: Any, phone: str = "+15550004446") -> Any:
+        tools, self._ws = await _on_the_line(session, user, phone)
+        return tools
 
     async def test_booking_with_notes_over_the_cap_saves_nothing(
         self, authenticated_test_client: tuple[AsyncClient, User], test_session: Any
@@ -432,9 +465,13 @@ class TestCrmToolsRefuseOverCapArguments:
         from app.models.appointment import Appointment
 
         _, user = authenticated_test_client
-        test_session.add(Contact(user_id=user.id, first_name="Jo", phone_number="+15550004444"))
+        tools = await self._tools(user, test_session, "+15550004444")
+        test_session.add(
+            Contact(
+                user_id=user.id, workspace_id=self._ws, first_name="Jo", phone_number="+15550004444"
+            )
+        )
         await test_session.commit()
-        tools = await self._tools(user, test_session)
 
         result = await tools.book_appointment(
             "+15550004444", "2030-01-01T10:00:00+00:00", notes="n" * (NOTES_MAX_CHARS + 1)
@@ -449,9 +486,13 @@ class TestCrmToolsRefuseOverCapArguments:
         self, authenticated_test_client: tuple[AsyncClient, User], test_session: Any
     ) -> None:
         _, user = authenticated_test_client
-        test_session.add(Contact(user_id=user.id, first_name="Jo", phone_number="+15550004445"))
+        tools = await self._tools(user, test_session, "+15550004445")
+        test_session.add(
+            Contact(
+                user_id=user.id, workspace_id=self._ws, first_name="Jo", phone_number="+15550004445"
+            )
+        )
         await test_session.commit()
-        tools = await self._tools(user, test_session)
 
         result = await tools.book_appointment(
             "+15550004445", "2030-01-01T10:00:00+00:00", service_type="s" * 101
@@ -486,7 +527,7 @@ class TestCrmToolsRefuseOverCapArguments:
         self, authenticated_test_client: tuple[AsyncClient, User], test_session: Any
     ) -> None:
         _, user = authenticated_test_client
-        tools = await self._tools(user, test_session)
+        tools = await self._tools(user, test_session, "+15550004447")
 
         result = await tools.create_contact(
             first_name="a" * 100, phone_number="+15550004447", email="e" * 255
@@ -499,7 +540,9 @@ class TestCrmToolsRefuseOverCapArguments:
 
         from app.models.appointment import Appointment
 
-        contact = Contact(user_id=user.id, first_name="Jo", phone_number="+15550005555")
+        contact = Contact(
+            user_id=user.id, workspace_id=self._ws, first_name="Jo", phone_number="+15550005555"
+        )
         session.add(contact)
         await session.commit()
         await session.refresh(contact)
@@ -518,8 +561,8 @@ class TestCrmToolsRefuseOverCapArguments:
         self, authenticated_test_client: tuple[AsyncClient, User], test_session: Any
     ) -> None:
         _, user = authenticated_test_client
+        tools = await self._tools(user, test_session, "+15550005555")
         appointment = await self._appointment(user, test_session, "keep me")
-        tools = await self._tools(user, test_session)
 
         result = await tools.cancel_appointment(appointment.id, reason="r" * 501)
 
@@ -533,8 +576,8 @@ class TestCrmToolsRefuseOverCapArguments:
         self, authenticated_test_client: tuple[AsyncClient, User], test_session: Any
     ) -> None:
         _, user = authenticated_test_client
+        tools = await self._tools(user, test_session, "+15550005555")
         appointment = await self._appointment(user, test_session, None)
-        tools = await self._tools(user, test_session)
 
         first = await tools.cancel_appointment(appointment.id, reason="moved")
         second = await tools.cancel_appointment(appointment.id, reason="moved again")
