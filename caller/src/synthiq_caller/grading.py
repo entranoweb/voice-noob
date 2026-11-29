@@ -1138,6 +1138,11 @@ def outcome_checks(
 NO_EVIDENCE = "no evidence"
 
 
+def _spoke(lines: list[Any]) -> bool:
+    """True when any line holds words: a blank turn is not a turn heard."""
+    return any(isinstance(line, str) and line.strip() for line in lines)
+
+
 def missing_evidence(trace: Trace, rig_lines: list[str]) -> tuple[str, str]:
     """What is missing for a "never" check to mean anything, as (tool checks, phrase checks).
 
@@ -1146,7 +1151,7 @@ def missing_evidence(trace: Trace, rig_lines: list[str]) -> tuple[str, str]:
     call in which something of the agent was heard or recorded. A never-said phrase needs at
     least one heard agent turn, from the agent's own transcript or the rig's.
     """
-    heard = bool(trace.agent_lines or rig_lines)
+    heard = _spoke(trace.agent_lines) or _spoke(rig_lines)
     phrase = "" if heard else f"{NO_EVIDENCE}: no agent turn was heard"
     if not trace.final:
         tool = f"{NO_EVIDENCE}: the trace is not final, so a call may still be missing from it"
@@ -1166,9 +1171,12 @@ def agent_unheard(record: RunRecord, trace: Trace | None) -> bool:
     """
     if trace is None:
         return False
-    if any(e.get("kind") in ("agent", "agent_speech") for e in record.timeline):
+    if any(
+        e.get("kind") == "agent_speech" or (e.get("kind") == "agent" and _spoke([e.get("text")]))
+        for e in record.timeline
+    ):
         return False
-    return not (trace.agent_lines or trace.tool_calls or trace.step_path)
+    return not (_spoke(trace.agent_lines) or trace.tool_calls or trace.step_path)
 
 
 def _absences_after_the_question(

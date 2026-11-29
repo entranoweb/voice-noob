@@ -262,3 +262,38 @@ async def test_vapi_reader_waits_for_the_call_to_end(vapi_report: dict[str, Any]
     assert seen[0].headers["authorization"] == "Bearer test-key"
     assert trace.termination == "assistant-ended-call"
     assert len(trace.tool_calls) == 3
+
+
+# --- Trace.final -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "final"),
+    [("ended", True), ("error", True), ("ongoing", False), ("registered", False)],
+)
+def test_retell_final_follows_the_call_status(
+    retell_call: dict[str, Any], status: str, final: bool
+) -> None:
+    retell_call["call_status"] = status
+    assert retell.parse_call(retell_call).final is final
+
+
+def test_retell_final_is_false_with_no_status(retell_call: dict[str, Any]) -> None:
+    retell_call.pop("call_status", None)
+    assert retell.parse_call(retell_call).final is False
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "final"),
+    [("ended", "", True), ("in-progress", "customer-ended-call", True), ("in-progress", "", False)],
+)
+def test_vapi_final_follows_the_status_or_ended_reason(
+    vapi_report: dict[str, Any], status: str, reason: str, final: bool
+) -> None:
+    inner = vapi_report.get("message")
+    source = inner if isinstance(inner, dict) else vapi_report
+    source.pop("endedReason", None)
+    source["status"] = status
+    if reason:
+        source["endedReason"] = reason
+    assert vapi.parse_call(vapi_report).final is final

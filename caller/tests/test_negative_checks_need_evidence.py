@@ -100,3 +100,30 @@ def test_an_ungraded_negative_only_call_never_adds_to_passed(tmp_path: Path) -> 
     summary = summarise(tmp_path)
     assert (summary.runs, summary.passed, summary.ungraded) == (1, 0, 1)
     assert result.reason in [e.reason for e in summary.excluded]
+
+
+def test_blank_agent_lines_are_not_a_heard_turn() -> None:
+    blank_trace = Trace(call_ref="c1", final=True, agent_lines=["", "   "])
+    blank_rig = record(timeline=[{"t": 0.5, "kind": "agent", "text": " "}])
+    for rec, tr in (
+        (record(timeline=[]), blank_trace),
+        (blank_rig, Trace(call_ref="c1", final=True)),
+    ):
+        result = graded(NEVER_SAYS, rec, tr)
+        assert result.outcome == "ungraded"
+        assert "no agent turn was heard" in result.reason
+
+
+def test_a_blank_agent_line_does_not_make_an_empty_call_reached() -> None:
+    from synthiq_caller.grading import agent_unheard
+
+    assert agent_unheard(record(timeline=[]), Trace(call_ref="c1", agent_lines=[""]))
+    blank = record(timeline=[{"t": 0.5, "kind": "agent", "text": ""}])
+    assert agent_unheard(blank, Trace(call_ref="c1"))
+
+
+def test_a_final_trace_with_only_another_tool_call_is_evidence_for_never_calls() -> None:
+    # Kept on purpose: the trace shows a call that took place, with no agent turn heard.
+    other = CHECK.__class__("lookup_hours", {}, {"success": True}, True)
+    rec = record(timeline=[])
+    assert graded(NEVER_TOOL, rec, trace(other, final=True)).outcome == "passed"
