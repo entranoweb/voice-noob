@@ -92,6 +92,7 @@ async def run_call(
             from_number="+447700900002",
             listen_host="127.0.0.1",
             listen_port=0,
+            dry_run=True,
             stream_grace_s=0.0,
         ),
         fake,
@@ -119,9 +120,13 @@ async def test_a_transcriber_drop_voids_the_call_with_fault_rig(
 
 
 async def test_a_transcriber_that_never_drops_is_graded_as_before(tmp_path: Path) -> None:
-    _, graded = await run_call(tmp_path, 10**9)
-    assert graded.outcome != "void"
+    ended, graded = await run_call(tmp_path, 10**9)
+    # The call connected and the agent was heard: a real verdict, not a rig void
+    # and not "never connected".
+    assert not ended.startswith(("not answered", "rig error"))
+    assert graded.outcome == "passed"
     assert graded.fault != "rig"
+    assert any(c.passed for c in graded.checks if "date of birth" in c.what)
 
 
 class ErrorSocket(DroppingSocket):
