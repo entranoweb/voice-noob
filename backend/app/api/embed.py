@@ -410,6 +410,9 @@ async def embed_websocket(
             # No tool definitions reach the model unless the owner allowed tools
             # for embedded sessions, so there is nothing for it to call.
             "enabled_tools": agent.enabled_tools if tools_allowed(agent.embed_settings) else [],
+            # The owner's per-integration tool selection, as on a phone call: the
+            # session offers and runs only those tools, not the whole integration.
+            "enabled_tool_ids": agent.enabled_tool_ids,
             "language": agent.language,
             "voice": agent.voice or "shimmer",
             "pricing_tier": agent.pricing_tier,
