@@ -28,7 +28,7 @@ from app.core.limits import MARKER_RESERVE, TRANSCRIPT_MAX_CHARS, truncation_mar
 from app.core.log_redaction import describe_value, log_exception, redact_arguments, scrub_text
 from app.core.safe_http import assert_public_url
 from app.db.session import DbScope
-from app.monitoring.metrics import record_fatal_provider_error
+from app.monitoring.metrics import record_fatal_provider_error, record_realtime_connect
 from app.services.call_context import CallContext
 from app.services.realtime_models import input_transcription, realtime_model_for_tier
 from app.services.tools.registry import ToolRegistry
@@ -96,6 +96,68 @@ def _is_retryable_handshake_error(exc: BaseException) -> bool:
             return False
         return status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR
     return isinstance(exc, OSError | TimeoutError)
+
+
+# Longest provider error message that is logged. The message is scrubbed first.
+_PROVIDER_ERROR_MESSAGE_MAX_CHARS = 300
+_PROVIDER_ERROR_FIELD_MAX_CHARS = 100
+
+
+def _bounded(value: object, limit: int) -> str | None:
+    """``value`` scrubbed (phones, emails, URL query secrets) and cut to ``limit``."""
+    if value is None:
+        return None
+    text = scrub_text(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def provider_error_fields(event: Any, openai_session_id: str | None = None) -> dict[str, Any]:
+    """The fields every log line about an OpenAI ``error`` event carries.
+
+    ``error_event_id`` is the id of the *client* event that caused the error
+    (the one this process sent), ``error_param`` the field it objected to.
+    The message can echo what was sent, so it is scrubbed and bounded; the
+    other strings are provider-controlled and are bounded too.
+    """
+    error = getattr(event, "error", None)
+    return {
+        "openai_session_id": openai_session_id,
+        "error_type": _bounded(getattr(error, "type", None), _PROVIDER_ERROR_FIELD_MAX_CHARS),
+        "error_code": _bounded(getattr(error, "code", None), _PROVIDER_ERROR_FIELD_MAX_CHARS),
+        "error_event_id": _bounded(
+            getattr(error, "event_id", None), _PROVIDER_ERROR_FIELD_MAX_CHARS
+        ),
+        "error_param": _bounded(getattr(error, "param", None), _PROVIDER_ERROR_FIELD_MAX_CHARS),
+        "error_message": _bounded(
+            getattr(error, "message", None), _PROVIDER_ERROR_MESSAGE_MAX_CHARS
+        ),
+    }
+
+
+def _handshake_request_id(headers: Any) -> str | None:
+    """OpenAI's ``x-request-id`` from handshake response headers, if present."""
+    with contextlib.suppress(AttributeError, TypeError):
+        value = headers.get("x-request-id")
+        if value:
+            return str(value)[:100]
+    return None
+
+
+def _connection_request_id(connection: Any) -> str | None:
+    """``x-request-id`` of the handshake that opened ``connection``, if OpenAI sent one.
+
+    ``AsyncRealtimeConnection._connection`` is the websockets connection and its
+    ``response`` the handshake response (a private SDK attribute, so every step
+    tolerates its absence).
+    """
+    response = getattr(getattr(connection, "_connection", None), "response", None)
+    return _handshake_request_id(getattr(response, "headers", None))
+
+
+def _failed_handshake_request_id(exc: BaseException) -> str | None:
+    if isinstance(exc, InvalidStatus):
+        return _handshake_request_id(exc.response.headers)
+    return None
 
 
 # Language code to human-readable name mapping
@@ -243,6 +305,7 @@ class GPTRealtimeSession:
         workspace_id: uuid.UUID | None = None,
         *,
         db_scope: DbScope | None = None,
+        call_id: str | None = None,
     ) -> None:
         """Initialize GPT Realtime session.
 
@@ -258,6 +321,9 @@ class GPTRealtimeSession:
             agent_config: Agent configuration (system prompt, enabled integrations, etc.)
             session_id: Optional session ID
             workspace_id: Workspace UUID (required for API key isolation)
+            call_id: The id the call is known by outside this process: the
+                carrier's call id for a phone call, the conversation id for a
+                browser or embed socket. Bound into every log line.
         """
         if db_scope is None:
             shared = db
@@ -305,9 +371,14 @@ class GPTRealtimeSession:
         self.logger = logger.bind(
             component="gpt_realtime",
             session_id=self.session_id,
+            call_id=call_id,
             user_id=str(user_id),
             workspace_id=str(workspace_id) if workspace_id else None,
         )
+        # OpenAI's own ids for this session, learned from ``session.created``
+        # and the handshake response.
+        self.openai_session_id: str | None = None
+        self.openai_request_id: str | None = None
 
     async def initialize(self) -> None:
         """Initialize the Realtime session with internal tools."""
@@ -404,8 +475,18 @@ class GPTRealtimeSession:
             model = self._realtime_model
             self.logger.info("connecting_to_openai_realtime", model=model)
 
+        connect_started = time.monotonic()
         try:
             self.connection = await self._open_connection_with_retry(model)
+            # Total time, retries and backoff included.
+            record_realtime_connect(
+                provider=self._openai_provider,
+                tier=self.agent_config.get("pricing_tier"),
+                seconds=time.monotonic() - connect_started,
+            )
+            self.openai_request_id = _connection_request_id(self.connection)
+            if self.openai_request_id:
+                self.logger = self.logger.bind(openai_request_id=self.openai_request_id)
 
             self.logger.info("realtime_connection_established")
 
@@ -466,6 +547,7 @@ class GPTRealtimeSession:
                     record_fatal_provider_error(code)
                     self.logger.error(  # noqa: TRY400 - the message can quote the request
                         "realtime_handshake_failed",
+                        openai_request_id=_failed_handshake_request_id(exc),
                         error_code=code,
                         status=_handshake_status(exc),
                         attempts=attempt,
@@ -474,6 +556,7 @@ class GPTRealtimeSession:
                     raise RealtimeConnectError(code, _handshake_status(exc)) from exc
                 self.logger.warning(
                     "realtime_handshake_retry",
+                    openai_request_id=_failed_handshake_request_id(exc),
                     error_code=code,
                     status=_handshake_status(exc),
                     attempt=attempt,
@@ -675,15 +758,9 @@ class GPTRealtimeSession:
                         # Transcription available in event.transcript
                         pass
 
-                    # Handle errors
-                    elif event_type == "error":
-                        err = event.error
-                        self.logger.error(
-                            "realtime_api_error",
-                            error_type=getattr(err, "type", None),
-                            error_code=getattr(err, "code", None),
-                            error=scrub_text(getattr(err, "message", "")),
-                        )
+                    # Handle errors, and learn OpenAI's session id
+                    elif event_type in ("error", "session.created"):
+                        self.observe_event(event)
 
                 except Exception as e:
                     log_exception(self.logger, "event_processing_error", e)
@@ -691,6 +768,31 @@ class GPTRealtimeSession:
         except Exception as e:
             log_exception(self.logger, "realtime_event_loop_error", e)
             raise
+
+    def note_session_created(self, event: Any) -> None:
+        """Record OpenAI's id for this session and bind it into every later log line."""
+        session = getattr(event, "session", None)
+        session_id = getattr(session, "id", None)
+        if self.openai_session_id or not isinstance(session_id, str) or not session_id:
+            return
+        self.openai_session_id = session_id[:100]
+        self.logger = self.logger.bind(openai_session_id=self.openai_session_id)
+        self.logger.info("realtime_session_created", model=getattr(session, "model", None))
+
+    def observe_event(self, event: Any) -> None:
+        """Log what a server event says about the session (``session.created``, ``error``).
+
+        For the loops that forward events and do not judge errors themselves;
+        the phone bridge calls ``note_session_created`` and logs its own errors.
+        """
+        event_type = getattr(event, "type", None)
+        if event_type == "session.created":
+            self.note_session_created(event)
+        elif event_type == "error":
+            self.logger.error(
+                "realtime_provider_error",
+                **provider_error_fields(event, self.openai_session_id),
+            )
 
     async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
         """Handle function call from GPT Realtime.
@@ -712,7 +814,7 @@ class GPTRealtimeSession:
         except json.JSONDecodeError as e:
             self.logger.warning(
                 "function_call_json_parse_error",
-                call_id=call_id,
+                tool_call_id=call_id,
                 tool_name=name,
                 raw_arguments=describe_value(event.arguments),
                 error=str(e),
@@ -739,7 +841,7 @@ class GPTRealtimeSession:
         except TimeoutError:
             self.logger.error(  # noqa: TRY400 - a timeout has no traceback worth keeping
                 "tool_call_timeout",
-                call_id=call_id,
+                tool_call_id=call_id,
                 tool_name=name,
                 timeout_s=settings.TOOL_CALL_TIMEOUT_S,
             )
@@ -767,7 +869,7 @@ class GPTRealtimeSession:
 
         self.logger.info(
             "function_call_completed",
-            call_id=call_id,
+            tool_call_id=call_id,
             tool_name=name,
             success=result.get("success"),
             action=result.get("action"),

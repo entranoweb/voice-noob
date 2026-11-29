@@ -72,6 +72,24 @@ CALLS_DURATION = Histogram(
     registry=REGISTRY,
 )
 
+# Latency to OpenAI and to the caller's first words. Labels are fixed sets
+# (see _provider_label, _tier_label), never ids.
+REALTIME_CONNECT_SECONDS = Histogram(
+    "synthiq_realtime_connect_seconds",
+    "Time to open the OpenAI Realtime connection, retries and backoff included",
+    ["provider", "tier"],
+    buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 20),
+    registry=REGISTRY,
+)
+
+REALTIME_FIRST_AUDIO_SECONDS = Histogram(
+    "synthiq_realtime_first_audio_seconds",
+    "Time from the carrier's stream start to the first assistant audio sent to it",
+    ["provider", "tier"],
+    buckets=(0.25, 0.5, 1, 2, 3, 5, 8, 12, 20, 30, 60),
+    registry=REGISTRY,
+)
+
 # Gauges
 ACTIVE_CALLS = Gauge(
     "synthiq_active_calls_current",
@@ -161,6 +179,42 @@ def record_fatal_provider_error(error_code: str | None) -> None:
         return
 
     PROVIDER_ERRORS_FATAL.labels(error_code=_fatal_error_label(error_code)).inc()
+
+
+_KNOWN_TIERS = frozenset({"budget", "balanced", "premium-mini", "premium"})
+_KNOWN_PROVIDERS = frozenset({"openai", "azure", "telnyx", "twilio"})
+
+
+def _tier_label(tier: object) -> str:
+    return tier if isinstance(tier, str) and tier in _KNOWN_TIERS else "other"
+
+
+def _provider_label(provider: object) -> str:
+    return provider if isinstance(provider, str) and provider in _KNOWN_PROVIDERS else "other"
+
+
+def record_realtime_connect(provider: object, tier: object, seconds: float) -> None:
+    """Observe how long opening the Realtime connection took, retries included.
+
+    Only connections that opened are observed; a refusal is counted by
+    ``record_fatal_provider_error``.
+    """
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    REALTIME_CONNECT_SECONDS.labels(
+        provider=_provider_label(provider), tier=_tier_label(tier)
+    ).observe(seconds)
+
+
+def record_first_audio(carrier: object, tier: object, seconds: float) -> None:
+    """Observe stream start to first assistant audio sent to the carrier."""
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    REALTIME_FIRST_AUDIO_SECONDS.labels(
+        provider=_provider_label(carrier), tier=_tier_label(tier)
+    ).observe(seconds)
 
 
 def record_call_failed(agent_id: str, error_type: str) -> None:

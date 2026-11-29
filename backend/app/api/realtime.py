@@ -322,6 +322,7 @@ async def realtime_websocket(  # noqa: PLR0911, PLR0915
             agent_config=agent_config,
             session_id=session_id,
             workspace_id=workspace_uuid,
+            call_id=session_id,
         ) as realtime_session:
             # Send ready signal to client
             await websocket.send_json(
@@ -360,7 +361,7 @@ async def realtime_websocket(  # noqa: PLR0911, PLR0915
         client_logger.info("websocket_closed")
 
 
-async def _bridge_audio_streams(
+async def _bridge_audio_streams(  # noqa: PLR0915
     client_ws: WebSocket,
     realtime_session: GPTRealtimeSession,
     logger: Any,
@@ -424,11 +425,12 @@ async def _bridge_audio_streams(
                     event_type = event.type
 
                     logger.info("realtime_event", event_type=event_type)
+                    realtime_session.observe_event(event)
 
                     # Handle tool calls internally
                     if event_type == "response.function_call_arguments.done":
                         logger.info(
-                            "handling_function_call", call_id=event.call_id, name=event.name
+                            "handling_function_call", tool_call_id=event.call_id, name=event.name
                         )
                         await realtime_session.handle_function_call_event(event)
 
