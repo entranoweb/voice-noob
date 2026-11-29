@@ -577,7 +577,11 @@ class TelnyxService(TelephonyProvider):
         ``codec="PCMU"``
             The inbound leg. Telnyx defaults it to ``default``, the call's own
             codec, which can be PCMA or G722 if negotiated. The bridge decodes
-            inbound audio as G.711 µ-law, so pin it.
+            inbound audio as G.711 µ-law, so the document asks for PCMU. That is
+            all this code guarantees: it states the request. It does not check
+            the codec Telnyx delivers (the bridge reads none from the start
+            frame), and that Telnyx honours it on every call has not been
+            exercised against the carrier.
 
         ``enableReconnect="false"``
             Telnyx defaults this to true and, after a disconnect, reconnects to

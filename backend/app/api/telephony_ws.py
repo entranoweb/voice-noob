@@ -19,7 +19,17 @@ at different moments:
   frame, so the socket has to be accepted first; the token is then required in
   the first start frame, within a deadline, before anything else happens.
 
-Both refusals close with 4401.
+A bad Telnyx token is therefore an HTTP 403 on the upgrade request: the socket
+is closed before it is accepted, so no WebSocket close frame is ever sent and
+the carrier sees the failed handshake (``STREAM_TOKEN_REJECTED``, 4401, appears
+only in the server's own close call and log). That covers a missing, forged,
+expired or replayed token, and any token while Redis cannot record its claim.
+Only Twilio's refusal is a real close frame, with code 4401.
+
+The row of a call whose stream ends is closed here when no carrier status
+callback has closed it first (``finish_call_from_stream``): ``failed`` when our
+side ended the call, ``completed`` otherwise. A callback arriving afterwards
+finds the call ended and changes nothing.
 """
 
 import asyncio
@@ -37,6 +47,7 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.telephony import finish_call_from_stream
 from app.core.config import settings
 from app.core.limits import TRANSCRIPT_MAX_CHARS, truncate_with_marker
 from app.core.log_redaction import log_exception
@@ -150,6 +161,52 @@ def _carrier_disconnect_reason(disconnect: WebSocketDisconnect) -> TerminationRe
     if disconnect.code == _SERVER_RESTART_CLOSE_CODE:
         return TerminationReason.PIPELINE_ERROR
     return TerminationReason.CALLER_HANGUP
+
+
+def _our_side_failed(call_failed: bool, termination: TerminationReason) -> bool:
+    """Whether the call ended through a fault of ours, as opposed to a conversation.
+
+    An exception in the endpoint, or a bridge that ended the call as
+    ``PIPELINE_ERROR`` (the model never became ready, a provider error, a server
+    restart). Those are failed calls for the metrics and for the call's row.
+    """
+    return call_failed or termination is TerminationReason.PIPELINE_ERROR
+
+
+async def _close_call_record(
+    *,
+    provider: str,
+    record_key: str,
+    agent_id: str,
+    failed: bool,
+    duration_seconds: float,
+    db: AsyncSession,
+    log: Any,
+) -> None:
+    """End the call's row now that its stream has ended, unless a callback did.
+
+    Never raises: the call is over, and a database that fails here must not
+    change how the socket is torn down. A session left unusable by whatever
+    ended the call is rolled back first.
+    """
+    if not record_key:
+        return
+    try:
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        closed = await finish_call_from_stream(
+            db,
+            provider=provider,
+            provider_call_id=record_key,
+            agent_id=uuid.UUID(agent_id),
+            failed=failed,
+            duration_seconds=int(duration_seconds),
+        )
+        log.info("call_record_closed_on_stream_end", closed=closed, failed=failed)
+    except Exception:
+        log_exception(log, "call_record_close_failed", None)
+        with contextlib.suppress(Exception):
+            await db.rollback()
 
 
 @dataclass
@@ -832,6 +889,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
+    termination = TerminationReason.UNKNOWN
 
     try:
         # Load agent configuration
@@ -947,8 +1005,10 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         if call_registered and call_sid:
             try:
                 await unregister_call(call_sid)
-                if call_failed:
-                    record_call_failed(agent_id, error_type="websocket_error")
+                if _our_side_failed(call_failed, termination):
+                    record_call_failed(
+                        agent_id, error_type="websocket_error" if call_failed else "pipeline_error"
+                    )
                 else:
                     record_call_completed(agent_id, duration_seconds=call_duration)
                 log.info(
@@ -958,6 +1018,18 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                 )
             except Exception:
                 log_exception(log, "call_unregistration_failed", None, call_sid=call_sid)
+        # After the registry, and independent of it: a Redis that is down must
+        # not leave the row ringing.
+        if call_sid:
+            await _close_call_record(
+                provider="twilio",
+                record_key=call_sid,
+                agent_id=agent_id,
+                failed=_our_side_failed(call_failed, termination),
+                duration_seconds=call_duration,
+                db=db,
+                log=log,
+            )
         log.info("twilio_websocket_closed", stream_sid=stream_sid, call_sid=call_sid)
 
 
@@ -1429,8 +1501,10 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         if call_registered and call_control_id:
             try:
                 await unregister_call(call_control_id)
-                if call_failed:
-                    record_call_failed(agent_id, error_type="websocket_error")
+                if _our_side_failed(call_failed, termination):
+                    record_call_failed(
+                        agent_id, error_type="websocket_error" if call_failed else "pipeline_error"
+                    )
                 else:
                     record_call_completed(agent_id, duration_seconds=call_duration)
                 log.info(
@@ -1442,6 +1516,20 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 log_exception(
                     log, "call_unregistration_failed", None, call_control_id=call_control_id
                 )
+
+        # After the registry, and independent of it: a Redis that is down must
+        # not leave the row ringing. Only for a stream that announced itself or
+        # carried audio: a socket that opened and said nothing is not a call.
+        if call_control_id or recorder.has_audio:
+            await _close_call_record(
+                provider="telnyx",
+                record_key=webhook_call_id or call_control_id,
+                agent_id=agent_id,
+                failed=_our_side_failed(call_failed, termination),
+                duration_seconds=call_duration,
+                db=db,
+                log=log,
+            )
 
         # Only for a call that actually carried something: a stream that
         # announced itself, audio that moved, or a failure worth recording. A
