@@ -48,7 +48,12 @@ from synthiq_caller.traces.meta import from_retell
 API = "https://api.retellai.com"
 
 _SPEECH_ROLES = {"agent", "user", "transfer_target"}
-_FINISHED = {"ended", "error"}
+# Retell's call_status values: registered, ongoing, ended, error (not_connected is listed without
+# a description). The transcript fields are documented as "Available after call ends", and only
+# "ended" is that point. "error" stops the wait for the call but is not claimed final: the docs
+# do not say what an errored call's record holds.
+_FINAL = {"ended"}
+_STOPPED = {"ended", "error", "not_connected"}
 
 
 def _entries(call: dict[str, Any]) -> list[Any]:
@@ -84,7 +89,7 @@ def parse_call(call: dict[str, Any], call_ref: str = "") -> Trace:
     trace = Trace(
         call_ref=call_ref or str(call.get("call_id") or ""),
         termination=str(call.get("disconnection_reason") or ""),
-        final=call.get("call_status") in _FINISHED,
+        final=call.get("call_status") in _FINAL,
         provider_meta=from_retell(call),
     )
     # tool_call_id -> where the call sits in trace.tool_calls, until its result arrives.
@@ -175,7 +180,7 @@ class RetellTraceReader:
                 )
                 if response.status_code == 200:
                     last = response.json()
-                    if last.get("call_status") in _FINISHED:
+                    if last.get("call_status") in _STOPPED:
                         break
                 elif response.status_code != 404:
                     response.raise_for_status()
