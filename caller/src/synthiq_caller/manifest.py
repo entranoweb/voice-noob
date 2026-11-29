@@ -43,13 +43,13 @@ import hashlib
 import json
 import os
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from synthiq_caller import completeness
+from synthiq_caller import attempts, completeness
 from synthiq_caller.chain import Chain, variables_in
 from synthiq_caller.clips import OVERRIDES_FILE, ClipBank
 from synthiq_caller.completeness import Unreadable, read_json, read_runs
@@ -419,6 +419,34 @@ def plan_units(
     return units
 
 
+def phone_identity(args: Any) -> dict[str, Any]:
+    """Who a phone batch rings and how, spelt one way. No credentials: numbers and an address.
+
+    A batch resumed against another ``--to`` would test a different line under the same name.
+    """
+    from synthiq_caller.numbers import allowed_numbers
+
+    raw = str(getattr(args, "allowed_numbers", "") or "")
+    try:
+        from synthiq_caller.phone_batch import environment
+
+        allowed: Any = sorted(allowed_numbers(raw, environment(getattr(args, "env_file", None))))
+    except Exception:  # noqa: BLE001 - an unreadable list is itself a difference to show
+        allowed = raw
+    url = str(getattr(args, "public_url", "") or "").strip().rstrip("/")
+    scheme, sep, rest = url.partition("://")
+    host, slash, path = rest.partition("/")
+    url = f"{scheme.lower()}{sep}{host.lower()}{slash}{path}"
+    return {
+        "to": str(getattr(args, "to", "") or "").strip(),
+        "from": str(getattr(args, "from_number", "") or "").strip(),
+        "allowed_numbers": allowed,
+        "public_url": url,
+        "record": not getattr(args, "no_record", False),
+        "audio": not getattr(args, "no_audio", False),
+    }
+
+
 def settings_for(
     args: Any,
     directory: str | Path,
@@ -452,6 +480,7 @@ def settings_for(
             trace="" if getattr(args, "no_trace", False) else (getattr(args, "trace", "") or ""),
             profile_path=getattr(args, "target", ""),
         ),
+        "phone": phone_identity(args) if leg == "phone" else {},
         "allow": {
             name: bool(getattr(args, name, False))
             for name in (
@@ -514,13 +543,20 @@ class Resume:
     skip: set[tuple[str, str, int]]
     ran: int
     chains: int
+    # Slots whose call was started (an attempt note exists) but whose run was never stored:
+    # the call may have rung. Not in ``remaining`` unless the operator asked to dial them again.
+    unrecorded: list[dict[str, Any]] = field(default_factory=list)
+    # Those same slots when ``--redial-unrecorded`` put them back in ``remaining``.
+    redialled: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _unit(kind: str, file: Any, repeat: Any) -> tuple[str, str, int]:
     return kind, str(file), repeat if isinstance(repeat, int) else 0
 
 
-def plan_resume(directory: str | Path, settings: dict[str, Any]) -> Resume:
+def plan_resume(
+    directory: str | Path, settings: dict[str, Any], *, redial_unrecorded: bool = False
+) -> Resume:
     """Work out what is left of an unfinished batch, or raise ``ResumeRefused`` and say why.
 
     Raises ``completeness.Unreadable`` (naming each file) when a stored file is torn:
@@ -591,12 +627,24 @@ def plan_resume(directory: str | Path, settings: dict[str, Any]) -> Resume:
                 "continue from the middle; move those run files out and start the chain again "
                 "in a new directory. Nothing was placed."
             )
-    remaining = [
-        unit
-        for unit in entry["plan"].get("units", [])
-        if _unit(unit.get("kind", "run"), unit.get("file"), unit.get("repeat")) not in done
-    ]
-    return Resume(batch, remaining, done, ran, chains)
+    tried = attempts.read_all(root)
+    remaining: list[dict[str, Any]] = []
+    unrecorded: list[dict[str, Any]] = []
+    redialled: list[dict[str, Any]] = []
+    skip = set(done)
+    for unit in entry["plan"].get("units", []):
+        key = _unit(unit.get("kind", "run"), unit.get("file"), unit.get("repeat"))
+        if key in done:
+            continue
+        if key in tried:
+            if not redial_unrecorded:
+                # Started, never stored: it may have rung. Placing it again could ring twice.
+                unrecorded.append(unit)
+                skip.add(key)
+                continue
+            redialled.append(unit)
+        remaining.append(unit)
+    return Resume(batch, remaining, skip, ran, chains, unrecorded, redialled)
 
 
 def reopen_batch(directory: str | Path, resume: Resume, *, argv: list[str], stored: int) -> None:

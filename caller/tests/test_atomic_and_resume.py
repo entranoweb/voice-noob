@@ -16,7 +16,7 @@ import pytest
 from test_manifest import LOOKUP, SCRIPT, stored
 from test_post_merge_review import write_clips
 
-from synthiq_caller import cli, completeness, line_guard
+from synthiq_caller import attempts, batchlock, cli, completeness, line_guard
 from synthiq_caller.jsonio import write_json, write_new_json
 from synthiq_caller.line_guard import LineGuard
 
@@ -225,11 +225,21 @@ def run_files(out: Path) -> list[str]:
     return sorted(p.name for p in out.glob("run-*.json"))
 
 
-def interrupted(root: Path, *, lose: tuple[int, ...] = (3,), kill: bool = True) -> Path:
-    """A batch of three that stopped: the runs in ``lose`` never got stored."""
+def interrupted(
+    root: Path, *, lose: tuple[int, ...] = (3,), kill: bool = True, placed: bool = False
+) -> Path:
+    """A batch of three that stopped: the runs in ``lose`` never got stored.
+
+    Their calls were never started, so their attempt notes go too. ``placed=True`` keeps the
+    notes: the call was started and the process died before the run was written.
+    """
     out = root / "runs"
     for number in lose:
-        (out / f"run-{number:03d}.json").unlink()
+        path = out / f"run-{number:03d}.json"
+        if not placed:
+            made = json.loads(path.read_text(encoding="utf-8"))
+            (out / attempts._name("run", made["scenario_file"], made["repeat"])).unlink()
+        path.unlink()
     (out / "batch.json").unlink()
     document = stored(out, "manifest.json")
     entry = document["entries"][0]
@@ -494,10 +504,185 @@ def test_resume_gives_every_call_the_guard_built_from_its_own_flags(
     assert seen[0].min_gap_s == 37.0 and seen[0].lock_dir == phone.locks
 
 
-def test_resume_over_the_phone_still_meets_the_dial_guard(phone: Any) -> None:
+# --- a call placed whose run was never stored is not placed again ---------------------------
+
+
+def counted_legs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    dialled: list[str] = []
+    real = cli._build_fake
+
+    def counting(args: Any, scenario_file: str) -> Any:
+        dialled.append(scenario_file)
+        return real(args, scenario_file)
+
+    monkeypatch.setattr(cli, "_build_fake", counting)
+    return dialled
+
+
+def test_the_attempt_is_on_disk_before_the_leg_is_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[list[str]] = []
+    real = cli._build_fake
+
+    def looking(args: Any, scenario_file: str) -> Any:
+        seen.append(sorted(p.name for p in (tmp_path / "runs").glob("attempt-*.json")))
+        return real(args, scenario_file)
+
+    monkeypatch.setattr(cli, "_build_fake", looking)
+    code, out = rehearsed(tmp_path, count=2)
+    assert code == 0
+    assert [len(names) for names in seen] == [1, 2]  # each call's note exists as it is placed
+    note = json.loads((out / seen[0][0]).read_text(encoding="utf-8"))
+    assert note["kind"] == "run" and note["file"] == NAMES[0] and note["repeat"] == 1
+
+
+def stored_then_died(work: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Place the third call and die as its run file is written: a call that may have rung."""
+    out = interrupted(work, placed=True)
+    from synthiq_caller import batch
+
+    def die(*_: Any, **__: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(batch, "write_new_run", die)
+    assert resume(work, out, "--redial-unrecorded") == 130
+    monkeypatch.undo()
+    assert run_files(out) == ["run-001.json", "run-002.json"]
+    assert (out / attempts._name("run", NAMES[2], 1)).exists()
+    return out
+
+
+def test_resume_does_not_redial_a_call_that_was_started_but_never_stored(
+    work: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = stored_then_died(work, monkeypatch)
+    dialled = counted_legs(monkeypatch)
+    capsys.readouterr()
+    resume(work, out)
+    shown = capsys.readouterr().out
+    assert dialled == []  # no leg was built for it: nothing was dialled
+    assert run_files(out) == ["run-001.json", "run-002.json"]
+    assert "placed, outcome not recorded" in shown or "NOT dialled again" in shown
+    assert "not placed again" not in shown
+    held = stored(out, "manifest.json")["entries"][0]["held_back"]
+    assert [h["file"] for h in held] == [NAMES[2]]
+    assert "outcome not recorded" in held[0]["reason"]
+    blocked = stored(out, "batch.json")["blocked"]
+    assert [b["scenario_file"] for b in blocked] == [NAMES[2]]  # counted in the summary
+
+
+def test_redial_unrecorded_dials_it_again_when_asked(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = stored_then_died(work, monkeypatch)
+    dialled = counted_legs(monkeypatch)
+    assert resume(work, out, "--redial-unrecorded") == 0
+    assert dialled == [NAMES[2]]
+    assert run_files(out) == ["run-001.json", "run-002.json", "run-003.json"]
+
+
+def test_redial_unrecorded_without_resume_is_refused(
+    work: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    capsys.readouterr()
+    code = cli.main(
+        [
+            "batch",
+            str(work / "set"),
+            "--clips",
+            str(work / "bank"),
+            "--leg",
+            "fake",
+            "--out",
+            str(work / "new"),
+            "--redial-unrecorded",
+        ]
+    )
+    assert code == 2 and "--resume" in capsys.readouterr().err
+    assert not (work / "new").exists()
+
+
+def test_a_batch_directory_takes_one_process_at_a_time(
+    work: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = interrupted(work)
+    dialled = counted_legs(monkeypatch)
+    capsys.readouterr()
+    with batchlock.hold(out):
+        assert resume(work, out) == 2
+    shown = capsys.readouterr().err
+    assert "ERROR" in shown and "another batch is running" in shown
+    assert dialled == [] and run_files(out) == ["run-001.json", "run-002.json"]
+    assert resume(work, out) == 0  # released with the first process: the next can go
+
+
+def test_a_fresh_batch_into_a_held_directory_is_refused_too(
+    work: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = work / "held"
+    capsys.readouterr()
+    with batchlock.hold(out):
+        code = cli.main(
+            [
+                "batch",
+                str(work / "set"),
+                "--clips",
+                str(work / "bank"),
+                "--out",
+                str(out),
+                "--leg",
+                "fake",
+            ]
+        )
+    assert code == 2 and "another batch is running" in capsys.readouterr().err
+    assert list(out.iterdir()) == []
+
+
+def test_resume_refuses_another_phone_target(
+    phone: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
     out = interrupted(phone.root, lose=(3,))
     arguments = phone.arguments("--resume", str(out))
-    arguments[arguments.index("--allowed-numbers") + 1] = "+447700900003"
-    with pytest.raises(SystemExit, match="not on the list"):
-        cli.main(arguments)
+    other = "+447700900004"
+    arguments[arguments.index("--to") + 1] = other
+    arguments[arguments.index("--allowed-numbers") + 1] = f"{TO},{other}"
+    capsys.readouterr()
+    assert cli.main(arguments) == 2
+    shown = capsys.readouterr().err
+    assert "phone.to" in shown and "ERROR" in shown
+    assert run_files(out) == ["run-001.json", "run-002.json"]  # nothing was placed
+
+
+@pytest.mark.parametrize(
+    "flag, value, key",
+    [
+        ("--from", "+447700900005", "phone.from"),
+        ("--public-url", "https://other.example.invalid", "phone.public_url"),
+    ],
+)
+def test_resume_refuses_another_phone_setting(
+    phone: Any, capsys: pytest.CaptureFixture[str], flag: str, value: str, key: str
+) -> None:
+    out = interrupted(phone.root, lose=(3,))
+    arguments = phone.arguments("--resume", str(out))
+    arguments[arguments.index(flag) + 1] = value
+    capsys.readouterr()
+    assert cli.main(arguments) == 2
+    assert key in capsys.readouterr().err
     assert run_files(out) == ["run-001.json", "run-002.json"]
+
+
+def test_resume_refuses_a_changed_allow_list_or_recording_flag(
+    phone: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = interrupted(phone.root, lose=(3,))
+    capsys.readouterr()
+    assert cli.main(phone.arguments("--resume", str(out), "--no-record")) == 2
+    assert "phone.record" in capsys.readouterr().err
+    assert cli.main(phone.arguments("--resume", str(out), "--no-audio")) == 2
+    assert "phone.audio" in capsys.readouterr().err
+    arguments = phone.arguments("--resume", str(out))
+    arguments[arguments.index("--allowed-numbers") + 1] = f"{TO},+447700900004"
+    assert cli.main(arguments) == 2
+    assert "phone.allowed_numbers" in capsys.readouterr().err

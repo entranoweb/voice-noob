@@ -45,6 +45,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from synthiq_caller import attempts
 from synthiq_caller.chain import (
     Chain,
     MissingVariable,
@@ -580,6 +581,17 @@ async def run_batch(
             raise NotRun(f"before hook: {error}") from error
         reader: TraceReader | None = None
         leg: Leg | None = None
+        # Written, whole and synced, before the leg can dial: if the process dies from here on,
+        # a resume sees that this slot was tried and does not ring the line again.
+        link = extra.get("chain")
+        attempts.record(
+            out,
+            "chain" if isinstance(link, dict) else "run",
+            file,
+            repeat,
+            call=str(link.get("id", "")) if isinstance(link, dict) else "",
+            batch=batch_id,
+        )
         try:
             leg, reader = make_leg_for(file) if make_leg_for is not None else make_leg()
             director = Director(scenario, leg, clips, turn_settings=turn_settings)

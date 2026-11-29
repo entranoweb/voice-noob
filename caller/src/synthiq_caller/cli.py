@@ -35,10 +35,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from synthiq_caller import completeness, line_guard, manifest
+from synthiq_caller import batchlock, completeness, line_guard, manifest
 from synthiq_caller.batch import (
     ALLOWED,
     BatchResult,
+    Blocked,
     Hooks,
     NameBudget,
     NoHooks,
@@ -758,8 +759,6 @@ def _load_set(
 
 
 def _batch(args: argparse.Namespace) -> int:
-    from synthiq_caller.target import exceeds_allowance
-
     if args.resume:
         if args.out and Path(args.out).resolve() != Path(args.resume).resolve():
             raise manifest.ResumeRefused(
@@ -769,6 +768,16 @@ def _batch(args: argparse.Namespace) -> int:
         args.out = args.resume
     elif not args.out:
         raise ValueError("batch needs --out DIR for the runs, or --resume DIR to finish a batch")
+    if args.redial_unrecorded and not args.resume:
+        raise ValueError("--redial-unrecorded only means something with --resume DIR")
+    if args.dry_run:
+        return _batch_locked(args)  # places nothing and writes nothing
+    with batchlock.hold(args.out):
+        return _batch_locked(args)
+
+
+def _batch_locked(args: argparse.Namespace) -> int:
+    from synthiq_caller.target import exceeds_allowance
 
     target = _target(args)
     if exceeds_allowance(target, args.allow_mutating):
@@ -837,7 +846,9 @@ def _batch(args: argparse.Namespace) -> int:
         # Reading the stored batch places nothing, so it runs before the phone leg opens; the
         # guards below then see only the calls still to place.
         resumed = manifest.plan_resume(
-            out, manifest.settings_for(args, args.scenarios, scenarios, chains, bank)
+            out,
+            manifest.settings_for(args, args.scenarios, scenarios, chains, bank),
+            redial_unrecorded=args.redial_unrecorded,
         )
     phone = None
     if args.leg == "phone":
@@ -868,9 +879,32 @@ def _batch(args: argparse.Namespace) -> int:
         batch_id = resumed.entry_id
         result.ran, result.chains = resumed.ran, resumed.chains
         print(
-            f"RESUMING batch {batch_id}: {len(resumed.skip)} call(s) already stored are not "
-            f"placed again; {len(resumed.remaining)} to place."
+            f"RESUMING batch {batch_id}: {resumed.ran + resumed.chains} stored call(s) stay as "
+            f"they are; {len(resumed.remaining)} to place."
         )
+        names = {file: s.name for file, s in scenarios} | {file: c.name for file, c in chains}
+        for unit in resumed.unrecorded:
+            result.blocked.append(
+                Blocked(
+                    str(unit["file"]),
+                    names.get(str(unit["file"]), ""),
+                    int(unit["repeat"]),
+                    "placed, outcome not recorded: the call was started but the process stopped "
+                    "before its result was stored, so it may have rung; not checked and not "
+                    "dialled again (--redial-unrecorded dials it again)",
+                )
+            )
+        if resumed.unrecorded:
+            print(
+                f"{len(resumed.unrecorded)} call(s) were placed but their outcome was never "
+                "recorded. They are NOT dialled again and are counted as not run; pass "
+                "--redial-unrecorded to dial them again."
+            )
+        if resumed.redialled:
+            print(
+                f"--redial-unrecorded: {len(resumed.redialled)} slot(s) that may already have "
+                "rung are dialled again."
+            )
     else:
         batch_id = manifest.open_for(args, out, args.scenarios, scenarios, chains, bank)
     status = "interrupted"
@@ -1166,8 +1200,15 @@ def _main(argv: list[str] | None = None) -> int:
         metavar="DIR",
         help="finish an interrupted batch in DIR: place only the calls it has no run for. Refused "
         "(exit 2) if the scenarios or settings are not the ones it began with, or if a chain "
-        "was cut off half-way. A call that was in flight when it stopped left no run and is "
-        "placed again; every stored call stays as it is",
+        "was cut off half-way. Every stored call stays as it is. A call that was started but "
+        "left no run (the process stopped in flight) may already have rung: it is NOT dialled "
+        "again, and is counted as not run (see --redial-unrecorded)",
+    )
+    bat.add_argument(
+        "--redial-unrecorded",
+        action="store_true",
+        help="with --resume: also dial again the calls that were started but left no run. "
+        "They may already have rung, so a real line can ring twice for one planned call",
     )
     bat.add_argument("--env-file", default=None)
     add_region_argument(bat)
