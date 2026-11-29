@@ -95,6 +95,7 @@ class _LiveSession:
         self.closed = asyncio.Event()
         self.closed_at: float | None = None
         self.audio_in = 0
+        self.greetings = 0
         self.tool_started = False
         self.tool_finished = False
         self.tool_cancelled = False
@@ -111,6 +112,7 @@ class _LiveSession:
         self.audio_in += 1
 
     async def trigger_initial_greeting(self) -> bool:
+        self.greetings += 1
         return True
 
     async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
@@ -196,6 +198,8 @@ def limits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "CALL_MAX_DURATION_S", 30.0)
     monkeypatch.setattr(settings, "CALL_IDLE_TIMEOUT_S", 0.0)
     monkeypatch.setattr(settings, "CALL_TOOL_GRACE_S", 5.0)
+    # These tests never send session.updated; the wait for it has its own tests.
+    monkeypatch.setattr(settings, "REALTIME_SESSION_READY_TIMEOUT_S", 30.0)
 
 
 @pytest_asyncio.fixture
@@ -308,6 +312,63 @@ async def _no_bridge_tasks_left() -> None:
     await asyncio.sleep(0.05)
     names = {t.get_name() for t in asyncio.all_tasks() if not t.done()}
     assert not names & {"carrier_to_model", "model_to_carrier", "call_registration"}, names
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestSessionNeverBecomesReady:
+    """The greeting waits for ``session.updated``; the wait is bounded."""
+
+    @pytest.mark.asyncio
+    async def test_no_session_updated_ends_the_call_without_greeting(
+        self, open_call: Any, registry: dict[str, list[str]], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "REALTIME_SESSION_READY_TIMEOUT_S", 0.3)
+        async with open_call.call() as call:
+            session = _session()
+            with structlog.testing.capture_logs() as logs:
+                # A race the call survives, so only the timeout can end this one.
+                session.connection.push(
+                    "error",
+                    error=SimpleNamespace(
+                        type="invalid_request_error",
+                        code="conversation_already_has_active_response",
+                        message="race",
+                    ),
+                )
+                assert await _carrier_closed(call, deadline_s=2.0) == 1000
+                await _closed_within(session, HANG_UP_BUDGET_S)
+
+        # Greeting on a session still on PCM16/24k would be noise on the line.
+        assert session.greetings == 0
+        assert (await open_call.record()).termination_reason == "pipeline_error"
+        not_ready = [e for e in logs if e.get("event") == "realtime_session_not_ready"]
+        assert len(not_ready) == 1, logs
+        assert not_ready[0]["log_level"] == "error"
+        assert not_ready[0]["timeout_s"] == 0.3
+        assert not_ready[0]["last_provider_error"]["error_code"] == (
+            "conversation_already_has_active_response"
+        )
+        assert registry["unregistered"] == [open_call.provider_call_id]
+        await _no_bridge_tasks_left()
+
+    @pytest.mark.asyncio
+    async def test_a_session_that_confirms_in_time_is_greeted_and_stays_up(
+        self, open_call: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "REALTIME_SESSION_READY_TIMEOUT_S", 0.5)
+        async with open_call.call() as call:
+            session = _session()
+            await asyncio.sleep(0.2)
+            session.connection.push("session.updated")
+            # Well past the deadline the call would have had without the event.
+            await asyncio.sleep(0.6)
+
+            assert session.greetings == 1
+            assert not session.closed.is_set(), "a ready session was hung up on"
+            await call.stop()
+            await _closed_within(session, HANG_UP_BUDGET_S)
+
+        assert (await open_call.record()).termination_reason == "caller_hangup"
 
 
 @pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
