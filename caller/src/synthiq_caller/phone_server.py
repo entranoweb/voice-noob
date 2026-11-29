@@ -33,7 +33,7 @@ from synthiq_caller.jsonio import next_index, write_new_json
 from synthiq_caller.legs.fake_twilio import FakeTwilio
 from synthiq_caller.legs.twilio_media import CallNotConnected, PhoneConfig, TwilioMediaLeg
 from synthiq_caller.manifestcsv import ManifestError
-from synthiq_caller.numbers import ALLOWED_ENV, allowed_numbers, is_allowed
+from synthiq_caller.numbers import ALLOWED_ENV, allowed_numbers, is_allowed, is_e164
 from synthiq_caller.scenario import Scenario, load_scenario
 from synthiq_caller.transcribe import (
     DeepgramTranscriber,
@@ -142,6 +142,9 @@ def _summary(record: RunRecord, leg: TwilioMediaLeg) -> list[str]:
 
 async def run_real(args: argparse.Namespace, scenario: Scenario, env: Mapping[str, str]) -> int:
     credentials = Credentials.from_env(env)
+    for flag, number in (("--to", args.to), ("--from", args.from_number)):
+        if not is_e164(number):
+            raise UsageError(f"{flag} {number!r} is not written as +<country><number>")
     allowed = allowed_numbers(args.allowed_numbers, env)
     if not is_allowed(args.to, allowed):
         raise UsageError(
@@ -196,6 +199,9 @@ async def run_real(args: argparse.Namespace, scenario: Scenario, env: Mapping[st
 
 
 async def run_dry(args: argparse.Namespace, scenario: Scenario) -> int:
+    for flag, number in (("--to", args.to), ("--from", args.from_number)):
+        if number and not is_e164(number):
+            raise UsageError(f"{flag} {number!r} is not written as +<country><number>")
     lines = agent_lines_for_dry_run(scenario, args.agent_lines)
     # Patient enough that a pause inside a recorded answer is not taken for its end.
     fake = FakeTwilio(agent_lines=[0.6] * len(lines), caller_quiet_s=1.0, patience_s=8.0)
@@ -206,6 +212,7 @@ async def run_dry(args: argparse.Namespace, scenario: Scenario) -> int:
             listen_host="127.0.0.1",
             listen_port=0,
             record=not args.no_record,
+            dry_run=True,
         ),
         fake,
         auth_token="dry-run",  # noqa: S106 - no request is signed in a dry run

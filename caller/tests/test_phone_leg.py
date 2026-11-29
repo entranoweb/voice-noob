@@ -44,6 +44,7 @@ async def make_leg(
             listen_port=0,
             answer_timeout_s=answer_timeout_s,
             stream_grace_s=0.0,
+            dry_run=True,
         ),
         fake,
         auth_token=TOKEN,
@@ -285,12 +286,13 @@ async def test_an_unanswered_call_fails_loudly_and_is_ended() -> None:
     fake = FakeTwilio(agent_lines=[], answer=False)
     leg = TwilioMediaLeg(
         PhoneConfig(
-            to_number="+441",
-            from_number="+442",
+            to_number="+441111111111",
+            from_number="+442222222222",
             listen_host="127.0.0.1",
             listen_port=0,
             answer_timeout_s=1,
             stream_grace_s=0.0,
+            dry_run=True,
         ),
         fake,
         auth_token=TOKEN,
