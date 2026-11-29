@@ -557,7 +557,8 @@ class TelnyxService(TelephonyProvider):
     def generate_answer_response(self, websocket_url: str, agent_id: str | None = None) -> str:  # noqa: ARG002
         """Generate TeXML response to answer a call and stream to WebSocket.
 
-        Three attributes here are load-bearing and none of them are optional:
+        Five attributes here are load-bearing and none of them are optional
+        (attributes per https://developers.telnyx.com/docs/voice/programmable-voice/texml-verbs/stream):
 
         ``bidirectionalMode="rtp"``
             Telnyx defaults this to ``mp3``. On the default, audio the agent
@@ -572,6 +573,17 @@ class TelnyxService(TelephonyProvider):
 
         ``bidirectionalSamplingRate="8000"``
             8 kHz, matching PCMU on the PSTN.
+
+        ``codec="PCMU"``
+            The inbound leg. Telnyx defaults it to ``default``, the call's own
+            codec, which can be PCMA or G722 if negotiated. The bridge decodes
+            inbound audio as G.711 µ-law, so pin it.
+
+        ``enableReconnect="false"``
+            Telnyx defaults this to true and, after a disconnect, reconnects to
+            the same URL, query string included. The stream token in that URL is
+            single-use, so the reconnect is refused and the call is left
+            half-dead. Turning it off ends the stream cleanly instead.
 
         ``<Hangup/>`` closes the leg the moment the stream ends. Telnyx documents
         ``<Connect>`` as running the *next* instruction once the connected service
@@ -595,7 +607,7 @@ class TelnyxService(TelephonyProvider):
         texml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Connect>
-        <Stream url="{escaped_ws_url}" bidirectionalMode="rtp" bidirectionalCodec="PCMU" bidirectionalSamplingRate="8000" />
+        <Stream url="{escaped_ws_url}" codec="PCMU" enableReconnect="false" bidirectionalMode="rtp" bidirectionalCodec="PCMU" bidirectionalSamplingRate="8000" />
     </Connect>
     <Hangup/>
 </Response>"""

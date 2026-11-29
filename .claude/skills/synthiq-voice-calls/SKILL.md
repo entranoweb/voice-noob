@@ -101,7 +101,8 @@ In the answer document, `bidirectionalMode="rtp"` is load-bearing: Telnyx
 defaults it to `mp3`, and on the default the µ-law this bridge sends back is
 read as an MP3 stream — the caller hears silence while the logs show audio
 being written. `bidirectionalCodec="PCMU"` and
-`bidirectionalSamplingRate="8000"` match the PSTN and the Realtime session.
+`bidirectionalSamplingRate="8000"` match the PSTN and the Realtime session, and
+`codec="PCMU"` pins the inbound leg, which otherwise follows the call's codec.
 
 ## 4. Signature verification fails closed
 
@@ -140,8 +141,17 @@ whose instances do not share one `SECRET_KEY` refuses its own calls, because
 the webhook and the socket can land on different instances. And if a carrier
 ever stops passing the query string through, every Telnyx call closes 4401 —
 loudly (HTTP 403 on every upgrade, `telnyx_stream_token_rejected
-reason=missing` in the log), not silently. That the Telnyx TeXML `<Stream>` preserves the query string has
-still only been exercised by the rehearsal, never by the carrier.
+reason=missing` in the log), not silently. Whether the Telnyx TeXML `<Stream>`
+preserves the query string has still never been exercised by the carrier. The
+TeXML `<Stream>` page says nothing about query strings. The indirect evidence is
+that Telnyx's media-streaming page says it signs the exact stream URL "including
+any query string" and reconnects to it, and that other TeXML integrations carry
+routing keys in `?` parameters. Treat it as likely, not proven.
+
+The token is single-use, so the answer document sets `enableReconnect="false"`
+(Telnyx defaults it to true and reconnects to the same URL, which would be
+refused). A dropped stream ends the call rather than reconnecting. It also pins
+the inbound `codec="PCMU"`.
 
 ## 5. The OpenAI key is per workspace
 
