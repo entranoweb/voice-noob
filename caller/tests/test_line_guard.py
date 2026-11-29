@@ -216,7 +216,9 @@ def test_the_call_cap_refuses_more_than_the_limit_unless_overridden() -> None:
     with pytest.raises(SystemExit, match="--max-calls"):
         check_call_cap(DEFAULT_MAX_CALLS + 1, 1, max_calls=DEFAULT_MAX_CALLS, allow_many=False)
     with pytest.raises(SystemExit, match="--repeats"):
-        check_call_cap(MAX_REPEATS + 1, MAX_REPEATS + 1, max_calls=DEFAULT_MAX_CALLS, allow_many=False)
+        check_call_cap(
+            MAX_REPEATS + 1, MAX_REPEATS + 1, max_calls=DEFAULT_MAX_CALLS, allow_many=False
+        )
     check_call_cap(500, 50, max_calls=500, allow_many=True)
 
 
