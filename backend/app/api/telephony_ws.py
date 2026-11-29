@@ -76,10 +76,15 @@ from app.monitoring.metrics import (
     record_call_failed,
     record_call_initiated,
     record_fatal_provider_error,
+    record_first_audio,
 )
 from app.services.call_context import load_call_context
 from app.services.call_registry import is_shutting_down, register_call, unregister_call
-from app.services.gpt_realtime import GPTRealtimeSession, RealtimeConnectError
+from app.services.gpt_realtime import (
+    GPTRealtimeSession,
+    RealtimeConnectError,
+    provider_error_fields,
+)
 
 router = APIRouter(prefix="/ws/telephony", tags=["telephony-ws"])
 logger = structlog.get_logger()
@@ -248,6 +253,10 @@ class _BridgeState:
     # The last ``error`` event the provider sent, benign or not, so a session
     # that never became ready can say what the provider last complained about.
     last_provider_error: dict[str, Any] | None = None
+    # When the carrier's ``start`` frame arrived, and whether the first
+    # assistant audio sent back has been timed (once per call).
+    stream_started_at: float | None = None
+    first_audio_timed: bool = False
 
     def __post_init__(self) -> None:
         self.tools_idle.set()
@@ -258,6 +267,17 @@ class _BridgeState:
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
+
+    def stream_started(self) -> None:
+        if self.stream_started_at is None:
+            self.stream_started_at = time.monotonic()
+
+    def first_audio_sent(self, carrier: str, tier: object) -> None:
+        """Time stream start to the first assistant audio handed to the carrier."""
+        if self.first_audio_timed or self.stream_started_at is None:
+            return
+        self.first_audio_timed = True
+        record_first_audio(carrier, tier, time.monotonic() - self.stream_started_at)
 
     @contextlib.asynccontextmanager
     async def tool_call(self, name: str = "") -> AsyncIterator[None]:
@@ -384,22 +404,24 @@ BENIGN_PROVIDER_ERROR_CODES = frozenset(
 )
 
 
-def _provider_error_ends_call(event: Any, log: Any, state: _BridgeState | None = None) -> bool:
+def _provider_error_ends_call(
+    event: Any,
+    log: Any,
+    state: _BridgeState | None = None,
+    openai_session_id: str | None = None,
+) -> bool:
     """Log an OpenAI Realtime ``error`` event and say whether the call must end.
 
-    The payload is ``{"error": {"type", "code", "message", "param"}}``. ``param``
-    is left out: it names the offending field and can quote what was sent.
+    The payload is ``{"error": {"type", "code", "message", "param", "event_id"}}``;
+    see ``provider_error_fields`` for what is logged. ``log`` carries the call id
+    and ``openai_session_id`` is OpenAI's own id for the session, so one line
+    joins both sides.
 
     A code on the benign allowlist is logged at WARNING and counted; anything
     else is logged at ERROR and ends the call.
     """
-    error = getattr(event, "error", None)
-    code = getattr(error, "code", None)
-    fields = {
-        "error_type": getattr(error, "type", None),
-        "error_code": code,
-        "error_message": getattr(error, "message", None),
-    }
+    code = getattr(getattr(event, "error", None), "code", None)
+    fields = provider_error_fields(event, openai_session_id)
     if state is not None:
         state.last_provider_error = fields
     if code in BENIGN_PROVIDER_ERROR_CODES:
@@ -709,7 +731,7 @@ async def _run_tool_call(
 
     Returns whether the tool asked for the call to end.
     """
-    log.info("handling_function_call", call_id=event.call_id, name=event.name)
+    log.info("handling_function_call", tool_call_id=event.call_id, name=event.name)
     started_at = time.monotonic()
     if state is None:
         result = await realtime_session.handle_function_call_event(event)
@@ -1038,8 +1060,13 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
     frame_start = start_frame.get("start")
     frame_sid = frame_start.get("callSid") if isinstance(frame_start, dict) else None
     row_key: str = frame_sid if isinstance(frame_sid, str) else ""
+    if row_key:
+        log = log.bind(call_id=row_key)
     clock = _CallClock()
     clock.start()  # the start frame has been read: that is when the call began
+    # Same instant, on the clock the first-audio histogram reads. Taken here,
+    # before the model connects, so a slow or retried connect is in the number.
+    stream_started_at = time.monotonic()
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
@@ -1114,9 +1141,11 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                 agent_config=agent_config,
                 session_id=session_id,
                 workspace_id=workspace_id,
+                call_id=row_key or None,
             ) as realtime_session:
                 # Handle Twilio media stream and capture call_sid
                 call_sid, termination = await _handle_twilio_stream(
+                    stream_started_at=stream_started_at,
                     websocket=websocket,
                     realtime_session=realtime_session,
                     log=log,
@@ -1221,6 +1250,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
     enable_transcript: bool = False,
     on_call_start: Any | None = None,
     initial_start: dict[str, Any] | None = None,
+    stream_started_at: float | None = None,
 ) -> tuple[str, TerminationReason]:
     """Handle Twilio Media Stream messages.
 
@@ -1240,7 +1270,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
     stream_sid = ""
     call_sid = ""
     should_end_call = False  # Flag to signal call should end
-    state = _BridgeState()
+    state = _BridgeState(stream_started_at=stream_started_at)
     already_read: list[dict[str, Any]] = [initial_start] if initial_start else []
 
     async def twilio_to_realtime() -> None:
@@ -1263,6 +1293,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                     start_data = data.get("start", {})
                     stream_sid = start_data.get("streamSid", "")
                     call_sid = start_data.get("callSid", "")
+                    state.stream_started()
                     log.info(
                         "twilio_stream_started",
                         stream_sid=stream_sid,
@@ -1330,8 +1361,13 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                     if triggered:
                         log.info("initial_greeting_triggered_after_session_update")
 
+                elif event_type == "session.created":
+                    realtime_session.note_session_created(event)
+
                 elif event_type == "error":
-                    if _provider_error_ends_call(event, log, state):
+                    if _provider_error_ends_call(
+                        event, log, state, realtime_session.openai_session_id
+                    ):
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
 
@@ -1371,6 +1407,9 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                                 }
                             )
                         )
+                        state.first_audio_sent(
+                            "twilio", realtime_session.agent_config.get("pricing_tier")
+                        )
                         playback.sent(
                             getattr(event, "item_id", None),
                             getattr(event, "content_index", 0),
@@ -1395,7 +1434,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                 elif event_type == "response.function_call_arguments.done":
                     log.info(
                         "handling_function_call",
-                        call_id=event.call_id,
+                        tool_call_id=event.call_id,
                         name=event.name,
                     )
                     async with state.tool_call(event.name):
@@ -1508,6 +1547,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         agent_id=agent_id,
         session_id=session_id,
         webhook_call_id=webhook_call_id,
+        call_id=webhook_call_id or None,
         direction=direction.value,
     )
 
@@ -1550,6 +1590,10 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     call_control_id: str = ""
     call_start_time: float = time.time()
     clock = _CallClock()  # started by the stream's start frame
+    # The earliest the carrier is known to be there: the socket is accepted.
+    # Taken before the agent loads and the model connects, so a slow or retried
+    # connect is part of time to first audio (the start frame follows at once).
+    stream_started_at = time.monotonic()
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
@@ -1637,9 +1681,11 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 agent_config=agent_config,
                 session_id=session_id,
                 workspace_id=workspace_id,
+                call_id=webhook_call_id or None,
             ) as realtime_session:
                 # Handle Telnyx media stream and capture call_control_id
                 call_control_id, termination = await _handle_telnyx_stream(
+                    stream_started_at=stream_started_at,
                     websocket=websocket,
                     realtime_session=realtime_session,
                     log=log,
@@ -1750,6 +1796,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
     on_call_start: Any | None = None,
     recorder: AudioTurnRecorder | None = None,
     clock: _CallClock | None = None,
+    stream_started_at: float | None = None,
 ) -> tuple[str, TerminationReason]:
     """Handle Telnyx Media Stream messages.
 
@@ -1769,7 +1816,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
     stream_id = ""
     call_control_id = ""
     should_end_call = False  # Flag to signal call should end
-    state = _BridgeState()
+    state = _BridgeState(stream_started_at=stream_started_at)
 
     async def telnyx_to_realtime() -> None:
         """Forward audio from Telnyx to GPT Realtime."""
@@ -1784,6 +1831,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                 if event == "start":
                     if clock is not None:
                         clock.start()
+                    state.stream_started()
                     stream_id = data.get("stream_id", "")
                     start_data = data.get("start", {})
                     call_control_id = start_data.get("call_control_id", "")
@@ -1847,8 +1895,13 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                     if triggered:
                         log.info("initial_greeting_triggered_after_session_update")
 
+                elif event_type == "session.created":
+                    realtime_session.note_session_created(event)
+
                 elif event_type == "error":
-                    if _provider_error_ends_call(event, log, state):
+                    if _provider_error_ends_call(
+                        event, log, state, realtime_session.openai_session_id
+                    ):
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
 
@@ -1868,6 +1921,9 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                                     "media": {"payload": payload},
                                 }
                             )
+                        )
+                        state.first_audio_sent(
+                            "telnyx", realtime_session.agent_config.get("pricing_tier")
                         )
                         playback.sent(
                             getattr(event, "item_id", None),
