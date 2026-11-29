@@ -31,9 +31,9 @@ from synthiq_caller.line_guard import (
     planned_calls,
 )
 
-LINE = "+441111111111"
-OTHER = "+443333333333"
-FROM = "+442222222222"
+LINE = "+447700900111"
+OTHER = "+447700900333"
+FROM = "+447700900222"
 
 
 def leg_for(fake: FakeTwilio, guard: LineGuard | None, number: str = LINE) -> TwilioMediaLeg:
@@ -129,7 +129,7 @@ async def test_a_symlink_in_the_lock_directory_is_not_followed(tmp_path: Path) -
     target.write_text("keep me")
     directory = tmp_path / "locks"
     directory.mkdir(mode=0o700)
-    (directory / "line-441111111111.lock").symlink_to(target)
+    (directory / "line-447700900111.lock").symlink_to(target)
     with pytest.raises(LineBusy, match="symbolic link|not a regular"):
         await LineGuard(directory, min_gap_s=0.0).acquire(LINE)
     assert target.read_text() == "keep me"
