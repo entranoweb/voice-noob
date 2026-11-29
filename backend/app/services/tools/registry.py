@@ -57,6 +57,18 @@ class ToolRegistry:
         """Bind this registry to the verified caller of the current call."""
         self.call_context = call_context
 
+    def with_db(self, db: AsyncSession) -> "ToolRegistry":
+        """A registry for the same call that runs its tools on ``db``.
+
+        Lets a long-lived caller keep one registry for definitions and open a
+        short session per tool execution, instead of holding one for the call.
+        """
+        bound = ToolRegistry(
+            db, self.user_id, integrations=self.integrations, workspace_id=self.workspace_id
+        )
+        bound.set_call_context(self.call_context)
+        return bound
+
     def _get_ghl_tools(self) -> GoHighLevelTools | None:
         """Get GoHighLevel tools if credentials are available."""
         if self._ghl_tools:

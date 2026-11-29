@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.auth import user_id_to_uuid
 from app.core.config import settings
-from app.db.session import get_db
+from app.db.session import get_db, get_db_scope
 from app.main import app
 from app.models.agent import Agent
 from app.models.call_record import CallDirection, CallRecord, CallStatus
@@ -169,6 +169,7 @@ async def env(test_engine: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
             yield session
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_scope] = lambda: session_maker
     try:
         yield {
             "owner": owner,

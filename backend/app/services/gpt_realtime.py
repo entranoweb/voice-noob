@@ -1,9 +1,11 @@
 """GPT Realtime API service for Premium tier voice agents."""
 
+import contextlib
 import json
 import types
 import uuid
 from collections import defaultdict
+from collections.abc import AsyncIterator
 from typing import Any, Self
 
 import structlog
@@ -20,6 +22,7 @@ from app.core.auth import user_id_to_uuid
 from app.core.limits import MARKER_RESERVE, TRANSCRIPT_MAX_CHARS, truncation_marker
 from app.core.log_redaction import describe_value, log_exception, redact_arguments, scrub_text
 from app.core.safe_http import assert_public_url
+from app.db.session import DbScope
 from app.services.call_context import CallContext
 from app.services.realtime_models import input_transcription, realtime_model_for_tier
 from app.services.tools.registry import ToolRegistry
@@ -164,22 +167,39 @@ class GPTRealtimeSession:
 
     def __init__(
         self,
-        db: AsyncSession,
+        db: AsyncSession | None,
         user_id: int,
         agent_config: dict[str, Any],
         session_id: str | None = None,
         workspace_id: uuid.UUID | None = None,
+        *,
+        db_scope: DbScope | None = None,
     ) -> None:
         """Initialize GPT Realtime session.
 
         Args:
-            db: Database session
+            db: A database session shared by everything this session does, for
+                callers whose own session is short (the embed widget). A phone
+                call or a browser call passes ``db_scope`` instead and ``None``
+                here: the session lasts minutes, and a session held that long
+                keeps a pooled connection for all of them.
+            db_scope: Opens a short-lived session for each read or tool call, so
+                no connection is held while the model or the carrier is awaited.
             user_id: User ID (int, from users.id)
             agent_config: Agent configuration (system prompt, enabled integrations, etc.)
             session_id: Optional session ID
             workspace_id: Workspace UUID (required for API key isolation)
         """
-        self.db = db
+        if db_scope is None:
+            shared = db
+
+            @contextlib.asynccontextmanager
+            async def _borrowed() -> AsyncIterator[AsyncSession]:
+                yield shared  # type: ignore[misc]
+
+            self._db_scope: Any = _borrowed
+        else:
+            self._db_scope = db_scope
         self.user_id = user_id  # int for ToolRegistry (Contact queries)
         self.user_id_uuid = user_id_to_uuid(user_id)  # UUID for UserSettings queries
         self.workspace_id = workspace_id  # For workspace-isolated API key lookup
@@ -226,9 +246,23 @@ class GPTRealtimeSession:
 
         # Get user's API keys from settings (uses UUID)
         # Workspace isolation: only use workspace-specific API keys, no fallback
-        user_settings = await get_user_api_keys(
-            self.user_id_uuid, self.db, workspace_id=self.workspace_id
-        )
+        # One short session for everything read here, released before the
+        # key checks (which may resolve a hostname) and before the model is
+        # connected to.
+        async with self._db_scope() as db:
+            user_settings = await get_user_api_keys(
+                self.user_id_uuid, db, workspace_id=self.workspace_id
+            )
+            integrations: dict[str, Any] = {}
+            if user_settings and self.workspace_id:
+                integrations = await get_workspace_integrations(
+                    self.user_id_uuid, self.workspace_id, db
+                )
+            # The registry is only asked for tool definitions; every tool call
+            # runs on a registry bound to its own session (``handle_tool_call``).
+            self.tool_registry = ToolRegistry(
+                db, self.user_id, integrations=integrations, workspace_id=self.workspace_id
+            )
 
         if not user_settings:
             self.logger.warning("workspace_missing_settings", workspace_id=str(self.workspace_id))
@@ -273,18 +307,6 @@ class GPTRealtimeSession:
             self.client = AsyncOpenAI(api_key=user_settings.openai_api_key)
             self._azure_deployment_name = None
             self.logger.info("using_openai_direct")
-
-        # Get integration credentials for the workspace
-        integrations: dict[str, Any] = {}
-        if self.workspace_id:
-            integrations = await get_workspace_integrations(
-                self.user_id_uuid, self.workspace_id, self.db
-            )
-
-        # Initialize tool registry with enabled tools and workspace context
-        self.tool_registry = ToolRegistry(
-            self.db, self.user_id, integrations=integrations, workspace_id=self.workspace_id
-        )
 
         self.tool_registry.set_call_context(self.call_context)
 
@@ -358,10 +380,11 @@ class GPTRealtimeSession:
         if self.workspace_id:
             from app.models.workspace import Workspace
 
-            result = await self.db.execute(
-                select(Workspace).where(Workspace.id == self.workspace_id)
-            )
-            workspace = result.scalar_one_or_none()
+            async with self._db_scope() as db:
+                result = await db.execute(
+                    select(Workspace).where(Workspace.id == self.workspace_id)
+                )
+                workspace = result.scalar_one_or_none()
             if workspace and workspace.settings:
                 workspace_timezone = workspace.settings.get("timezone", "UTC")
 
@@ -479,7 +502,17 @@ class GPTRealtimeSession:
             return {"success": False, "error": "That tool is not available on this call"}
 
         # Execute tool via internal tool registry
-        result = await self.tool_registry.execute_tool(tool_name, arguments)
+        # On its own short session: the call's other tools and the audio loop
+        # share nothing with it, and the connection goes back to the pool when
+        # the tool is done instead of when the call is.
+        async with self._db_scope() as db:
+            registry = self.tool_registry.with_db(db)
+            try:
+                result = await registry.execute_tool(tool_name, arguments)
+            finally:
+                # The bound registry builds its integration clients lazily and
+                # is discarded with this call: close what it opened.
+                await registry.close()
 
         return result
 

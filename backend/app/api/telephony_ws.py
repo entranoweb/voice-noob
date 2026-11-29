@@ -30,6 +30,15 @@ The row of a call whose stream ends is closed here when no carrier status
 callback has closed it first (``finish_call_from_stream``): ``failed`` when our
 side ended the call, ``completed`` otherwise. A callback arriving afterwards
 finds the call ended and changes nothing.
+
+No database session lives as long as a call. A call lasts minutes, and a
+session that has run a statement holds its pooled connection until it commits or
+closes, so one held across the audio loop took a connection from every other
+request for the whole call: with the pool's size in concurrent calls, webhooks
+and the dashboard waited for a call to end. The handlers take a ``DbScope`` and
+open a session only for each read or write (loading the agent, the model
+session's key lookup, each tool call, each write at teardown), and close it
+before awaiting the model or the carrier again.
 """
 
 import asyncio
@@ -53,7 +62,7 @@ from app.core.limits import TRANSCRIPT_MAX_CHARS, truncate_with_marker
 from app.core.log_redaction import log_exception
 from app.core.stream_token import STREAM_TOKEN_REJECTED, verify_stream_token
 from app.core.stream_token_use import claim_stream_token
-from app.db.session import get_db
+from app.db.session import DbScope, get_db_scope
 from app.models.agent import Agent
 from app.models.call_record import CallRecord
 from app.models.workspace import AgentWorkspace
@@ -193,6 +202,29 @@ async def _truncate_to_playback(
         log_exception(log, "barge_in_truncate_failed", err)
 
 
+class _CallClock:
+    """How long the call lasted, from the carrier's start frame.
+
+    The frame is when the call began for the caller; the handler's entry is
+    earlier by the agent lookup and the model connect, and the wall clock can
+    step. Elapsed time is read off the monotonic clock, never negative, and is 0
+    for a stream that never announced itself.
+    """
+
+    def __init__(self, now: Callable[[], float] = time.monotonic) -> None:
+        self._now = now
+        self._started: float | None = None
+
+    def start(self) -> None:
+        if self._started is None:
+            self._started = self._now()
+
+    def elapsed(self) -> float:
+        if self._started is None:
+            return 0.0
+        return max(0.0, self._now() - self._started)
+
+
 @dataclass
 class _BridgeState:
     """What the two directions of one call share.
@@ -276,33 +308,30 @@ async def _close_call_record(
     agent_id: str,
     failed: bool,
     duration_seconds: float,
-    db: AsyncSession,
+    db_scope: DbScope,
     log: Any,
 ) -> None:
     """End the call's row now that its stream has ended, unless a callback did.
 
     Never raises: the call is over, and a database that fails here must not
-    change how the socket is torn down. A session left unusable by whatever
-    ended the call is rolled back first.
+    change how the socket is torn down. It runs on a session of its own, so
+    nothing a tool or a cancelled write left behind can poison it.
     """
     if not record_key:
         return
     try:
-        with contextlib.suppress(Exception):
-            await db.rollback()
-        closed = await finish_call_from_stream(
-            db,
-            provider=provider,
-            provider_call_id=record_key,
-            agent_id=uuid.UUID(agent_id),
-            failed=failed,
-            duration_seconds=int(duration_seconds),
-        )
+        async with db_scope() as db:
+            closed = await finish_call_from_stream(
+                db,
+                provider=provider,
+                provider_call_id=record_key,
+                agent_id=uuid.UUID(agent_id),
+                failed=failed,
+                duration_seconds=max(0, round(duration_seconds)),
+            )
         log.info("call_record_closed_on_stream_end", closed=closed, failed=failed)
     except Exception:
         log_exception(log, "call_record_close_failed", None)
-        with contextlib.suppress(Exception):
-            await db.rollback()
 
 
 @dataclass
@@ -816,20 +845,24 @@ async def save_termination_reason(
 
 
 async def _persist_step(
-    name: str, write: Callable[[], Coroutine[Any, Any, None]], db: AsyncSession, log: Any
+    name: str,
+    write: Callable[[AsyncSession], Coroutine[Any, Any, None]],
+    db_scope: DbScope,
+    log: Any,
 ) -> None:
-    """Run one write on its own, so a failure here does not skip the others.
+    """Run one write on a session of its own, so a failure does not skip the others.
 
-    A write that fails is rolled back and logged at ERROR. It does not fail the
-    call: the call already happened, and the failure is the database's, not the
-    conversation's.
+    A write that fails is rolled back (its session is closed) and logged at
+    ERROR. It does not fail the call: the call already happened, and the
+    failure is the database's, not the conversation's. A fresh session per step
+    also means a tool cancelled mid-query cannot leave the connection these
+    writes use invalidated.
     """
     try:
-        await write()
+        async with db_scope() as db:
+            await write(db)
     except Exception:
         log_exception(log, "call_persistence_failed", None, step=name)
-        with contextlib.suppress(Exception):
-            await db.rollback()
 
 
 async def _persist_call_artifacts(
@@ -839,7 +872,7 @@ async def _persist_call_artifacts(
     realtime_session: GPTRealtimeSession,
     recorder: AudioTurnRecorder | None,
     termination: TerminationReason,
-    db: AsyncSession,
+    db_scope: DbScope,
     log: Any,
 ) -> None:
     """Write what the call produced onto its record.
@@ -853,44 +886,31 @@ async def _persist_call_artifacts(
         log.warning("no_call_reference_nothing_persisted")
         return
 
-    # Read once, before any write: a rollback expires every loaded object, and a
-    # lazy load on the expired agent would fail the writes that follow.
     agent_id = agent.id
     store_transcript = agent.enable_transcript
-
-    # A tool cancelled mid-query (the grace period ran out) leaves the session's
-    # connection invalidated, and the session refuses every statement with
-    # PendingRollbackError until it is rolled back. The first write, the
-    # transcript, took that error and the rollback that followed only cleared it
-    # for the writes after, so the transcript was the one thing lost. Whatever
-    # that tool had pending is not committed with the call.
-    try:
-        await db.rollback()
-    except Exception:
-        log_exception(log, "pre_persist_rollback_failed", level="warning")
 
     if store_transcript:
         transcript = realtime_session.get_transcript()
         await _persist_step(
             "transcript",
-            lambda: save_transcript_to_call_record(
+            lambda db: save_transcript_to_call_record(
                 record_key, transcript, db, log, agent_id=agent_id
             ),
-            db,
+            db_scope,
             log,
         )
 
     if recorder is not None:
         await _persist_step(
             "turns",
-            lambda: save_turns_to_call_record(record_key, recorder, db, log, agent_id=agent_id),
-            db,
+            lambda db: save_turns_to_call_record(record_key, recorder, db, log, agent_id=agent_id),
+            db_scope,
             log,
         )
     await _persist_step(
         "termination_reason",
-        lambda: save_termination_reason(record_key, termination, db, log, agent_id=agent_id),
-        db,
+        lambda db: save_termination_reason(record_key, termination, db, log, agent_id=agent_id),
+        db_scope,
         log,
     )
 
@@ -940,11 +960,27 @@ async def save_transcript_to_call_record(
         log.warning("call_record_not_found_for_transcript", call_sid=call_sid)
 
 
+async def _load_agent_for_call(
+    db_scope: DbScope, agent_id: str
+) -> tuple[Agent | None, uuid.UUID | None]:
+    """The agent and its workspace, read on a session that is closed on return.
+
+    The agent comes back detached with its columns loaded, which is all the call
+    reads from it; nothing here is lazy-loaded after the session is gone.
+    """
+    async with db_scope() as db:
+        result = await db.execute(select(Agent).where(Agent.id == uuid.UUID(agent_id)))
+        agent = result.scalar_one_or_none()
+        if agent is None:
+            return None, None
+        return agent, await get_agent_workspace_id(agent.id, db)
+
+
 @router.websocket("/twilio/{agent_id}")
 async def twilio_media_stream(  # noqa: PLR0912, PLR0915
     websocket: WebSocket,
     agent_id: str,
-    db: AsyncSession = Depends(get_db),
+    db_scope: DbScope = Depends(get_db_scope),
 ) -> None:
     """WebSocket endpoint for Twilio Media Streams.
 
@@ -981,7 +1017,13 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
 
     stream_sid: str = ""
     call_sid: str = ""
-    call_start_time: float = time.time()
+    # The authenticated start frame already names the call, so a setup that
+    # fails before the bridge runs can still close this call's row.
+    frame_start = start_frame.get("start")
+    frame_sid = frame_start.get("callSid") if isinstance(frame_start, dict) else None
+    row_key: str = frame_sid if isinstance(frame_sid, str) else ""
+    clock = _CallClock()
+    clock.start()  # the start frame has been read: that is when the call began
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
@@ -989,8 +1031,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
 
     try:
         # Load agent configuration
-        result = await db.execute(select(Agent).where(Agent.id == uuid.UUID(agent_id)))
-        agent = result.scalar_one_or_none()
+        agent, workspace_id = await _load_agent_for_call(db_scope, agent_id)
 
         if not agent:
             log.error("agent_not_found")
@@ -1006,9 +1047,6 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
 
         # agent.user_id is now directly the integer user ID
         user_id_int = agent.user_id
-
-        # Get workspace for the agent
-        workspace_id = await get_agent_workspace_id(agent.id, db)
 
         # Build agent config
         agent_config = {
@@ -1040,20 +1078,22 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                     log.warning("call_registration_refused", call_sid=sid)
             except Exception:
                 log_exception(log, "call_registration_failed", None, call_sid=sid)
-            await _bind_call_context(
-                realtime_session,
-                db,
-                provider="twilio",
-                call_id=sid,
-                agent_id=agent.id,
-                log=log,
-            )
+            async with db_scope() as db:
+                await _bind_call_context(
+                    realtime_session,
+                    db,
+                    provider="twilio",
+                    call_id=sid,
+                    agent_id=agent.id,
+                    log=log,
+                )
 
         # Initialize GPT Realtime session
         conversation_over = False
         try:
             async with GPTRealtimeSession(
-                db=db,
+                db=None,
+                db_scope=db_scope,
                 user_id=user_id_int,
                 agent_config=agent_config,
                 session_id=session_id,
@@ -1081,7 +1121,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                     realtime_session=realtime_session,
                     recorder=None,
                     termination=termination,
-                    db=db,
+                    db_scope=db_scope,
                     log=log,
                 )
 
@@ -1092,7 +1132,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         log_exception(log, "twilio_websocket_error", e)
     finally:
         # Unregister call and record metrics
-        call_duration = time.time() - call_start_time
+        call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
             # The carrier task was cancelled while registering; the key is there
             # all the same and is this call's to remove.
@@ -1116,14 +1156,17 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                 log_exception(log, "call_unregistration_failed", None, call_sid=call_sid)
         # After the registry, and independent of it: a Redis that is down must
         # not leave the row ringing.
-        if call_sid:
+        # A setup that raised before the bridge ran has no ``call_sid`` of its
+        # own, but the start frame named the call, so its row is closed failed
+        # rather than left ringing.
+        if call_sid or (call_failed and row_key):
             await _close_call_record(
                 provider="twilio",
-                record_key=call_sid,
+                record_key=call_sid or row_key,
                 agent_id=agent_id,
                 failed=_our_side_failed(call_failed, termination),
                 duration_seconds=call_duration,
-                db=db,
+                db_scope=db_scope,
                 log=log,
             )
         log.info("twilio_websocket_closed", stream_sid=stream_sid, call_sid=call_sid)
@@ -1415,7 +1458,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     websocket: WebSocket,
     agent_id: str,
-    db: AsyncSession = Depends(get_db),
+    db_scope: DbScope = Depends(get_db_scope),
 ) -> None:
     """WebSocket endpoint for Telnyx Media Streams.
 
@@ -1487,6 +1530,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     stream_id: str = ""
     call_control_id: str = ""
     call_start_time: float = time.time()
+    clock = _CallClock()  # started by the stream's start frame
     call_registered: bool = False
     registration = _CallRegistration()
     call_failed: bool = False
@@ -1502,8 +1546,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
 
     try:
         # Load agent configuration
-        result = await db.execute(select(Agent).where(Agent.id == uuid.UUID(agent_id)))
-        agent = result.scalar_one_or_none()
+        agent, workspace_id = await _load_agent_for_call(db_scope, agent_id)
 
         if not agent:
             log.error("agent_not_found")
@@ -1524,9 +1567,6 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
 
         # agent.user_id is now directly the integer user ID
         user_id_int = agent.user_id
-
-        # Get workspace for the agent
-        workspace_id = await get_agent_workspace_id(agent.id, db)
 
         # Build agent config
         agent_config = {
@@ -1558,20 +1598,22 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                     log.warning("call_registration_refused", call_control_id=cid)
             except Exception:
                 log_exception(log, "call_registration_failed", None, call_control_id=cid)
-            await _bind_call_context(
-                realtime_session,
-                db,
-                provider="telnyx",
-                call_id=webhook_call_id or cid,
-                agent_id=agent.id,
-                log=log,
-            )
+            async with db_scope() as db:
+                await _bind_call_context(
+                    realtime_session,
+                    db,
+                    provider="telnyx",
+                    call_id=webhook_call_id or cid,
+                    agent_id=agent.id,
+                    log=log,
+                )
 
         # Initialize GPT Realtime session
         conversation_over = False
         try:
             async with GPTRealtimeSession(
-                db=db,
+                db=None,
+                db_scope=db_scope,
                 user_id=user_id_int,
                 agent_config=agent_config,
                 session_id=session_id,
@@ -1585,6 +1627,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                     enable_transcript=agent.enable_transcript,
                     on_call_start=on_call_start,
                     recorder=recorder,
+                    clock=clock,
                 )
                 conversation_over = True
         finally:
@@ -1599,7 +1642,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                     realtime_session=realtime_session,
                     recorder=recorder,
                     termination=termination,
-                    db=db,
+                    db_scope=db_scope,
                     log=log,
                 )
 
@@ -1610,7 +1653,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         log_exception(log, "telnyx_websocket_error", e)
     finally:
         # Unregister call and record metrics
-        call_duration = time.time() - call_start_time
+        call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
             # The carrier task was cancelled while registering; the key is there
             # all the same and is this call's to remove.
@@ -1638,14 +1681,17 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         # After the registry, and independent of it: a Redis that is down must
         # not leave the row ringing. Only for a stream that announced itself or
         # carried audio: a socket that opened and said nothing is not a call.
-        if call_control_id or recorder.has_audio:
+        # Or one whose setup raised: the token binds the stream to the webhook's
+        # call id, so that row is this stream's to close, failed, even though no
+        # start frame was ever handled (the Realtime connect failing, say).
+        if call_control_id or recorder.has_audio or (call_failed and webhook_call_id):
             await _close_call_record(
                 provider="telnyx",
                 record_key=webhook_call_id or call_control_id,
                 agent_id=agent_id,
                 failed=_our_side_failed(call_failed, termination),
                 duration_seconds=call_duration,
-                db=db,
+                db_scope=db_scope,
                 log=log,
             )
 
@@ -1663,7 +1709,10 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 agent_id=agent_id,
                 recorder=recorder,
                 call_start_time=call_start_time,
-                call_duration_s=call_duration,
+                # The span is anchored at handler entry, like the turn offsets,
+                # so it runs to the end of the handler; the billed duration on
+                # the row and the metrics is from the start frame.
+                call_duration_s=max(0.0, time.time() - call_start_time),
                 failed=call_failed,
                 termination=termination,
                 direction=direction,
@@ -1678,6 +1727,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
     enable_transcript: bool = False,
     on_call_start: Any | None = None,
     recorder: AudioTurnRecorder | None = None,
+    clock: _CallClock | None = None,
 ) -> tuple[str, TerminationReason]:
     """Handle Telnyx Media Stream messages.
 
@@ -1710,6 +1760,8 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                 event = data.get("event", "")
 
                 if event == "start":
+                    if clock is not None:
+                        clock.start()
                     stream_id = data.get("stream_id", "")
                     start_data = data.get("start", {})
                     call_control_id = start_data.get("call_control_id", "")
