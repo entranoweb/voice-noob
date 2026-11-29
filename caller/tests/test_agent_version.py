@@ -58,6 +58,12 @@ def test_elevenlabs_reads_version_branch_and_agent_from_the_conversation() -> No
         "branch_id": "branch-main",
         "version_source": "elevenlabs:version_id",
         "version_unknown_reason": None,
+        # No cost in the recorded shape: unknown, with the reason (see test_cost_per_call.py).
+        "cost_amount": None,
+        "cost_unit": None,
+        "cost_final": None,
+        "cost_source": None,
+        "cost_unknown_reason": meta["cost_unknown_reason"],
     }
 
 
