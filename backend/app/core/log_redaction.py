@@ -17,6 +17,8 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
+from app.core.url_redaction import redact_query_secrets
+
 _VISIBLE_TAIL = 2
 _PHONE_IN_TEXT = re.compile(r"\+?\d[\d\s().\-]{5,}\d")
 # Digit runs that are not phone numbers and must survive masking: UUIDs, ISO
@@ -134,6 +136,7 @@ def _decoded_view(raw: str) -> tuple[str, list[tuple[int, int]] | None]:
 
 def _scrub_all(raw: str) -> str:
     """Mask phones and emails in ``raw``, raw or percent/unicode-escaped; no cutting."""
+    raw = redact_query_secrets(raw)
     decoded, spans = _decoded_view(raw)
     edits: list[tuple[int, int, str]] = []
     limit = len(decoded)
