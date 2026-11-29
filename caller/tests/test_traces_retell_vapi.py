@@ -267,9 +267,20 @@ async def test_vapi_reader_waits_for_the_call_to_end(vapi_report: dict[str, Any]
 # --- Trace.final -------------------------------------------------------------
 
 
+# Retell documents call_status as registered / ongoing / ended / error (not_connected is listed
+# without a description). Only "ended" is documented as the point after which the transcript and
+# transcript_with_tool_calls are "Available after call ends"; "error" is not "ended", and the
+# docs say nothing about what an errored call's transcript holds, so it is not final.
 @pytest.mark.parametrize(
     ("status", "final"),
-    [("ended", True), ("error", True), ("ongoing", False), ("registered", False)],
+    [
+        ("ended", True),
+        ("error", False),
+        ("not_connected", False),
+        ("ongoing", False),
+        ("registered", False),
+        ("something_new", False),
+    ],
 )
 def test_retell_final_follows_the_call_status(
     retell_call: dict[str, Any], status: str, final: bool
@@ -283,17 +294,42 @@ def test_retell_final_is_false_with_no_status(retell_call: dict[str, Any]) -> No
     assert retell.parse_call(retell_call).final is False
 
 
+# Vapi documents the call status values (scheduled, queued, ringing, in-progress, forwarding,
+# ended, ...) without per-value descriptions. The end-of-call report is documented as sent "after
+# post-call processing". An endedReason beside a status that says the call is still running
+# contradicts itself, so it is not taken as final.
 @pytest.mark.parametrize(
     ("status", "reason", "final"),
-    [("ended", "", True), ("in-progress", "customer-ended-call", True), ("in-progress", "", False)],
+    [
+        ("ended", "", True),
+        ("ended", "customer-ended-call", True),
+        ("in-progress", "customer-ended-call", False),
+        ("in-progress", "", False),
+        ("forwarding", "", False),
+        ("ringing", "", False),
+        ("queued", "", False),
+        ("scheduled", "", False),
+        ("not-found", "", False),
+        ("deletion-failed", "", False),
+        ("", "", False),
+    ],
 )
-def test_vapi_final_follows_the_status_or_ended_reason(
+def test_vapi_final_follows_the_call_status(
     vapi_report: dict[str, Any], status: str, reason: str, final: bool
 ) -> None:
     inner = vapi_report.get("message")
     source = inner if isinstance(inner, dict) else vapi_report
     source.pop("endedReason", None)
+    source.pop("type", None)
     source["status"] = status
+    if not status:
+        source.pop("status")
     if reason:
         source["endedReason"] = reason
     assert vapi.parse_call(vapi_report).final is final
+
+
+def test_vapi_end_of_call_report_is_final(vapi_report: dict[str, Any]) -> None:
+    inner = vapi_report["message"]
+    assert inner["type"] == "end-of-call-report"
+    assert vapi.parse_call(vapi_report).final is True
