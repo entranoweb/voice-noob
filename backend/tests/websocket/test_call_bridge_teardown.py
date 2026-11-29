@@ -509,7 +509,7 @@ class TestModelEnds:
         ignored = [e for e in logs if e.get("event") == "realtime_provider_error_ignored"]
         assert [e["log_level"] for e in ignored] == ["warning"]
         errors = [e for e in logs if e.get("log_level") == "error"]
-        assert not errors, errors
+        assert not errors, "\n".join(str(sorted(e.items())) for e in errors)
         assert (await open_call.record()).termination_reason == "caller_hangup"
 
     @pytest.mark.asyncio
