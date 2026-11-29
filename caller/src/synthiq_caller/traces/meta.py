@@ -246,7 +246,7 @@ def from_retell(call: dict[str, Any]) -> dict[str, Any]:
 
 
 def _incomplete(node: Any) -> bool:
-    """Any ``usageComplete: false`` anywhere in a ``costs`` list or ``costBreakdown``."""
+    """Any ``usageComplete: false`` anywhere in a ``costs`` list (only ModelCost carries it)."""
     if isinstance(node, dict):
         return node.get("usageComplete") is False or any(_incomplete(v) for v in node.values())
     if isinstance(node, list):
@@ -259,7 +259,7 @@ def _vapi_cost(holders: list[dict[str, Any]]) -> dict[str, Any]:
     amount = next((h["cost"] for h in holders if h.get("cost") is not None), None)
     if amount is None:
         return no_cost("the call record has no cost")
-    partial = any(_incomplete(h.get(k)) for h in holders for k in ("costs", "costBreakdown"))
+    partial = any(_incomplete(h.get("costs")) for h in holders)
     return cost_block(amount, "usd", False if partial else None, "vapi:cost")
 
 
@@ -268,6 +268,12 @@ def from_vapi(payload: dict[str, Any]) -> dict[str, Any]:
 
     A null version means the call follows the latest one. That is not a version:
     it is recorded as unknown, with that reason.
+
+    Where each field lives (Vapi docs and server-sdk-python): the end-of-call-report webhook
+    has ``message.assistantVersion`` at the top of ``message`` and no ``squadVersion``; ids
+    exist only on ``message.call``, which may be incomplete. ``GET /call/{id}`` has all four
+    on the call itself. ``costBreakdown`` exists only on that GET, never on the webhook, and
+    ``usageComplete`` lives on a ``costs[]`` ModelCost entry.
     """
     holders = [payload]
     inner = payload.get("message")
@@ -285,7 +291,14 @@ def from_vapi(payload: dict[str, Any]) -> dict[str, Any]:
         return None
 
     cost = _vapi_cost(holders)
-    named = [k for k in ("assistant", "squad") if _text(find(f"{k}Id")) is not None]
+    # The webhook carries ``assistantVersion`` on the report message itself, while the id exists
+    # only on ``message.call``, which Vapi documents as possibly incomplete. So a version alone
+    # names the call: it is recorded with no agent id rather than dropped.
+    named = [
+        k
+        for k in ("assistant", "squad")
+        if _text(find(f"{k}Id")) is not None or _text(find(f"{k}Version")) is not None
+    ]
     # A call that names both is read from whichever has a version; the assistant first.
     named.sort(key=lambda k: _text(find(f"{k}Version")) is None)
     for kind in named[:1]:

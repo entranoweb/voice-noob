@@ -106,9 +106,10 @@ def test_vapi_cost_is_usd_and_not_final_when_usage_is_incomplete() -> None:
     assert meta is not None and meta["cost_amount"] == 0.12 and meta["cost_final"] is False
 
 
-def test_vapi_incomplete_usage_in_the_cost_breakdown_is_partial_too() -> None:
+def test_vapi_incomplete_usage_on_the_calls_own_costs_is_partial_too() -> None:
+    """``GET /call/{id}``: ``costs[]`` sits on the call; ``usageComplete`` only on a ModelCost."""
     data = vapi_report(cost=0.5)
-    data["message"]["call"]["costBreakdown"] = {"llm": 0.4, "usageComplete": False}
+    data["message"]["call"]["costs"] = [{"type": "model", "cost": 0.4, "usageComplete": False}]
     meta = vapi.parse_call(data).provider_meta
     assert meta is not None and meta["cost_amount"] == 0.5 and meta["cost_final"] is False
 

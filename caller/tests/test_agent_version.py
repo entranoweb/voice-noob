@@ -119,14 +119,24 @@ def test_retell_version_zero_is_a_version_and_a_missing_one_is_not() -> None:
     assert "no agent_version" in meta["version_unknown_reason"]
 
 
-def vapi_report(**call: Any) -> dict[str, Any]:
+def vapi_report(message: dict[str, Any] | None = None, **call: Any) -> dict[str, Any]:
+    """The documented end-of-call-report shape (docs.vapi.ai/server-url/end-of-call-report).
+
+    ``assistantVersion`` is a field of the report ``message`` itself (the SDK's
+    ServerMessageEndOfCallReport); ``assistantId`` / ``squadId`` exist only on the embedded
+    ``message.call`` (a Call), which the docs warn "can be incomplete". Pass ``message=`` for
+    the former and keyword arguments for the latter.
+    """
     data = fixture("vapi_end_of_call_report_doc_derived.json")
     data["message"]["call"].update(call)
+    data["message"].update(message or {})
     return data
 
 
 def test_vapi_reads_assistant_id_and_version() -> None:
-    meta = vapi.parse_call(vapi_report(assistantId="asst-1", assistantVersion=7)).provider_meta
+    meta = vapi.parse_call(
+        vapi_report({"assistantVersion": "7"}, assistantId="asst-1")
+    ).provider_meta
     assert meta is not None
     assert (meta["agent_id"], meta["agent_version"], meta["version_source"]) == (
         "asst-1",
@@ -136,10 +146,38 @@ def test_vapi_reads_assistant_id_and_version() -> None:
 
 
 def test_vapi_null_version_follows_latest_and_is_not_recorded_as_a_version() -> None:
-    meta = vapi.parse_call(vapi_report(assistantId="asst-1", assistantVersion=None)).provider_meta
+    meta = vapi.parse_call(
+        vapi_report({"assistantVersion": None}, assistantId="asst-1")
+    ).provider_meta
     assert meta is not None
     assert meta["agent_id"] == "asst-1" and meta["agent_version"] is None
     assert "follows the latest" in meta["version_unknown_reason"]
+
+
+def test_vapi_webhook_version_at_message_level_is_read_without_any_id() -> None:
+    """The documented webhook: message.assistantVersion, and message.call is only id/type/status."""
+    data = vapi_report({"assistantVersion": "4"})
+    assert data["message"]["call"] == {"id": "call_doc_example_1"}
+    meta = vapi.parse_call(data).provider_meta
+    assert meta is not None
+    assert meta["agent_version"] == "4" and meta["version_source"] == "vapi:assistantVersion"
+    assert meta["agent_id"] is None  # the webhook does not name it here; never invented
+    assert meta["version_unknown_reason"] is None
+
+
+def test_vapi_webhook_version_at_message_level_takes_the_id_from_the_call() -> None:
+    meta = vapi.parse_call(
+        vapi_report({"assistantVersion": "4"}, assistantId="asst-1")
+    ).provider_meta
+    assert meta is not None
+    assert (meta["agent_id"], meta["agent_version"]) == ("asst-1", "4")
+
+
+def test_vapi_webhook_with_no_id_and_no_version_stays_unknown_with_a_reason() -> None:
+    for message in ({}, {"assistantVersion": None}):
+        meta = vapi.parse_call(vapi_report(message)).provider_meta
+        assert meta is not None and meta["agent_version"] is None
+        assert "names no assistantId or squadId" in meta["version_unknown_reason"]
 
 
 def test_vapi_squad_is_read_as_a_squad() -> None:
@@ -527,7 +565,9 @@ def test_integral_floats_are_the_same_version_as_the_integer_and_a_padded_string
 
 def test_vapi_uses_the_squad_version_when_the_assistant_version_is_null() -> None:
     meta = vapi.parse_call(
-        vapi_report(assistantId="asst-1", assistantVersion=None, squadId="squad-1", squadVersion=5)
+        vapi_report(
+            {"assistantVersion": None}, assistantId="asst-1", squadId="squad-1", squadVersion=5
+        )
     ).provider_meta
     assert meta is not None
     assert (meta["agent_id"], meta["agent_version"], meta["version_source"]) == (
@@ -539,7 +579,9 @@ def test_vapi_uses_the_squad_version_when_the_assistant_version_is_null() -> Non
 
 def test_vapi_keeps_the_assistant_version_when_both_have_one() -> None:
     meta = vapi.parse_call(
-        vapi_report(assistantId="asst-1", assistantVersion=2, squadId="squad-1", squadVersion=5)
+        vapi_report(
+            {"assistantVersion": "2"}, assistantId="asst-1", squadId="squad-1", squadVersion=5
+        )
     ).provider_meta
     assert meta is not None and meta["agent_id"] == "asst-1" and meta["agent_version"] == "2"
 
