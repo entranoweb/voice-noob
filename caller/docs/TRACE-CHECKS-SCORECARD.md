@@ -137,6 +137,13 @@ One HTML file with no outside assets, in light and dark, holding:
 The numbers are `report.summarise` over each directory, added together.
 `card.json` is written beside the page.
 
+In `card.json`, `ungraded` keeps its old meaning (ungraded + void + ungradeable),
+on the card and on each scenario row. The split is in new keys: `ungraded_only`,
+`classes` (a count per class), `reached`, `not_reached`, `not_reached_causes`,
+`unscripted`, `unscripted_words`, and per scenario `void`, `ungradeable`,
+`unscripted` and `not_reached`. Not-reached calls are outside the pass rate's
+denominator; unscripted calls are inside it.
+
 **Comparison.** `--previous` takes an earlier scorecard page, its `.json`, or a
 file made by `synthiq-caller baseline`. The comparison is `compare.compare`: a
 drop is "regressed" only when the two intervals do not overlap, and "regressed
