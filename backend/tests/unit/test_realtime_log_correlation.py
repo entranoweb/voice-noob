@@ -375,6 +375,11 @@ class TestConnectOutcome:
     ) -> None:
         monkeypatch.setattr(settings, "REALTIME_CONNECT_RETRY_BUDGET_S", 0.3)
         monkeypatch.setattr("app.services.gpt_realtime._CONNECT_BACKOFF_BASE_S", 0.05)
+        # The backoff is jittered, so without this the sleeps before giving up range from
+        # about 0.08 s to 0.2 s and a fixed lower bound fails at random. Taking the top of the
+        # jitter range makes them exactly 0.05 s and 0.1 s: the third, 0.2 s, would pass the
+        # 0.3 s budget, so it gives up there.
+        monkeypatch.setattr("app.services.gpt_realtime.random.uniform", lambda _a, b: b)
         refused = InvalidStatus(Response(503, "x", Headers(), b""))
         failed = {"provider": "openai", "tier": "premium", "outcome": "failed"}
         ok = {**failed, "outcome": "ok"}
@@ -386,7 +391,8 @@ class TestConnectOutcome:
             await _connectable([refused], object())._connect_realtime_api()
 
         assert _sample(count, failed) == before[0] + 1
-        assert _sample(total, failed) - before[1] >= 0.2  # the retries are inside it
+        # The two backoff sleeps (0.15 s) are inside the observed connect time.
+        assert _sample(total, failed) - before[1] >= 0.15
         assert _sample(count, ok) == before[2]
 
 
