@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from synthiq_caller.completeness import Completeness, read_object, read_run
+from synthiq_caller.grading import NOT_REACHED, UNSCRIPTED
 from synthiq_caller.mutation_watch import describe as describe_writes
 from synthiq_caller.mutation_watch import tally as tally_writes
 from synthiq_caller.stats import describe, gate, wilson_interval
@@ -55,6 +56,21 @@ class Excluded:
 
 
 @dataclass
+class Unscripted:
+    """A call the scenario could not follow: the agent's own words it had no answer to."""
+
+    run: str
+    scenario: str
+    words: list[str]
+
+
+# The share of attempted calls that may not be reached before every summary says so loudly.
+# It warns; it does not fail the gate: a call that never connected says nothing against the
+# agent, but a batch that mostly did not connect says little for it either.
+NOT_REACHED_WARN = 0.2
+
+
+@dataclass
 class Summary:
     runs: int = 0
     passed: int = 0
@@ -62,6 +78,17 @@ class Summary:
     ungraded: int = 0
     # Spoiled by the test rig: not a mark against the agent, and not a pass.
     void: int = 0
+    # The call never connected, or connected and the agent never spoke. In neither the graded
+    # count nor the passed count; ``runs`` includes them. Its own class, not "ungraded".
+    not_reached: int = 0
+    # Why each was not reached ("never connected", "agent never spoke"), and the placed list.
+    not_reached_causes: dict[str, int] = field(default_factory=dict)
+    not_reached_calls: list[Excluded] = field(default_factory=list)
+    # name -> calls of that scenario that were not reached.
+    not_reached_by_scenario: dict[str, int] = field(default_factory=dict)
+    # The agent asked something the scenario has no answer to: never a pass, never a re-run.
+    unscripted: int = 0
+    unscripted_calls: list[Unscripted] = field(default_factory=list)
     # Calls in which a synthetic voice gave at least one answer.
     synthetic_calls: int = 0
     # Calls that played a clip whose manifest did not say where it came from.
@@ -97,6 +124,32 @@ class Summary:
     # Undeclared-write watch over read-only scenarios (``mutation_watch.tally``).
     writes: dict[str, int] = field(default_factory=dict)
 
+    @property
+    def reached(self) -> int:
+        """Calls that connected and in which the agent spoke: placed, less those not reached."""
+        return self.runs - self.not_reached
+
+    @property
+    def graded(self) -> int:
+        """Calls with a verdict on the agent: passed and failed."""
+        return self.passed + self.failed
+
+    def unscripted_words(self) -> dict[str, list[str]]:
+        """The agent's words the scenario had no answer to, per scenario, in call order."""
+        found: dict[str, list[str]] = {}
+        for call in self.unscripted_calls:
+            words = found.setdefault(call.scenario, [])
+            words += [w for w in call.words if w not in words]
+        return found
+
+
+def three_counts(summary: Summary) -> str:
+    """Reached, graded, passed on one line, with the not-reached count always shown."""
+    return (
+        f"{summary.reached} reached of {summary.runs} attempted "
+        f"({summary.not_reached} not reached), {summary.graded} graded, {summary.passed} passed"
+    )
+
 
 def failing_step(payload: dict[str, Any]) -> str:
     """Where a failed call stopped, in the agent's own terms when the trace has them."""
@@ -130,7 +183,8 @@ def fail_under_exit(
 
     A plain threshold, not a demonstration of a rate (that is the ``gate``
     command). The rate is passed calls over every call counted: every call
-    placed, less those the rig itself spoiled (void, to be re-run). A call that
+    placed, less those the rig itself spoiled (void, to be re-run) and those never reached
+    (the call did not connect, or the agent never spoke). A call that
     could not be graded counts against it: a batch must not clear the threshold
     by losing its traces. With nothing counted there is nothing to clear it with.
     """
@@ -146,15 +200,30 @@ def fail_under_exit(
             f"threshold: NOT met: {summary.rehearsals} call(s) are rehearsals against a "
             "scripted stand-in, not an agent"
         )
-    counted = summary.runs - summary.void
+    counted = summary.runs - summary.void - summary.not_reached
+    gone = [
+        f"{n} {what} left out"
+        for n, what in ((summary.void, "void"), (summary.not_reached, "not reached"))
+        if n
+    ]
+    left_out = f" ({', '.join(gone)})" if gone else ""
+    if summary.runs and summary.not_reached / summary.runs > NOT_REACHED_WARN:
+        # The exit code is not changed by it, but a pass is never silent about it.
+        left_out += (
+            f"; warning: {summary.not_reached} of {summary.runs} calls were not reached "
+            f"({summary.not_reached / summary.runs:.0%}, more than {NOT_REACHED_WARN:.0%}): "
+            "find out why before trusting the rate"
+        )
     if counted <= 0:
-        return 1, f"threshold: no calls to count, so {fail_under:g}% cannot be shown"
+        return 1, (
+            f"threshold: no calls to count{left_out}, so {fail_under:g}% cannot be shown "
+            "(not enough calls)"
+        )
     rate = 100.0 * summary.passed / counted
     verdict = "met" if rate >= fail_under else "NOT met"
-    spoiled = f" ({summary.void} void left out)" if summary.void else ""
     return (
         0 if rate >= fail_under else 1,
-        f"threshold: {summary.passed} of {counted} calls passed ({rate:.1f}%){spoiled}; "
+        f"threshold: {summary.passed} of {counted} calls passed ({rate:.1f}%){left_out}; "
         f"{fail_under:g}% required: {verdict}",
     )
 
@@ -172,22 +241,44 @@ def summarise(directory: str | Path) -> Summary:
         summary.timing.add(measure(payload))
         name = graded["scenario"]
         tally = summary.by_scenario.setdefault(name, [0, 0])
-        placed = summary.by_scenario_placed.setdefault(name, [0, 0])
-        if outcome != "void":
-            placed[1] += 1
-        if outcome == "passed":
-            placed[0] += 1
+        if outcome != NOT_REACHED:
+            # A scenario whose every call was not reached was never put to the agent: it is
+            # not a scenario placed, so it is not in the by-scenario reading at all.
+            placed = summary.by_scenario_placed.setdefault(name, [0, 0])
+            if outcome != "void":
+                placed[1] += 1
+            if outcome == "passed":
+                placed[0] += 1
         if payload.get("rehearsal"):
             summary.rehearsals += 1
         if payload.get("leg"):
             summary.legs[payload["leg"]] = summary.legs.get(payload["leg"], 0) + 1
-        if outcome in ("passed", "failed"):
+        if outcome == NOT_REACHED:
+            # Neither a pass nor a failure and in no denominator; counted, with its reason.
+            cause = str(graded.get("cause") or "") or "not recorded"
+            summary.not_reached += 1
+            summary.not_reached_causes[cause] = summary.not_reached_causes.get(cause, 0) + 1
+            summary.not_reached_by_scenario[name] = summary.not_reached_by_scenario.get(name, 0) + 1
+            summary.not_reached_calls.append(
+                Excluded(
+                    run=path.name,
+                    scenario=name,
+                    outcome=outcome,
+                    fault="",
+                    reason=str(graded.get("reason") or cause),
+                )
+            )
+        elif outcome in ("passed", "failed"):
             tally[1] += 1
             if outcome == "passed":
                 summary.passed += 1
                 tally[0] += 1
             else:
                 summary.failed += 1
+                said = [str(w) for w in graded.get("unscripted") or []]
+                if said:
+                    # Charged to the agent, but the scenario still had no answer to this.
+                    summary.unscripted_calls.append(Unscripted(path.name, name, said))
                 fault = graded.get("fault") or "agent"
                 summary.faults[fault] = summary.faults.get(fault, 0) + 1
                 summary.failures.append(
@@ -201,7 +292,11 @@ def summarise(directory: str | Path) -> Summary:
                     )
                 )
         else:
-            if outcome == "void":
+            if outcome == UNSCRIPTED:
+                summary.unscripted += 1
+                words = [str(w) for w in graded.get("unscripted") or []]
+                summary.unscripted_calls.append(Unscripted(path.name, name, words))
+            elif outcome == "void":
                 summary.void += 1
             elif outcome == "ungradeable":
                 summary.ungradeable += 1
@@ -312,6 +407,14 @@ class GateReading:
     void: int
     ungraded: int
     ungradeable: int
+    # Calls that never connected or in which the agent never spoke: in neither ``counted`` nor
+    # ``unjudged``, and always shown. ``reached`` is the placed calls less these.
+    not_reached: int = 0
+    reached: int = 0
+    # The agent asked what the scenario had no answer to: counted against, never a pass.
+    unscripted: int = 0
+    # Not a refusal: things the reader must see beside a verdict, whatever it is.
+    warnings: list[str] = field(default_factory=list)
     # Why the gate is refused whatever the numbers say (empty when it is not).
     refused: list[str] = field(default_factory=list)
     # Planned calls the rig chose not to place, and whether the claim was told to go on anyway.
@@ -319,9 +422,18 @@ class GateReading:
     held_back_allowed: bool = False
 
     @property
+    def not_enough(self) -> bool:
+        """No reached call was judged: nothing can be claimed, whatever the thresholds say."""
+        return self.scenarios == 0 or self.counted <= 0
+
+    @property
     def met(self) -> bool:
         """The claim is demonstrated: by scenario, and nothing refuses it."""
-        return self.met_scenarios and not self.refused
+        return self.met_scenarios and not self.refused and not self.not_enough
+
+    @property
+    def not_reached_share(self) -> float:
+        return self.not_reached / self.attempted if self.attempted else 0.0
 
 
 def gate_reading(
@@ -347,7 +459,7 @@ def gate_reading(
     (void, ungraded, ungradeable, not run) before the gate is refused whatever
     the numbers say. A rehearsal against a scripted agent never meets a gate.
     """
-    counted = summary.runs - summary.void
+    counted = summary.runs - summary.void - summary.not_reached
     met_calls, shown_calls, by_call = gate(summary.passed, counted, rate, confidence)
     every, _, scenarios = scenario_level(summary)
     met, shown, by_scenario = gate(every, scenarios, rate, confidence)
@@ -355,10 +467,15 @@ def gate_reading(
     # batch.json and the plan are two records of the same thing; the larger is the one that
     # does not let a call go unmentioned.
     not_run = max(len(summary.blocked), held_back)
-    unjudged = summary.void + summary.ungraded + summary.ungradeable + not_run
+    unjudged = summary.void + summary.ungraded + summary.ungradeable + summary.unscripted + not_run
     attempted = summary.runs + not_run
-    share = unjudged / attempted if attempted else 1.0
+    # Not-reached calls are not "unjudged": nothing of the agent's was there to judge. The
+    # share is of the calls that were reached, so a batch cannot hide a rig problem behind
+    # calls that never connected, nor be refused for them twice.
+    reachable = attempted - summary.not_reached
+    share = unjudged / reachable if reachable > 0 else 1.0
     refused = []
+    warnings = []
     if completeness is not None and completeness.bad:
         # The counts include files that are not the planned calls (copies, extras), so no
         # reading of them is shown as met or not met.
@@ -379,7 +496,31 @@ def gate_reading(
         refused.append(
             f"{summary.rehearsals} call(s) are rehearsals against a scripted stand-in, not an agent"
         )
-    if share > max_unjudged:
+    if counted <= 0 and summary.runs:
+        # Nothing was left to judge: every call was reached by nobody (not reached) or spoiled
+        # by the rig (void). No count of failures is meaningful, so none is printed.
+        if summary.reached == 0:
+            by_call = by_scenario = f"not enough calls: none of {summary.runs} calls were reached"
+        else:
+            by_call = by_scenario = (
+                f"not enough calls: none of {summary.runs} calls was left to judge "
+                f"({summary.void} void, {summary.not_reached} not reached)"
+            )
+        met_calls = met = False
+    if summary.not_reached:
+        total = summary.not_reached / attempted if attempted else 0.0
+        note = (
+            f"{summary.not_reached} of {attempted} attempted call(s) were not reached "
+            f"({total:.0%}): they are in no pass count and no graded count, so this claim is "
+            f"about the {summary.reached} that were reached only"
+        )
+        if total > NOT_REACHED_WARN:
+            note += (
+                f"; that is more than {NOT_REACHED_WARN:.0%} of the batch, so find out why "
+                "calls are not connecting before trusting the rest"
+            )
+        warnings.append(note)
+    if share > max_unjudged and counted > 0:
         refused.append(
             f"{share:.0%} of what was attempted was not judged, more than the "
             f"{max_unjudged:.0%} allowed (--max-unjudged); the numbers above describe only "
@@ -407,6 +548,10 @@ def gate_reading(
         void=summary.void,
         ungraded=summary.ungraded,
         ungradeable=summary.ungradeable,
+        not_reached=summary.not_reached,
+        reached=summary.reached,
+        unscripted=summary.unscripted,
+        warnings=warnings,
         refused=refused,
         held_back=held_back,
         held_back_allowed=allow_held_back,
@@ -424,10 +569,14 @@ def render(summary: Summary) -> str:
         )
     lines += [
         f"calls: {summary.runs}",
+        f"reached {summary.reached}, graded {graded}, passed {summary.passed}  "
+        f"(not reached {summary.not_reached}, never counted as passed or in graded)",
         f"passed: {describe(summary.passed, graded)}",
         f"  of graded:    {describe(summary.passed, graded)}",
         f"  of attempted: {describe(summary.passed, summary.runs)}",
     ]
+    if summary.not_reached:
+        lines.append(f"  of reached:   {describe(summary.passed, summary.reached)}")
     every, some, scenarios = scenario_level(summary)
     if scenarios:
         low, high = wilson_interval(every, scenarios)
@@ -445,11 +594,29 @@ def render(summary: Summary) -> str:
     if summary.failed:
         charged = ", ".join(f"{who} {count}" for who, count in sorted(summary.faults.items()))
         lines.append(f"failed: {summary.failed} (charged to: {charged})")
+    if summary.not_reached:
+        causes = ", ".join(f"{why} {n}" for why, n in sorted(summary.not_reached_causes.items()))
+        lines.append(
+            f"NOT REACHED: {summary.not_reached} of {summary.runs} ({causes}). No verdict on "
+            "the agent: not passed, not failed, not in 'of graded'."
+        )
+        for left in summary.not_reached_calls:
+            lines.append(f"  {left.run}  {left.scenario}: {left.reason}")
+    if summary.unscripted_calls:
+        lines.append(
+            f"UNSCRIPTED QUESTIONS: {len(summary.unscripted_calls)} call(s) ({summary.unscripted} "
+            "graded unscripted; the rest failed on a check). The agent asked something the "
+            "scenario has no answer to. Not a pass, and re-running will not help: fix the "
+            "scenario. The agent's words, per scenario:"
+        )
+        for scenario_name, said in sorted(summary.unscripted_words().items()):
+            lines.append(f"  {scenario_name}:")
+            lines += [f"    {words!r}" for words in said]
     if summary.excluded:
         lines.append(
             f"left out of 'of graded': {len(summary.excluded)} "
             f"(void {summary.void}, ungradeable {summary.ungradeable}, "
-            f"ungraded {summary.ungraded})"
+            f"ungraded {summary.ungraded}, unscripted {summary.unscripted})"
         )
         for left in summary.excluded:
             charged = f", fault {left.fault}" if left.fault else ""
@@ -464,7 +631,9 @@ def render(summary: Summary) -> str:
     lines += describe_writes(summary.writes)
     lines.append("\nper scenario")
     for name, (passed, total) in sorted(summary.by_scenario.items()):
-        lines.append(f"  {describe(passed, total):<52} {name}")
+        lost = summary.not_reached_by_scenario.get(name, 0)
+        note = f"  [{lost} not reached]" if lost else ""
+        lines.append(f"  {describe(passed, total):<52} {name}{note}")
 
     if summary.fields:
         lines.append("\nsaid, heard, stored (per field, all calls)")

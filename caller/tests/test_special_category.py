@@ -181,7 +181,12 @@ def test_the_check_labels_hold_no_value() -> None:
     from synthiq_caller.director import RunRecord
     from synthiq_caller.traces.base import Trace
 
-    graded = grade(wanted, RunRecord(scenario="x", call_ref="c"), Trace(call_ref="c"), {"a": "b"})
+    graded = grade(
+        wanted,
+        RunRecord(scenario="x", call_ref="c", timeline=[{"kind": "agent", "text": "Hi"}]),
+        Trace(call_ref="c"),
+        {"a": "b"},
+    )
     assert graded.checks and all(c.label for c in graded.checks)
     for check in graded.checks:
         assert SENTINEL not in check.label, check.label

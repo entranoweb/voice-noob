@@ -339,7 +339,8 @@ def chain_outcome(call_outcomes: list[str]) -> str:
 
     ``passed`` needs every call to pass. ``failed`` means the agent failed a
     call. The rest say the chain proved nothing: ``not run`` (no call was
-    placed), ``ungraded`` (a call could not be graded) and ``incomplete`` (the
+    placed), ``ungraded`` (a call could not be graded), ``not reached`` and
+    ``unscripted`` (a call was one of those, see ``grading.py``) and ``incomplete`` (the
     rig stopped part-way for a reason of its own).
     """
     if "failed" in call_outcomes:
@@ -348,6 +349,10 @@ def chain_outcome(call_outcomes: list[str]) -> str:
         return "passed"
     if all(o == "not run" for o in call_outcomes):
         return "not run"
+    if "not_reached" in call_outcomes:
+        return "not reached"  # a call of the chain never connected, or the agent never spoke
+    if "unscripted" in call_outcomes:
+        return "unscripted"  # the agent asked what the scenario has no answer to
     if "ungraded" in call_outcomes or "ungradeable" in call_outcomes:
         return "ungraded"
     return "incomplete"

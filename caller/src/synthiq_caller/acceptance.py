@@ -38,7 +38,7 @@ from typing import Any
 
 from synthiq_caller import completeness, manifest, scorecard
 from synthiq_caller.jsonio import write_json
-from synthiq_caller.report import gate_reading, summarise
+from synthiq_caller.report import NOT_REACHED_WARN, gate_reading, summarise
 from synthiq_caller.scenario import UNGRADEABLE
 from synthiq_caller.scorecard import _STYLE, _e, _span, _table
 from synthiq_caller.stats import calls_needed, wilson_interval
@@ -399,7 +399,16 @@ def build(
     graded = summary.passed + summary.failed
     failures = read.scenarios - read.every
     needed = calls_needed(claim, confidence, failures)
-    if read.refused:
+    if read.not_enough:
+        # Calls that were not reached cannot support a claim, and neither can nothing at all.
+        verdict = NOT_ENOUGH
+        why = (
+            f"no call was reached that could be judged: {read.not_reached} of {read.attempted} "
+            "attempted call(s) never connected or had an agent that never spoke"
+            if read.not_reached
+            else "no call was placed that could be judged"
+        ) + (f"; also refused: {'; '.join(read.refused)}" if read.refused else "")
+    elif read.refused:
         verdict = NOT_MET
         why = "; ".join(read.refused)
     elif read.met:
@@ -415,9 +424,6 @@ def build(
             f"{failures} failing, {needed} scenarios are needed to demonstrate {pct(claim)}; "
             f"{read.scenarios} were tested"
         )
-    elif not read.scenarios:
-        verdict = NOT_ENOUGH
-        why = "no call was placed that could be judged"
     else:
         verdict = NOT_MET
         why = (
@@ -434,6 +440,10 @@ def build(
         "confidence": confidence,
         "verdict": verdict,
         "verdict_reason": why
+        + (
+            # Said beside every verdict, met or not: what the not-reached calls do to the claim.
+            f" ({'; '.join(read.warnings)})" if read.warnings else ""
+        )
         + (f" (completeness unknown: {whole.reason})" if whole.unknown else "")
         + (
             f" ({read.held_back} planned call(s) held back and not run; --allow-held-back was "
@@ -442,6 +452,24 @@ def build(
             else ""
         ),
         "completeness": whole.to_json(),
+        "not_reached": {
+            "count": summary.not_reached,
+            "of_attempted": read.attempted,
+            "share": read.not_reached_share,
+            "warn_above": NOT_REACHED_WARN,
+            "warned": read.not_reached_share > NOT_REACHED_WARN,
+            "causes": dict(sorted(summary.not_reached_causes.items())),
+            # Whether they touch the claim, in words: they are in no count, so the claim is
+            # about the reached calls only, and none reached is "not enough calls".
+            "affects_claim": (
+                "none were not reached"
+                if not summary.not_reached
+                else "not reached calls are in no pass count and no denominator; the claim "
+                f"is about the {summary.reached} calls that were reached; an all-not-reached "
+                "batch supports no claim"
+            ),
+        },
+        "unscripted_words": summary.unscripted_words(),
         "held_back": {"planned_calls_not_run": read.held_back, "allowed": allow_held_back},
         "made_with": _provenance(roots, allow_no_manifest, mixed),
         "clips": _clips(roots),
@@ -449,8 +477,11 @@ def build(
             "attempted": read.attempted,
             "placed": read.placed,
             "not_run": read.not_run,
+            "reached": summary.reached,
             "graded": graded,
             "passed": summary.passed,
+            "not_reached": summary.not_reached,
+            "unscripted": summary.unscripted,
             "failed": summary.failed,
             "failed_by_fault": dict(sorted(summary.faults.items())),
             "void": summary.void,
@@ -669,6 +700,17 @@ def render_html(report: dict[str, Any]) -> str:
                 ["Attempted", str(counts["attempted"]), "placed, or held back by the rig"],
                 ["Not run", str(counts["not_run"]), "held back by the rig; listed below"],
                 ["Placed", str(counts["placed"]), ""],
+                [
+                    "Reached",
+                    str(counts["reached"]),
+                    "the call connected and the agent spoke",
+                ],
+                [
+                    "Not reached",
+                    str(counts["not_reached"]),
+                    "never connected, or the agent never spoke; in no pass count and no "
+                    "denominator",
+                ],
                 ["Graded", str(counts["graded"]), "passed or failed"],
                 ["Passed", str(counts["passed"]), ""],
                 [
@@ -687,6 +729,12 @@ def render_html(report: dict[str, Any]) -> str:
                     "cannot be judged as the scenario stands",
                 ],
                 ["Ungraded", str(counts["ungraded"]), "no trace could be read"],
+                [
+                    "Unscripted question",
+                    str(counts["unscripted"]),
+                    "the agent asked what the scenario has no answer to; never a pass, "
+                    "fix the scenario",
+                ],
             ],
         ),
         "<h2>Pass rate</h2>",
@@ -741,6 +789,24 @@ def render_html(report: dict[str, Any]) -> str:
         f"{pct(gate['max_unjudged'])} refuses the gate whatever the numbers say. Void calls "
         "are not counted; calls that were placed and could not be graded count against.</p>",
     ]
+    nr = report["not_reached"]
+    parts.append(
+        f'<p class="{"bad" if nr["warned"] else "meta"}">Not reached: {nr["count"]} of '
+        f"{nr['of_attempted']} attempted ({pct(nr['share'])}). Effect on the claim: "
+        f"{_e(nr['affects_claim'])}."
+        + (
+            f" This is more than {pct(nr['warn_above'])} of the batch: find out why calls "
+            "are not connecting before relying on the rest."
+            if nr["warned"]
+            else ""
+        )
+        + "</p>"
+    )
+    if report["unscripted_words"]:
+        parts.append("<h2>Unscripted questions: fix the scenario</h2>")
+        for name, said in report["unscripted_words"].items():
+            items = "".join(f"<li>{_e(words)}</li>" for words in said)
+            parts.append(f'<p><code>{_e(name)}</code></p><ul class="plain">{items}</ul>')
     if gate["refused"]:
         items = "".join(f"<li>{_e(reason)}</li>" for reason in gate["refused"])
         parts.append(f'<p class="bad">The gate is refused:</p><ul class="plain">{items}</ul>')

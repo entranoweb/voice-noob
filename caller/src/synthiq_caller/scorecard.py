@@ -34,6 +34,7 @@ from typing import Any
 from synthiq_caller.compare import Baseline, compare, make_baseline
 from synthiq_caller.completeness import check as check_completeness
 from synthiq_caller.completeness import combine, read_json, read_run
+from synthiq_caller.grading import NOT_REACHED, UNSCRIPTED
 from synthiq_caller.jsonio import write_json
 from synthiq_caller.mutation_watch import describe as describe_writes
 from synthiq_caller.report import FieldTally, Summary, failing_step, summarise
@@ -55,6 +56,14 @@ def merged(summaries: list[Summary]) -> Summary:
         total.passed += one.passed
         total.failed += one.failed
         total.ungraded += one.ungraded
+        total.not_reached += one.not_reached
+        total.unscripted += one.unscripted
+        total.not_reached_calls += one.not_reached_calls
+        total.unscripted_calls += one.unscripted_calls
+        for why, count in one.not_reached_causes.items():
+            total.not_reached_causes[why] = total.not_reached_causes.get(why, 0) + count
+        for name, count in one.not_reached_by_scenario.items():
+            total.not_reached_by_scenario[name] = total.not_reached_by_scenario.get(name, 0) + count
         total.void += one.void
         total.ungradeable += one.ungradeable
         total.synthetic_calls += one.synthetic_calls
@@ -98,6 +107,10 @@ def _fault(key: str, payload: dict[str, Any], faults: dict[str, str]) -> str:
     chosen = faults.get(key) or payload.get("fault") or payload["grade"].get("fault") or ""
     if chosen:
         return str(chosen)
+    if payload["grade"]["outcome"] == NOT_REACHED:
+        return ""  # nobody is charged: nothing of the agent's was there to judge
+    if payload["grade"]["outcome"] == UNSCRIPTED:
+        return "scenario"
     if payload["grade"]["outcome"] not in ("passed", "failed"):
         if payload.get("trace_error") or not payload.get("trace"):
             return "rig"
@@ -142,7 +155,8 @@ def build(
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     not_graded: list[dict[str, Any]] = []
     disagreements: dict[str, list[dict[str, Any]]] = {}
-    scenario_ungraded: dict[str, int] = {}
+    # scenario -> outcome class -> calls. One count per class, not one lump.
+    scenario_classes: dict[str, dict[str, int]] = {}
     unavailable_calls = unverified_calls = 0
     class_reasons: dict[str, dict[str, int]] = {}
     for root in roots:
@@ -155,8 +169,10 @@ def build(
             if payload.get("labels_unverified"):
                 unverified_calls += 1
             if grade["outcome"] not in ("passed", "failed"):
-                # void, ungradeable and ungraded: placed, and in neither count.
-                scenario_ungraded[name] = scenario_ungraded.get(name, 0) + 1
+                # void, ungradeable, ungraded, unscripted and not reached: placed, and in
+                # neither the passed nor the graded count.
+                kinds = scenario_classes.setdefault(name, {})
+                kinds[grade["outcome"]] = kinds.get(grade["outcome"], 0) + 1
                 why = _why_ungraded(payload)
                 by_reason = class_reasons.setdefault(grade["outcome"], {})
                 by_reason[why] = by_reason.get(why, 0) + 1
@@ -224,9 +240,17 @@ def build(
         "calls": summary.runs,
         "passed": summary.passed,
         "failed": summary.failed,
+        # "ungraded" keeps its old meaning (no verdict: ungraded + void + ungradeable); the split
+        # is in the new keys "ungraded_only" and "classes", which a reader of the old key ignores.
         "ungraded": summary.ungraded + summary.void + summary.ungradeable,
+        "ungraded_only": summary.ungraded,
         "void": summary.void,
         "ungradeable": summary.ungradeable,
+        "unscripted": summary.unscripted,
+        # The three counts: reached, graded and passed. Not-reached calls are in "attempted"
+        # and in neither of the others.
+        "not_reached": summary.not_reached,
+        "reached": summary.reached,
         "attempted": summary.runs,
         "classes": {
             "passed": summary.passed,
@@ -234,8 +258,12 @@ def build(
             "void": summary.void,
             "ungradeable": summary.ungradeable,
             "ungraded": summary.ungraded,
+            "unscripted": summary.unscripted,
+            "not_reached": summary.not_reached,
             "not_run": sum(not_run.values()),
         },
+        "not_reached_causes": dict(sorted(summary.not_reached_causes.items())),
+        "unscripted_words": summary.unscripted_words(),
         "class_reasons": {
             name: [{"reason": r, "count": c} for r, c in sorted(found.items())]
             for name, found in class_reasons.items()
@@ -256,7 +284,15 @@ def build(
                 "scenario": name,
                 "passed": passed,
                 "graded": total,
-                "ungraded": scenario_ungraded.get(name, 0),
+                "ungraded": sum(
+                    scenario_classes.get(name, {}).get(k, 0)
+                    for k in ("ungraded", "void", "ungradeable")
+                ),
+                "ungraded_only": scenario_classes.get(name, {}).get("ungraded", 0),
+                "void": scenario_classes.get(name, {}).get("void", 0),
+                "ungradeable": scenario_classes.get(name, {}).get("ungradeable", 0),
+                "unscripted": scenario_classes.get(name, {}).get(UNSCRIPTED, 0),
+                "not_reached": scenario_classes.get(name, {}).get(NOT_REACHED, 0),
                 "interval": list(wilson_interval(passed, total)),
             }
             for name, (passed, total) in sorted(summary.by_scenario.items())
@@ -329,6 +365,7 @@ def load_previous(path: str | Path) -> Baseline:
         source=str(data.get("source", "")),
         scenarios={str(k): [int(v[0]), int(v[1])] for k, v in data["scenarios"].items()},
         chains={str(k): [int(v[0]), int(v[1])] for k, v in (data.get("chains") or {}).items()},
+        not_reached=data["not_reached"] if isinstance(data.get("not_reached"), int) else None,
     )
 
 
@@ -422,6 +459,8 @@ _CLASS_ROWS = (
     ("void", "Void (rig could not answer)", "warn"),
     ("ungradeable", "Ungradeable", "warn"),
     ("ungraded", "Ungraded", "warn"),
+    ("unscripted", "Unscripted question (fix the scenario)", "warn"),
+    ("not_reached", "Not reached (never connected, or the agent never spoke)", "warn"),
     ("not_run", "Not run", "muted"),
 )
 
@@ -586,10 +625,17 @@ def render_html(card: dict[str, Any]) -> str:
         f"{_e(rate_text(card['passed'], card['attempted'], 'attempted'))}. Calls the rig spoiled "
         "or that could not be graded are in this one and not in the first.</p>",
         *_marks(card),
-        f'<p class="meta">{card["calls"]} calls: {card["passed"]} passed, {card["failed"]} '
-        f"failed, {card['ungraded']} not graded. Not run: "
+        f'<p class="meta">{card["calls"]} calls attempted: {card["reached"]} reached, '
+        f"{card['graded']} graded, {card['passed']} passed. Not reached: {card['not_reached']}. "
+        f"Failed {card['failed']}, void {card['void']}, ungradeable {card['ungradeable']}, "
+        f"ungraded {card['ungraded_only']}, unscripted {card['unscripted']}. Not run: "
         f"{sum(n['count'] for n in card['not_run'])}.</p>",
     ]
+    if card["not_reached"]:
+        parts.append(
+            f'<p class="warn">{card["not_reached"]} of {card["attempted"]} call(s) were not '
+            "reached: they are not counted as passed and are not in the graded count.</p>"
+        )
     parts += _classes(card)
     if card.get("comparison"):
         parts += _comparison(card)
@@ -597,7 +643,13 @@ def render_html(card: dict[str, Any]) -> str:
     parts.append("<h2>By scenario</h2>")
     parts.append(
         _table(
-            [("Scenario", False), ("Passed", True), ("Not graded", True), ("95% interval", False)],
+            [
+                ("Scenario", False),
+                ("Passed", True),
+                ("Not reached", True),
+                ("Other, not graded", True),
+                ("95% interval", False),
+            ],
             [
                 [
                     _e(s["scenario"]),
@@ -607,7 +659,8 @@ def render_html(card: dict[str, Any]) -> str:
                     )
                     if s["graded"]
                     else _span("muted", "-"),
-                    str(s["ungraded"]),
+                    str(s["not_reached"]),
+                    str(s["ungraded"] + s["unscripted"]),
                     _range(s["passed"], s["graded"], s["interval"]),
                 ]
                 for s in card["scenarios"]
@@ -651,6 +704,16 @@ def render_html(card: dict[str, Any]) -> str:
         )
     else:
         parts.append('<p class="muted">No graded call failed.</p>')
+
+    if card["unscripted_words"]:
+        parts.append("<h2>Unscripted questions: fix the scenario</h2>")
+        parts.append(
+            '<p class="meta">The agent asked these and the scenario has no answer. Running '
+            "the call again asks the same question.</p>"
+        )
+        for name, said in card["unscripted_words"].items():
+            items = "".join(f"<li>{_e(words)}</li>" for words in said)
+            parts.append(f"<p><code>{_e(name)}</code></p><ul>{items}</ul>")
 
     if card["not_graded"]:
         parts.append("<h2>Not graded</h2>")

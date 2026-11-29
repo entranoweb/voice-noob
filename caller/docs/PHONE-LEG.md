@@ -143,13 +143,13 @@ is a plain threshold; whether a batch *demonstrates* a rate is the `gate`
 command's question.
 
 A call that nobody answers does not stop the batch. It is stored like any
-other run, ends `not answered`, and is graded `failed` with fault `unknown`,
-because from the caller's side an agent that does not pick up has failed and
-the cause is not known. No trace is looked for. The next call goes out.
+other run, ends `not answered`, and is graded `not_reached` (cause "never connected"):
+nothing about the agent was tested, so it is in no pass count and not in the
+"of graded" denominator, but the report always names it. No trace is looked for. The next call goes out.
 
 The outcomes and denominators are the same as on the socket leg: `passed`,
-`failed`, `void`, `ungradeable` and `ungraded`, reported "of graded" and "of
-attempted".
+`failed`, `void`, `ungradeable`, `ungraded`, `unscripted` and `not_reached` (a call nobody answered), reported
+"of graded" and "of attempted".
 
 ### Finding the call's trace
 

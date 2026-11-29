@@ -42,7 +42,7 @@ One self-contained page, with its data beside it as `report.json`. It has no ari
 ### What is on the page
 
 - The target's label and version, the rig's version and commit, the scenario set hash and each scenario file's hash, the clip bank's identity, and when the calls were placed.
-- Calls attempted, not run, placed, graded, passed, failed (by who the failure is charged to), void, ungradeable, ungraded.
+- Calls attempted, not run, placed, graded, passed, failed (by who the failure is charged to), void, ungradeable, ungraded, unscripted, and not reached (with the reached count, the share of attempts, whether it is above the 20% warning line, and what it does to the claim).
 - The pass rate of graded calls, of placed calls and of everything attempted, each with its counts and interval, and the rate by scenario.
 - The gate for the claim: passed, counted, how many are needed with that many failing, and the true rate the runs show.
 - Every placed call left out of "of graded", with its reason, and every call not run.

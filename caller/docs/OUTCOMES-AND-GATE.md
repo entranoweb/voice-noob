@@ -10,7 +10,9 @@ Every call that was placed ends as one of five outcomes. None is dropped.
 |---|---|---|---|---|
 | `passed` | Every check held, the call reached its end, nothing was unknown | none | yes | yes |
 | `failed` | A check did not hold | `agent` | yes | yes |
-| `failed` | The call was not answered, died before its end leaving no trace, or ran to the time limit | `unknown` | yes | yes |
+| `failed` | The call died before its end leaving no trace, or ran to the time limit, after the agent had spoken | `unknown` | yes | yes |
+| `not_reached` | The call never connected, or ended with the agent never having spoken | none | no | no |
+| `unscripted` | The agent asked something the scenario has no answer to (its exact words are stored) | `scenario` | yes | yes |
 | `void` | The test rig spoiled the call: it had no answer to a question, or it broke | `rig` | no | yes |
 | `ungradeable` | The call cannot be judged as the scenario stands (see below) | none | no | yes |
 | `ungraded` | No trace could be read, or the scenario asks nothing | none | no | yes |
@@ -40,9 +42,19 @@ When the outcome was not seen, the call is classified by how it ended:
 
 A transfer cannot happen on a web-socket (direct) leg. A `transferred` scenario there is graded on the attempt only: a separate check that the agent called the declared transfer tool passes or fails, and the outcome stays `NOT CHECKED` ("transfer needs a phone leg; graded on the attempt only"). `synthiq-caller validate` warns about a scenario with no `proves`, and `--strict` makes that an error.
 
-### When a call is `void`
+### When a call is `not_reached`
 
-The agent asked a question (a line with a question mark) that no step matched and the scenario has no `fallback`, and the call then did not reach the scenario's end. The unmatched line is stored in the run file under `record.unanswered`; widen the step's `when` pattern with it. A line the scenario forbids (`agent_never_says`) is still charged to the agent.
+The call never connected (nobody answered, the dial failed: cause "never connected"), or it connected, ended other than at the scenario's end, and a trace that WAS read shows no agent line, no tool call and no flow step while the rig heard nothing from the agent (cause "agent never spoke"). Any tool call or step means the agent was reached. With no trace, a silent agent cannot be told from a trace that could not be read, so such a call is graded as before (an early end with no trace is `failed`/`unknown`), never `not_reached`. Nothing about the agent was tested. A not-reached call is not a failure, not a void (re-running is for the rig; here you need to find out why) and not `ungraded` (which is a call that was reached but could not be judged, and which `NOT CHECKED` describes).
+
+Not-reached calls are in no pass count and not in the "of graded" denominator. Every summary (report, scorecard, `gate`, `acceptance`, `compare`, the upload) shows four numbers: attempted, reached, graded, passed, and the not-reached count with its causes. Eight passed, two not reached and none failed reads "8 of 8 graded, 10 attempted, 2 not reached", and the gate arithmetic uses 8.
+
+The gate and acceptance always say what they did about them: "the claim is about the N calls that were reached". A batch where none was reached is NOT ENOUGH CALLS and the claim is never met. `report --fail-under` prints the same warning beside its threshold line; its exit code is the threshold's alone. A gate with only void and not-reached calls says "NOT ENOUGH CALLS" and claims no failure count. Above 20% of the calls attempted, they warn (`warning:`) and say to find out why before trusting the rest; a warning does not fail the gate, and it is never silent. Old run files, graded before this class existed, keep the outcome they were stored with until they are regraded.
+
+### When a call is `unscripted`
+
+The agent asked a question that no step matched and the scenario has no `fallback`. The call is charged to the scenario (fault `scenario`), is never a pass even when every check held, and is not rerunnable. It never hides what the agent did wrong: a tool called with other values, a forbidden call, a wrong statement or stored value makes the call `failed`/agent, with the words still listed. Absences (an expected tool never called, a field never stored, an expected phrase never said, the outcome not reached) that come after the first unanswered question are the question's doing, and the call is `unscripted`. An absence due before that question stays `failed`: a field the caller had said before the question, or every scripted answer already given when it came. When the question has no time on it, the order cannot be established, and the call is `failed` with a reason that says so: running it again asks the same question. The agent's exact words (the last 600 characters of what it said, `record.unanswered`) are kept in the grade (`unscripted`) and listed per scenario in the report, scorecard and acceptance page under "fix the scenario": add a step with a matching `when` pattern, or a `fallback`. It counts in the denominator and in the "not judged" share. A line the scenario forbids (`agent_never_says`) is still charged to the agent.
+
+A transcriber that drops question marks hides this case. On the phone leg, check the transcriber punctuates.
 
 A transcriber that drops question marks hides this case. On the phone leg, check the transcriber punctuates.
 

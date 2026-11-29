@@ -330,7 +330,7 @@ async def test_the_after_call_hook_is_told_the_platforms_id_never_the_carriers(
     assert run["carrier_call_ref"] == run["record"]["call_ref"] != told.call_ref
 
 
-def test_the_threshold_counts_every_call_but_those_the_rig_spoiled() -> None:
+def test_the_threshold_counts_every_call_but_those_the_rig_spoiled_or_never_reached() -> None:
     assert fail_under_exit(Summary(runs=20, passed=19, failed=1), 95)[0] == 0
     assert fail_under_exit(Summary(runs=20, passed=18, failed=2), 95)[0] == 1
     # 18 passed of 18 graded, but two calls have no verdict: not 95% of what was placed.
@@ -374,13 +374,15 @@ async def test_an_unanswered_phone_call_is_a_recorded_failure_and_the_batch_goes
         json.loads(p.read_text(encoding="utf-8")) for p in sorted(line.out.glob("run-*.json"))
     )
     assert first["record"]["ended"].startswith("not answered")
-    assert (first["grade"]["outcome"], first["grade"]["fault"]) == ("failed", "unknown")
+    assert (first["grade"]["outcome"], first["grade"]["fault"]) == ("not_reached", "")
     assert first["leg"] == "phone" and first["phone"]["to_number"] == TO
     assert first["trace"] is None, "no trace is looked for when nobody answered"
     assert second["grade"]["outcome"] == "passed"
     summary = summarise(line.out)
-    assert (summary.passed, summary.failed, summary.runs) == (1, 1, 2)
-    assert fail_under_exit(summary, 95)[0] == 1
+    assert (summary.passed, summary.failed, summary.not_reached, summary.runs) == (1, 0, 1, 2)
+    # The call nobody answered is in no count, but it is said: the rate is of the one reached.
+    code, text = fail_under_exit(summary, 95)
+    assert code == 0 and "1 of 1" in text and "1 not reached left out" in text
 
 
 # ----- finding the trace --------------------------------------------------------

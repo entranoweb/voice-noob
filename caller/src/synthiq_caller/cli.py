@@ -312,7 +312,10 @@ def _scorecard(args: argparse.Namespace) -> int:
         title=args.title,
     )
     out = scorecard.write(card, args.out)
-    print(f"{describe(card['passed'], card['graded'])}  ->  {out}")
+    print(
+        f"{describe(card['passed'], card['graded'])}  (reached {card['reached']} of "
+        f"{card['attempted']}, not reached {card['not_reached']})  ->  {out}"
+    )
     return 0
 
 
@@ -350,11 +353,26 @@ def _gate(
     print(f"by call:     {read.by_call}")
     print(f"by scenario: {read.by_scenario}")
     print(
-        f"attempted: {read.attempted} call(s); placed {read.placed}; counted {read.counted}. "
-        f"Not judged: {read.unjudged} ({read.share:.0%}): void {read.void} (the rig's fault, "
-        f"re-run them), ungraded {read.ungraded}, ungradeable {read.ungradeable}, "
+        f"attempted: {read.attempted} call(s); placed {read.placed}; reached {read.reached}; "
+        f"graded {summary.graded}; passed {read.passed}; counted {read.counted}."
+    )
+    print(
+        f"Not reached: {read.not_reached} (the call never connected or the agent never spoke; "
+        "in no pass count and no denominator)."
+    )
+    print(
+        f"Not judged: {read.unjudged} ({read.share:.0%} of the reached): void {read.void} "
+        f"(the rig's fault, re-run them), ungraded {read.ungraded}, "
+        f"ungradeable {read.ungradeable}, unscripted {read.unscripted} (fix the scenario), "
         f"not run {read.not_run}. Calls that were placed and could not be graded count against."
     )
+    for note in read.warnings:
+        print(f"warning: {note}")
+    if read.not_enough:
+        if read.reached == 0:
+            print(f"NOT ENOUGH CALLS: none of {read.placed} calls were reached (not met).")
+        else:
+            print("NOT ENOUGH CALLS: no reached call was left to judge, so nothing is claimed.")
     print(
         f"held back: {read.held_back} of {shape.planned or read.attempted} planned call(s)"
         + (
@@ -1455,7 +1473,8 @@ def _main(argv: list[str] | None = None) -> int:
             )
             return 1
         shape = completeness.check(args.directory)
-        changes = compare(baseline, summarise(args.directory))
+        now = summarise(args.directory)
+        changes = compare(baseline, now)
         if baseline.held_back.get("allowed"):
             print(
                 f"warning: the baseline was made over a batch with "
@@ -1472,7 +1491,7 @@ def _main(argv: list[str] | None = None) -> int:
                 )
                 + ": it may be made from part of a run"
             )
-        print(render_comparison(baseline, changes))
+        print(render_comparison(baseline, changes, now))
         print()
         for line in shape.lines():
             print(line)
