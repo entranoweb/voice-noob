@@ -2,12 +2,15 @@
   "name": "New patient books an MRI: insured, referral 'from my doctor', not yet sent",
   "description": "The opener and the last four answers are borrowed from other calls by the same caller; the source call's own opener overlaps the agent. Needs the synthetic stand-in clip 'practitioner_no_preference' (a second clip bank, --clips-extra): no recording of a real caller answers 'which doctor'.",
   "mutates": "books",
+  "missing_clips": [
+    "The caller's phone number, spoken as 07700 900 105 (a number Ofcom reserves for drama). The recorded clip said a different number, so it is not used; record this one."
+  ],
   "proves": "booked",
   "persona": {
     "facts": {
       "name": "alfie adam",
       "date_of_birth": "1992-12-02",
-      "phone": "07839478",
+      "phone": "07700900105",
       "postcode": "S150AD"
     }
   },
@@ -114,9 +117,9 @@
     {
       "when": "mobile number|phone number",
       "clips": [
-        "2026-11-13T090842Z_1b0m_06_phone"
+        "missing/phone-number"
       ],
-      "intended": "Zero seven eight three nine four seven eight.",
+      "intended": "Zero seven seven zero zero nine zero zero one zero five.",
       "max_uses": 2,
       "field": "phone"
     },

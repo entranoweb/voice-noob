@@ -53,7 +53,7 @@ class TestContactModel:
         contact = Contact(
             user_id=user.id,
             first_name="Jane",
-            phone_number="+9876543210",
+            phone_number="+15555559876",
         )
         test_session.add(contact)
         await test_session.commit()
@@ -61,7 +61,7 @@ class TestContactModel:
 
         assert contact.id is not None
         assert contact.first_name == "Jane"
-        assert contact.phone_number == "+9876543210"
+        assert contact.phone_number == "+15555559876"
         assert contact.last_name is None
         assert contact.email is None
         assert contact.company_name is None
@@ -193,7 +193,7 @@ class TestContactModel:
         contact = Contact(
             user_id=user.id,
             first_name="Noted",
-            phone_number="+2222222222",
+            phone_number="+15555552222",
             notes=long_notes,
         )
         test_session.add(contact)

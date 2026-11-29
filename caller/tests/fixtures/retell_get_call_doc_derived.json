@@ -1,8 +1,8 @@
 {
   "_provenance": "DOC-DERIVED, NOT CAPTURED. Built by hand from the field list of Retell's Get Call reference (docs.retellai.com/api-references/get-call, read 24 Nov 2026). Ids are the reference's own examples; the conversation is invented. No real account produced this.",
   "call_type": "phone_call",
-  "from_number": "+12137771234",
-  "to_number": "+12137771235",
+  "from_number": "+15555550101",
+  "to_number": "+15555550102",
   "direction": "inbound",
   "call_id": "Jabr9TXYYJHfvl6Syypi88rdAHYHmcq6",
   "agent_id": "oBeDLoLOeuAbiuaMFXRtDOLriTJ5tSxD",

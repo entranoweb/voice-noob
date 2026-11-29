@@ -38,8 +38,8 @@ async def make_leg(
 ) -> TwilioMediaLeg:
     leg = TwilioMediaLeg(
         PhoneConfig(
-            to_number="+441111111111",
-            from_number="+442222222222",
+            to_number="+447700900111",
+            from_number="+447700900222",
             listen_host="127.0.0.1",
             listen_port=0,
             answer_timeout_s=answer_timeout_s,
@@ -148,8 +148,8 @@ async def test_rest_client_sends_the_call_as_twilio_expects() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     rest = TwilioRest(Credentials("AC1", "t"), client=client)
     sid = await rest.create_call(
-        to="+441111111111",
-        from_="+442222222222",
+        to="+447700900111",
+        from_="+447700900222",
         twiml="<Response/>",
         status_callback="https://h/status/x",
         record=True,
@@ -520,9 +520,9 @@ def test_refuses_to_start_without_credentials(
         "--out",
         str(tmp_path / "runs"),
         "--from",
-        "+442222222222",
+        "+447700900222",
         "--to",
-        "+441111111111",
+        "+447700900111",
         "--public-url",
         "https://caller.example.com",
     ]

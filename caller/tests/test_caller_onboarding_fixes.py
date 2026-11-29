@@ -395,13 +395,13 @@ def test_the_phone_batch_trace_lookup_uses_the_region(
     monkeypatch.setattr("synthiq_caller.traces.lookup.ElevenLabsNumberTimeFinder", Recorder)
     monkeypatch.setattr(phone_batch, "check_public_url", lambda url: url)
     monkeypatch.setattr(phone_batch, "build_transcriber", lambda args, env: None)
-    monkeypatch.setattr(phone_batch, "checked_target", lambda *a: ("+10000000000",))
+    monkeypatch.setattr(phone_batch, "checked_target", lambda *a: ("+15555550100",))
     monkeypatch.setattr(phone_batch.Credentials, "from_env", classmethod(lambda cls, env: object()))
     monkeypatch.setattr(phone_batch, "TwilioRest", Recorder)
     monkeypatch.setattr(phone_batch, "PhoneExchange", Recorder)
     args = argparse.Namespace(
-        to="+10000000000",
-        from_number="+10000000001",
+        to="+15555550100",
+        from_number="+15555550101",
         public_url="https://example.invalid",
         max_parallel=1,
         allowed_numbers="",

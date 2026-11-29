@@ -1,6 +1,9 @@
 {
   "name": "New patient books a consultation: knee, self-pay, picks a time",
   "mutates": "books",
+  "missing_clips": [
+    "The caller's phone number, spoken as 07700 900 104 (a number Ofcom reserves for drama). The recorded clip said a different number, so it is not used; record this one."
+  ],
   "proves": "booked",
   "persona": {
     "facts": {
@@ -96,9 +99,9 @@
     {
       "when": "mobile number|phone number",
       "clips": [
-        "2026-11-20T094342Z_505e_06_phone"
+        "missing/phone-number"
       ],
-      "intended": "Seven-- zero seven eight one three nine five three nine five.",
+      "intended": "Zero seven seven zero zero nine zero zero one zero four.",
       "max_uses": 2,
       "field": "phone"
     },

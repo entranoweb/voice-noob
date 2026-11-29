@@ -41,7 +41,7 @@ from synthiq_caller.turns import TurnSettings, rms
 
 FAST = TurnSettings(hangover_s=0.25, audio_start_wait_s=0.6, min_speech_s=0.06)
 TOKEN = "test-auth-token"  # noqa: S105 - a test value, not a credential
-TO, FROM = "+441111111111", "+442222222222"
+TO, FROM = "+447700900111", "+447700900222"
 LINES = ["Hi, how can I help?", "What is your date of birth?", "And your mobile number?"]
 
 
@@ -417,11 +417,11 @@ async def test_the_finder_matches_on_both_numbers_the_direction_and_the_time() -
     seen: list[httpx.Request] = []
     client = elevenlabs(
         [
-            conversation("someone-else", external_number="+443333333333"),
-            conversation("another-line", agent_number="+445555555555"),
+            conversation("someone-else", external_number="+447700900333"),
+            conversation("another-line", agent_number="+447700900555"),
             conversation("outbound", direction="outbound"),
             {"conversation_id": "web-chat", "metadata": {}},
-            conversation("ours", agent_number="+44 1111 111111"),
+            conversation("ours", agent_number="+44 7700 900111"),
         ],
         seen,
     )
@@ -442,7 +442,7 @@ async def test_the_finder_never_guesses_between_two_calls_or_settles_for_none() 
     with pytest.raises(TraceNotFound, match="refusing to guess"):
         await ElevenLabsNumberTimeFinder("key", client=twice).find(CALL)
 
-    nobody = elevenlabs([conversation("other", external_number="+443333333333")], [])
+    nobody = elevenlabs([conversation("other", external_number="+447700900333")], [])
     with pytest.raises(TraceNotFound, match="trace not found: no inbound conversation"):
         await ElevenLabsNumberTimeFinder("key", client=nobody).find(CALL)
 
@@ -484,25 +484,25 @@ async def test_the_lookup_reader_waits_for_the_platform_then_reads_under_its_id(
 
 def test_only_listed_numbers_are_allowed_and_a_near_match_is_not(tmp_path: Path) -> None:
     listing = tmp_path / "allowed.txt"
-    listing.write_text("# test agent\n+44 1111 111111  # the test line\n\n+445555555555\n")
-    allowed = allowed_numbers(str(listing), {ALLOWED_ENV: "+446666666666, "})
-    assert allowed == ("+44 1111 111111", "+445555555555", "+446666666666")
+    listing.write_text("# test agent\n+44 7700 900111  # the test line\n\n+447700900555\n")
+    allowed = allowed_numbers(str(listing), {ALLOWED_ENV: "+447700900666, "})
+    assert allowed == ("+44 7700 900111", "+447700900555", "+447700900666")
     assert is_allowed(TO, allowed)
-    assert not is_allowed("+441111111112", allowed)
-    assert not is_allowed("01111111111", allowed), "permission to dial is exact, not a suffix"
+    assert not is_allowed("+447700900112", allowed)
+    assert not is_allowed("07700900111", allowed), "permission to dial is exact, not a suffix"
     assert not is_allowed("", allowed) and not is_allowed(TO, ())
     assert allowed_numbers("+441, +442", {}) == ("+441", "+442")
     assert allowed_numbers("", {}) == ()
     # Matching a trace is looser than permission to dial: national and full forms agree.
-    assert same_number("07400 123456", "+44 7400 123456")
-    assert not same_number("+447400123456", "+447400123457") and not same_number("", "")
+    assert same_number("07700 900123", "+44 7700 900123")
+    assert not same_number("+447700900123", "+447700900124") and not same_number("", "")
 
 
 async def test_a_number_not_on_the_list_is_never_sent_to_the_carrier() -> None:
     fake = FakeTwilio(agent_lines=[0.2])
     leg = TwilioMediaLeg(
         PhoneConfig(
-            to_number="+449999999999",
+            to_number="+447700900999",
             from_number=FROM,
             public_url="http://127.0.0.1:1",
             listen_host="127.0.0.1",
@@ -550,7 +550,7 @@ def test_batch_refuses_to_dial_without_a_list_or_off_it(
     with pytest.raises(SystemExit, match="no numbers are allowed"):
         cli.main(batch_arguments(tmp_path, bank))
     with pytest.raises(SystemExit, match="not on the list"):
-        cli.main(batch_arguments(tmp_path, bank, "--allowed-numbers", "+445555555555"))
+        cli.main(batch_arguments(tmp_path, bank, "--allowed-numbers", "+447700900555"))
     with pytest.raises(SystemExit, match="one at a time"):
         cli.main(batch_arguments(tmp_path, bank, "--allowed-numbers", TO, "--max-parallel", "2"))
     assert not (tmp_path / "runs").exists(), "nothing may be written when nothing ran"
@@ -680,8 +680,8 @@ async def test_preflight_names_each_thing_that_is_not_ready() -> None:
     port = free_port()
     checks = await phone_preflight(
         env={"TWILIO_ACCOUNT_SID": "AC1", "TWILIO_AUTH_TOKEN": "t"},
-        to_number="+449999999999",
-        from_number="02222222222",
+        to_number="+447700900999",
+        from_number="07700900222",
         # An address nothing listens on: the probe must fail, not hang or pass.
         public_url=f"http://127.0.0.1:{free_port()}",
         allowed_argument=TO,

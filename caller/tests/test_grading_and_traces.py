@@ -59,8 +59,8 @@ def test_the_mishearings_from_real_calls_are_told_apart() -> None:
     assert not same("name", "Jordan Archer", "It's Jordan Example.")
     assert same("name", "Elliot Allen", "It's Elliot Allen.")
     assert not same("name", "Alice Wonderland", "Alex Wonderland")
-    assert same("phone", "07813 953 95", "0781-395-395")
-    assert not same("phone", "0782293457", "0782293458")
+    assert same("phone", "07700 900 123", "0770-090-0123")
+    assert not same("phone", "07700900123", "07700900124")
 
 
 def test_normalisers_return_none_for_nothing() -> None:
