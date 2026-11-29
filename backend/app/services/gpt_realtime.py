@@ -790,7 +790,7 @@ class GPTRealtimeSession:
             self.note_session_created(event)
         elif event_type == "error":
             self.logger.error(
-                "realtime_provider_error",
+                "realtime_api_error",
                 **provider_error_fields(event, self.openai_session_id),
             )
 

@@ -117,6 +117,13 @@ class _FakeRealtimeSession:
     # realtime session is the paid, tool-bearing thing the token protects.
     opened: ClassVar[int] = 0
 
+    # What the bridge reads off the real session for its logs and metrics.
+    openai_session_id: str | None = None
+    agent_config: ClassVar[dict[str, Any]] = {"pricing_tier": "premium"}
+
+    def note_session_created(self, event: Any) -> None:
+        self.openai_session_id = getattr(getattr(event, "session", None), "id", None)
+
     def __init__(self, **_: Any) -> None:
         type(self).opened += 1
         self.connection = _FakeRealtimeConnection(list(self.script))

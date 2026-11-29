@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator  # noqa: TC003
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -26,6 +27,7 @@ from websockets.http11 import Response
 from app.api.telephony_ws import _handle_telnyx_stream, _provider_error_ends_call
 from app.core.config import settings
 from app.monitoring import metrics
+from app.services import gpt_realtime
 from app.services.gpt_realtime import GPTRealtimeSession, RealtimeConnectError
 
 CALL_ID = "call-abc-123"
@@ -34,11 +36,20 @@ OPENAI_SESSION = "sess_openai_789"
 
 @pytest.fixture(autouse=True)
 def _capturable_loggers(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Let ``capture_logs`` see loggers that ``app.main`` configured to cache."""
-    structlog.reset_defaults()
+    """Let ``capture_logs`` see loggers that ``app.main`` configured to cache.
+
+    Same approach as ``tests/websocket/test_log_pii.py``: uncached loggers and a
+    DEBUG filter for the test, the original configuration restored after.
+    """
     monkeypatch.setattr(settings, "ENABLE_PROMETHEUS_METRICS", True)
+    saved = structlog.get_config()
+    structlog.configure(
+        cache_logger_on_first_use=False,
+        wrapper_class=structlog.make_filtering_bound_logger(logging.DEBUG),
+    )
+    monkeypatch.setattr(gpt_realtime, "logger", structlog.get_logger())
     yield
-    structlog.reset_defaults()
+    structlog.configure(**saved)
 
 
 def _created() -> SimpleNamespace:
@@ -94,7 +105,7 @@ class TestModelErrorLog:
         with capture_logs() as logs:
             await session.process_realtime_events()
 
-        record = _record(logs, "realtime_provider_error")
+        record = _record(logs, "realtime_api_error")
         assert record["call_id"] == CALL_ID
         assert record["openai_session_id"] == OPENAI_SESSION
         assert record["error_code"] == "invalid_value"
@@ -146,7 +157,7 @@ class TestErrorMessageIsSafe:
             await session.process_realtime_events()
 
         assert secret not in json.dumps(logs, default=str)
-        assert "token=" in _record(logs, "realtime_provider_error")["error_message"]
+        assert "token=" in _record(logs, "realtime_api_error")["error_message"]
 
     def test_the_phone_bridge_redacts_a_token_in_the_message_too(self) -> None:
         """The bridge logs its own errors (the session loop is not what runs on a call)."""
@@ -176,7 +187,7 @@ class TestErrorMessageIsSafe:
         with capture_logs() as logs:
             await session.process_realtime_events()
 
-        assert len(_record(logs, "realtime_provider_error")["error_message"]) <= 310
+        assert len(_record(logs, "realtime_api_error")["error_message"]) <= 310
 
 
 def _handshake_response(request_id: str | None) -> Any:
