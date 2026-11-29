@@ -28,7 +28,7 @@ from app.models.campaign import (
 )
 from app.models.contact import Contact
 from app.services.telephony.telnyx_service import TelnyxService
-from app.services.telephony.twilio_service import TwilioService
+from app.services.telephony.twilio_service import TwilioService, TwilioTimeoutError
 
 logger = structlog.get_logger()
 
@@ -109,7 +109,7 @@ class CampaignWorker:
                         campaign_name=campaign.name,
                     )
 
-    async def _process_campaign(  # noqa: PLR0915
+    async def _process_campaign(  # noqa: PLR0912, PLR0915
         self, campaign: Campaign, db: AsyncSession
     ) -> None:
         """Process a single campaign.
@@ -232,7 +232,7 @@ class CampaignWorker:
                     contact=contact,
                     telephony_service=telephony_service,
                 )
-            except Exception:
+            except Exception as e:
                 log_exception(
                     log,
                     "Failed to initiate call",
@@ -241,6 +241,13 @@ class CampaignWorker:
                     phone=redact_phone(contact.phone_number),
                 )
                 campaign_contact.attempts += 1
+                if isinstance(e, TwilioTimeoutError) and e.ambiguous:
+                    # The call may have been placed. Retrying could ring the contact
+                    # twice, so do not: mark it for a person to check.
+                    campaign_contact.last_call_outcome = "initiation_unconfirmed"
+                    campaign_contact.status = CampaignContactStatus.FAILED.value
+                    campaign.contacts_failed += 1
+                    continue
                 campaign_contact.last_call_outcome = "initiation_failed"
 
                 # Check if we should retry

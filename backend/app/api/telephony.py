@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,7 +60,7 @@ from app.models.workspace import AgentWorkspace
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
 from app.services.telephony.telnyx_service import TelnyxService
-from app.services.telephony.twilio_service import TwilioService
+from app.services.telephony.twilio_service import TwilioService, TwilioTimeoutError
 
 if TYPE_CHECKING:
     from app.models.contact import Contact
@@ -128,6 +128,15 @@ class CallResponse(BaseModel):
 # =============================================================================
 # Helper Functions
 # =============================================================================
+
+
+async def twilio_timeout_handler(_request: Request, exc: Exception) -> JSONResponse:
+    """Tell the caller a Twilio request timed out, and whether it may still have happened."""
+    assert isinstance(exc, TwilioTimeoutError)
+    return JSONResponse(
+        status_code=504,
+        content={"detail": str(exc), "ambiguous": exc.ambiguous},
+    )
 
 
 async def get_twilio_service(
