@@ -1146,6 +1146,35 @@ def outcome_checks(
     ], False
 
 
+# Words in a NOT CHECKED reason for a "never" check that had nothing to look at. Such a call
+# is "ungraded" (it could not be checked), never "ungradeable" (a result was withheld).
+NO_EVIDENCE = "no evidence"
+
+
+def _spoke(lines: list[Any]) -> bool:
+    """True when any line holds words: a blank turn is not a turn heard."""
+    return any(isinstance(line, str) and line.strip() for line in lines)
+
+
+def missing_evidence(trace: Trace, rig_lines: list[str]) -> tuple[str, str]:
+    """What is missing for a "never" check to mean anything, as (tool checks, phrase checks).
+
+    Empty text means the evidence is there. "Nothing bad happened" holds only for a call that
+    was seen. A never-called tool needs a trace that was read to its end (``final``) of a
+    call in which something of the agent was heard or recorded. A never-said phrase needs at
+    least one heard agent turn, from the agent's own transcript or the rig's.
+    """
+    heard = _spoke(trace.agent_lines) or _spoke(rig_lines)
+    phrase = "" if heard else f"{NO_EVIDENCE}: no agent turn was heard"
+    if not trace.final:
+        tool = f"{NO_EVIDENCE}: the trace is not final, so a call may still be missing from it"
+    elif not (heard or trace.tool_calls or trace.step_path):
+        tool = f"{NO_EVIDENCE}: the trace is empty and no agent turn was heard"
+    else:
+        tool = ""
+    return tool, phrase
+
+
 def agent_unheard(record: RunRecord, trace: Trace | None) -> bool:
     """Positive evidence that nothing of the agent's was there to judge.
 
@@ -1155,9 +1184,12 @@ def agent_unheard(record: RunRecord, trace: Trace | None) -> bool:
     """
     if trace is None:
         return False
-    if any(e.get("kind") in ("agent", "agent_speech") for e in record.timeline):
+    if any(
+        e.get("kind") == "agent_speech" or (e.get("kind") == "agent" and _spoke([e.get("text")]))
+        for e in record.timeline
+    ):
         return False
-    return not (trace.agent_lines or trace.tool_calls or trace.step_path)
+    return not (_spoke(trace.agent_lines) or trace.tool_calls or trace.step_path)
 
 
 def _absences_after_the_question(
@@ -1261,6 +1293,8 @@ def grade(
         return result
 
     absent: dict[int, str] = {}  # id(check) -> the field it is about, "" for any other absence
+    rig_lines = [str(e.get("text", "")) for e in record.timeline if e.get("kind") == "agent"]
+    tool_gap, phrase_gap = missing_evidence(trace, rig_lines)
     for expected in scenario.expect.tools:
         matching = [
             c
@@ -1284,9 +1318,10 @@ def grade(
         if expected.arguments:
             label += " with " + ", ".join(f"{k}={v}" for k, v in expected.arguments.items())
         if not expected.called:
-            result.checks.append(
-                Check(f"{label} is not called", not matching, f"{tool} not called")
-            )
+            what = f"{label} is not called"
+            if not matching and tool_gap:
+                what += f" ({NOT_CHECKED}: {tool_gap})"
+            result.checks.append(Check(what, not matching and not tool_gap, f"{tool} not called"))
             continue
         result.checks.append(_tool_check(expected, matching, label, scenario.tool_outcomes, tool))
         if never_called:
@@ -1331,7 +1366,6 @@ def grade(
         if row is None:
             absent[id(result.checks[-1])] = name
 
-    rig_lines = [str(e.get("text", "")) for e in record.timeline if e.get("kind") == "agent"]
     # The agent's own transcript, when the engine kept one, is what it said. The rig's
     # timeline is a recogniser's reading of the audio (a phone leg hears "999" as words),
     # so it is the fallback, and each check says which of the two it read.
@@ -1354,12 +1388,11 @@ def grade(
         # A forbidden phrase in either transcript fails: neither reading may hide it.
         clean = not any(pattern.search(line) for line in [*agent_lines, *rig_lines])
         said_forbidden = said_forbidden or not clean
+        what = f"the agent never says /{pattern.pattern}/ ({never_from})"
+        if clean and phrase_gap:
+            what += f" ({NOT_CHECKED}: {phrase_gap})"
         result.checks.append(
-            Check(
-                f"the agent never says /{pattern.pattern}/ ({never_from})",
-                clean,
-                f"agent never says phrase {number}",
-            )
+            Check(what, clean and not phrase_gap, f"agent never says phrase {number}")
         )
 
     for key, wanted in scenario.expect.read_back.items():
@@ -1480,7 +1513,9 @@ def grade(
     if unknown:
         # A call that ended before its outcome is "ungraded", not withheld by the platform.
         withheld = any(
-            "no read-back" not in c.what and not c.label.startswith("call reaches outcome")
+            "no read-back" not in c.what
+            and NO_EVIDENCE not in c.what
+            and not c.label.startswith("call reaches outcome")
             for c in unknown
         )
         result.outcome = "ungradeable" if withheld else "ungraded"
