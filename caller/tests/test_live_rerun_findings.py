@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -145,7 +146,13 @@ def test_a_scenario_gets_its_times_from_the_target_and_is_held_back_without_them
 async def test_a_batch_does_not_place_a_call_whose_times_the_target_did_not_give(
     tmp_path: Path,
 ) -> None:
-    scenarios = [(f, s) for f, s in load_scenarios(EXAMPLE_SET) if f.startswith("01-")]
+    # Scenario 01 waits on a re-recorded phone clip; this test is about its times, so
+    # take that block out of the way.
+    scenarios = [
+        (f, replace(s, missing_clips=()))
+        for f, s in load_scenarios(EXAMPLE_SET)
+        if f.startswith("01-")
+    ]
 
     def never() -> Any:
         raise AssertionError("no call may be placed")

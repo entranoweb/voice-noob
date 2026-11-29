@@ -26,7 +26,17 @@ SCANNED = (
     ROOT / "backend" / "tests",
 )
 SUFFIXES = {".py", ".json", ".md", ".txt", ".yml", ".yaml", ".toml", ".example"}
-SKIP_DIRS = {".venv", ".git", "node_modules", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", "runs", "clips"}
+SKIP_DIRS = {
+    ".venv",
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    "runs",
+    "clips",
+}
 THIS_FILE = Path(__file__).resolve()
 
 # National significant form (leading 0), digits only: (prefix, first, last) of the
@@ -83,7 +93,9 @@ def drama_or_fictional(raw: str) -> bool:
     elif text.lstrip().startswith("+"):
         return False
     return any(
-        digits.startswith(prefix) and len(digits) == len(prefix) + len(first) and first <= digits[len(prefix) :] <= last
+        digits.startswith(prefix)
+        and len(digits) == len(prefix) + len(first)
+        and first <= digits[len(prefix) :] <= last
         for prefix, first, last in UK_DRAMA
     )
 
