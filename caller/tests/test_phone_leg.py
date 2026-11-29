@@ -286,8 +286,8 @@ async def test_an_unanswered_call_fails_loudly_and_is_ended() -> None:
     fake = FakeTwilio(agent_lines=[], answer=False)
     leg = TwilioMediaLeg(
         PhoneConfig(
-            to_number="+441111111111",
-            from_number="+442222222222",
+            to_number="+447700900111",
+            from_number="+447700900222",
             listen_host="127.0.0.1",
             listen_port=0,
             answer_timeout_s=1,

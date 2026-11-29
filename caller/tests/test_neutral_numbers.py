@@ -10,6 +10,7 @@ radio drama programmes": https://www.ofcom.org.uk/phones-and-broadband/phone-num
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -79,8 +80,13 @@ CANDIDATE = re.compile(
 )
 
 
+def ascii_digits(raw: str) -> str:
+    """Fullwidth and Arabic-Indic digits read as the digits they are (dial-guard tests use them)."""
+    return "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in raw)
+
+
 def drama_or_fictional(raw: str) -> bool:
-    text = raw.replace("(0)", "")
+    text = ascii_digits(raw).replace("(0)", "")
     digits = re.sub(r"\D", "", text)
     if text.lstrip().startswith("+1"):
         # A +1 number is dialable only with ten digits after the 1; a shorter one is
@@ -129,6 +135,8 @@ def files() -> list[Path]:
         "+447700900000",
         "01632 960001",
         "(415) 555-0123",
+        "+４４７７００９００１２３",  # fullwidth digits of a drama number
+        "+٤٤٧٧٠٠٩٠٠١٢٣",  # Arabic-Indic digits of a drama number
         "+14155551234",
         "(555) 010-0042",
         "+15551234567",
@@ -152,6 +160,7 @@ def test_reserved_numbers_are_accepted(number: str) -> None:
         "+12130551234",  # NANP: exchange starting 0 is invalid, so no line can have it
         "(213) 055-1234",  # NANP national form: exchange starts with 0
         "213-155-0123",  # NANP: exchange starts with 1, invalid
+        "+４４１１１１１２３４５６",  # fullwidth digits of an unused 01111 number
         "+33123456789012345",  # 17 digits: over the 15-digit E.164 maximum
         "+49123456789012345",  # 17 digits: over the 15-digit E.164 maximum
     ],

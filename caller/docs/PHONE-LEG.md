@@ -54,7 +54,7 @@ mistyped digit reaches a stranger; a copied command can reach a live line. The
 list is a file with one number per line (`#` starts a comment), or a
 comma-separated value, given with `--allowed-numbers`; the
 `SYNTHIQ_CALLER_ALLOWED_NUMBERS` variable adds to it. A list entry may be spaced
-(`+44 1111 111111`); an entry that is not a full `+<country><number>` permits
+(`+44 7700 900111`); an entry that is not a full `+<country><number>` permits
 nothing. `--to` and `--from` must be written exactly as `+<country><number>`
 (ASCII digits, nothing before or after: no spaces, no `00`, no `sip:` or
 `client:` address, no trailing text), and that same string is what is dialled,
