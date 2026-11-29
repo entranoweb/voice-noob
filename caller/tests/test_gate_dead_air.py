@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import httpx
 import pytest
 from test_not_reached_and_unscripted import batch_of, stored
 from test_post_merge_review import FAST, bank, record, scenario  # noqa: F401, F811
@@ -172,3 +173,107 @@ def test_summary_shows_reached_graded_passed_and_rig_failed(tmp_path: Path) -> N
 
     text = render(summarise(rig_failed_batch(tmp_path)))
     assert "reached 10, graded 9, passed 9" in text and "rig could not place 1" in text
+
+
+# --- a carrier that refuses the request is the rig's failure ----------------------------------
+
+
+async def _place_through_twilio(status: int) -> None:
+    """Dial through the real REST client against a carrier answering ``status``."""
+    from synthiq_caller.twilio_rest import Credentials, TwilioRest
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"message": "refused", "code": 21608})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    rest = TwilioRest(Credentials("AC1", "t"), client=client)
+    try:
+        await rest.create_call(
+            to="+447700900111",
+            from_="+447700900222",
+            twiml="<Response/>",
+            status_callback="https://h/status/x",
+            record=False,
+            timeout_s=30,
+            time_limit_s=600,
+        )
+    finally:
+        await rest.aclose()
+
+
+@pytest.mark.parametrize("status", [400, 503])
+def test_a_carrier_refusal_is_a_rig_failure_all_the_way_to_exit_2(
+    status: int,
+    tmp_path: Path,
+    bank: ClipBank,  # noqa: F811
+) -> None:
+    from synthiq_caller.legs.fake import FakeLeg
+    from synthiq_caller.twilio_rest import ProviderRefused
+
+    class Dialling(FakeLeg):
+        async def connect(self) -> None:
+            await _place_through_twilio(status)
+
+    with pytest.raises(ProviderRefused) as caught:
+        asyncio.run(_place_through_twilio(status))
+    assert caught.value.status_code == status and caught.value.provider == "Twilio"
+
+    director = Director(scenario(), Dialling([]), bank, turn_settings=FAST)
+    result = asyncio.run(director.run())
+    assert result.ended.startswith("rig error: could not place the call"), result.ended
+    graded = grade(scenario(), result, None)
+    assert (graded.outcome, graded.fault, graded.cause) == ("void", "rig", RIG_CONNECT_FAILED)
+
+    out = batch_of(tmp_path, [("a", "passed")] * 9)
+    stored(out, 10, "a", graded.outcome, cause=graded.cause)
+    assert cli.main(["gate", str(out), "--rate", "0.5", "--confidence", "0.5"]) == 2
+    assert cli.main(["report", str(out), "--summary-only", "--fail-under", "50"]) == 2
+
+
+def test_an_older_run_file_that_says_provider_refused_is_read_as_the_rigs() -> None:
+    ended = "not answered: ProviderRefused('Twilio refused the request: 400 {}')"
+    result = grade(scenario(), record(ended), None)
+    assert (result.outcome, result.cause) == ("void", RIG_CONNECT_FAILED)
+
+
+# --- held-back and unjudged calls refuse --fail-under as they refuse the gate ------------------
+
+
+def held_back_batch(root: Path, ran: int, held: int, name: str = "h") -> Path:
+    from synthiq_caller.jsonio import write_json
+
+    out = batch_of(root, [("a", "passed")] * ran, name=name)
+    write_json(
+        out / "batch.json",
+        {
+            "ran": ran,
+            "blocked": [{"scenario_file": "a.yaml", "reason": "held back by a guard"}] * held,
+        },
+    )
+    return out
+
+
+def test_fail_under_refuses_a_batch_that_held_calls_back_as_the_gate_does(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = held_back_batch(tmp_path, 1, 9)
+    assert cli.main(["gate", str(out), "--rate", "0.5", "--confidence", "0.5"]) == 1
+    capsys.readouterr()
+    assert cli.main(["report", str(out), "--summary-only", "--fail-under", "50"]) == 1
+    assert "held back" in capsys.readouterr().out
+    # The gate's override judges the calls that ran, but held-back calls still count as unjudged
+    # there too, so the share needs the gate's other knob.
+    allowed = ["--summary-only", "--fail-under", "50", "--allow-held-back"]
+    assert cli.main(["report", str(out), *allowed]) == 1
+    assert cli.main(["report", str(out), *allowed, "--max-unjudged", "1"]) == 0
+
+
+def test_fail_under_applies_max_unjudged_with_the_gate_default(tmp_path: Path) -> None:
+    out = batch_of(tmp_path, [("a", "passed")] * 8 + [("a", "ungraded")] * 2, name="u")
+    assert cli.main(["report", str(out), "--summary-only", "--fail-under", "50"]) == 1
+    assert (
+        cli.main(
+            ["report", str(out), "--summary-only", "--fail-under", "50", "--max-unjudged", "0.3"]
+        )
+        == 0
+    )

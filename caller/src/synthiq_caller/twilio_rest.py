@@ -26,6 +26,16 @@ class MissingCredentials(RuntimeError):
     pass
 
 
+class ProviderRefused(RuntimeError):
+    """A provider's API answered 4xx or 5xx: the request was not carried out."""
+
+    def __init__(self, provider: str, status_code: int, detail: str = "") -> None:
+        suffix = f" {detail}" if detail else ""
+        super().__init__(f"{provider} refused the request: {status_code}{suffix}")
+        self.provider = provider
+        self.status_code = status_code
+
+
 @dataclass(frozen=True)
 class Credentials:
     account_sid: str
@@ -131,9 +141,7 @@ class TwilioRest:
         )
         if response.status_code >= 400:
             # The body names the cause (unverified number, geo permission, bad TwiML).
-            raise RuntimeError(
-                f"Twilio refused the request: {response.status_code} {response.text}"
-            )
+            raise ProviderRefused("Twilio", response.status_code, response.text)
         payload: dict[str, Any] = response.json()
         return payload
 
@@ -190,7 +198,7 @@ class TwilioRest:
             auth=self._credentials.basic_auth(),
         )
         if response.status_code >= 400:
-            raise RuntimeError(f"Twilio refused the request: {response.status_code}")
+            raise ProviderRefused("Twilio", response.status_code)
         held: list[dict[str, Any]] = response.json().get("incoming_phone_numbers", [])
         return held[0] if held else None
 

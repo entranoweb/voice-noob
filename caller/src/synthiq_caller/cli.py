@@ -204,6 +204,8 @@ def report(
     details: bool = True,
     fail_under: float | None = None,
     min_reached: float = DEFAULT_MIN_REACHED,
+    max_unjudged: float = 0.1,
+    allow_held_back: bool = False,
 ) -> int:
     require_runs(directory)
     files = sorted(Path(directory).glob("run-*.json"))
@@ -217,7 +219,9 @@ def report(
     print()
     for line in shape.lines():
         print(line)
-    code, line = fail_under_exit(summary, fail_under, shape, min_reached)
+    code, line = fail_under_exit(
+        summary, fail_under, shape, min_reached, max_unjudged, allow_held_back
+    )
     if line:
         print(f"\n{line}")
     return code
@@ -948,7 +952,14 @@ def _batch(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGTERM, previous)
     print(f"ran {result.ran}, not run {len(result.blocked)}, chains {result.chains}")
     print()
-    code = report(str(out), details=False, fail_under=args.fail_under, min_reached=args.min_reached)
+    code = report(
+        str(out),
+        details=False,
+        fail_under=args.fail_under,
+        min_reached=args.min_reached,
+        max_unjudged=args.max_unjudged,
+        allow_held_back=args.allow_held_back,
+    )
     if result.ran == 0:
         # Every call was held back: nothing was tested, whatever the report's numbers say.
         print("\nNO CALL WAS PLACED: every planned call was held back (see 'not run' above).")
@@ -1099,6 +1110,20 @@ def _main(argv: list[str] | None = None) -> int:
         "spoke) for the threshold to be met; fewer is exit 1. Calls the rig could not place "
         "are exit 2 whatever this says",
     )
+    rep.add_argument(
+        "--max-unjudged",
+        type=_share,
+        default=0.1,
+        help="with --fail-under: the share of attempted calls that may go unjudged (void, "
+        "ungraded, ungradeable, not run) before the threshold is refused (exit 1); the "
+        "gate's own default",
+    )
+    rep.add_argument(
+        "--allow-held-back",
+        action="store_true",
+        help="with --fail-under: judge only the calls that ran when the rig held some planned "
+        "calls back. Without it a held-back call means the threshold is not met",
+    )
 
     bat = sub.add_parser("batch", help="run a directory of scenarios with the safety guards on")
     bat.add_argument("scenarios")
@@ -1143,6 +1168,20 @@ def _main(argv: list[str] | None = None) -> int:
         help="the least share of placed calls that must be reached (connected, the agent "
         "spoke) for the threshold to be met; fewer is exit 1. Calls the rig could not place "
         "are exit 2 whatever this says",
+    )
+    bat.add_argument(
+        "--max-unjudged",
+        type=_share,
+        default=0.1,
+        help="with --fail-under: the share of attempted calls that may go unjudged (void, "
+        "ungraded, ungradeable, not run) before the threshold is refused (exit 1); the "
+        "gate's own default",
+    )
+    bat.add_argument(
+        "--allow-held-back",
+        action="store_true",
+        help="with --fail-under: judge only the calls that ran when the rig held some planned "
+        "calls back. Without it a held-back call means the threshold is not met",
     )
     bat.add_argument("--agent", default="")
     bat.add_argument(
@@ -1537,6 +1576,8 @@ def _main(argv: list[str] | None = None) -> int:
             details=not args.summary_only,
             fail_under=args.fail_under,
             min_reached=args.min_reached,
+            max_unjudged=args.max_unjudged,
+            allow_held_back=args.allow_held_back,
         )
     if args.command == "preflight":
         return _preflight(args)

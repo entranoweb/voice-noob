@@ -83,6 +83,7 @@ RIG_CONNECT_FAILED = "rig could not place the call"
 _LEGACY_RIG_CONNECT = (
     "NumberNotAllowed(",
     "MissingCredentials(",
+    "ProviderRefused(",
     "public_url is not set",
     "HTTPStatusError(",
     "ConnectError(",

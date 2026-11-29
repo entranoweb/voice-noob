@@ -26,7 +26,7 @@ from synthiq_caller.clips import ClipBank
 from synthiq_caller.leg import AgentAudio, AgentText, Closed, Heard, Interrupted, Leg
 from synthiq_caller.scenario import Scenario, Step
 from synthiq_caller.turns import AgentTurnTracker, TurnSettings
-from synthiq_caller.twilio_rest import MissingCredentials
+from synthiq_caller.twilio_rest import MissingCredentials, ProviderRefused
 
 # A line that asks for something without a question mark. The agent's re-asks
 # are often imperatives: "Please could you tell me your date of birth."
@@ -95,7 +95,7 @@ def _rig_could_not_place(error: BaseException) -> bool:
     # Imported here: the phone leg imports grading, which imports this module.
     from synthiq_caller.legs.twilio_media import CallNotConnected, NumberNotAllowed
 
-    if isinstance(error, NumberNotAllowed | MissingCredentials | httpx.HTTPError):
+    if isinstance(error, NumberNotAllowed | MissingCredentials | ProviderRefused | httpx.HTTPError):
         return True
     return isinstance(error, CallNotConnected) and "public_url is not set" in str(error)
 

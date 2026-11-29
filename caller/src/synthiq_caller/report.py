@@ -215,6 +215,8 @@ def fail_under_exit(
     fail_under: float | None,
     completeness: Completeness | None = None,
     min_reached: float = DEFAULT_MIN_REACHED,
+    max_unjudged: float = 0.1,
+    allow_held_back: bool = False,
 ) -> tuple[int, str]:
     """An exit code for a pipeline: 1 when the pass rate is under ``fail_under`` percent.
 
@@ -242,6 +244,14 @@ def fail_under_exit(
     short = reached_short(summary.reached, summary.runs, min_reached)
     if short:
         return 1, f"threshold: NOT met: {short}"
+    counted_now = summary.runs - summary.void - summary.not_reached
+    held = completeness.held_back if completeness is not None else 0
+    # The refusals ``gate`` has: calls the rig held back, and too large a share unjudged.
+    refusals = held_back_refusal(held, allow_held_back) + unjudged_refusal(
+        unjudged_share(summary, held), max_unjudged, counted_now
+    )
+    if refusals:
+        return 1, "threshold: NOT met: " + "; ".join(refusals)
     counted = summary.runs - summary.void - summary.not_reached
     gone = [
         f"{n} {what} left out"
@@ -497,6 +507,35 @@ class GateReading:
         return self.not_reached / self.attempted if self.attempted else 0.0
 
 
+def held_back_refusal(held_back: int, allow_held_back: bool) -> list[str]:
+    """The refusal for planned calls the rig held back, shared by ``gate`` and ``--fail-under``."""
+    if held_back and not allow_held_back:
+        return [
+            f"{held_back} planned call(s) were held back and did not run: the claim is about "
+            "every planned call (--allow-held-back judges only the calls that ran)"
+        ]
+    return []
+
+
+def unjudged_refusal(share: float, max_unjudged: float, counted: int) -> list[str]:
+    """The refusal for too large a share left unjudged, shared by ``gate`` and ``--fail-under``."""
+    if share > max_unjudged and counted > 0:
+        return [
+            f"{share:.0%} of what was attempted was not judged, more than the "
+            f"{max_unjudged:.0%} allowed (--max-unjudged); the numbers above describe only "
+            "the part that was"
+        ]
+    return []
+
+
+def unjudged_share(summary: Summary, held_back: int) -> float:
+    """Unjudged calls (void, ungraded, ungradeable, unscripted, not run) over the reached."""
+    not_run = max(len(summary.blocked), held_back)
+    unjudged = summary.void + summary.ungraded + summary.ungradeable + summary.unscripted + not_run
+    reachable = summary.runs + not_run - summary.not_reached
+    return unjudged / reachable if reachable > 0 else 1.0
+
+
 def gate_reading(
     summary: Summary,
     rate: float,
@@ -549,11 +588,7 @@ def gate_reading(
             + "; ".join(completeness.problems[:2])
             + "): the calls here are not the calls that were planned"
         )
-    if held_back and not allow_held_back:
-        refused.append(
-            f"{held_back} planned call(s) were held back and did not run: the claim is about "
-            "every planned call (--allow-held-back judges only the calls that ran)"
-        )
+    refused.extend(held_back_refusal(held_back, allow_held_back))
     if summary.rehearsals:
         refused.append(
             f"{summary.rehearsals} call(s) are rehearsals against a scripted stand-in, not an agent"
@@ -586,12 +621,7 @@ def gate_reading(
     if short and summary.reached:
         # (None reached is said, once, as "not enough calls".)
         refused.append(short)
-    if share > max_unjudged and counted > 0:
-        refused.append(
-            f"{share:.0%} of what was attempted was not judged, more than the "
-            f"{max_unjudged:.0%} allowed (--max-unjudged); the numbers above describe only "
-            "the part that was"
-        )
+    refused.extend(unjudged_refusal(share, max_unjudged, counted))
     return GateReading(
         rate=rate,
         confidence=confidence,
