@@ -58,33 +58,51 @@ class LineHold:
         self._descriptor: int | None = descriptor
         self._started = started
 
-    def release(self) -> None:
+    def release(self, *, ended: bool = True) -> None:
+        """Free the line. ``ended=False``: the call may still be live, so record no end."""
         if self._descriptor is None:
             return
         descriptor, self._descriptor = self._descriptor, None
         try:
-            _write(descriptor, self._started, time.time())
+            _write(descriptor, self._started, time.time() if ended else 0.0)
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
 
 
-def _check_directory(directory: Path) -> None:
-    """Make the directory if needed (0700) and refuse one this user cannot trust."""
+def _open_directory(directory: Path) -> int:
+    """Open the lock directory (made 0700 if absent) and vet the descriptor, not the path.
+
+    The checks run on the open descriptor and the lock file is opened relative to it,
+    so the directory cannot be swapped between the check and the open.
+    """
+    if not directory.is_absolute():
+        raise LineBusy(
+            f"lock directory {directory} is not an absolute path; "
+            "give --line-lock-dir (or $SYNTHIQ_CALLER_LOCK_DIR, $XDG_STATE_HOME) in full"
+        )
     if not directory.is_symlink():
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    info = directory.lstat()
-    if stat.S_ISLNK(info.st_mode):
-        raise LineBusy(f"lock directory {directory} is a symbolic link; refusing to use it")
-    if not stat.S_ISDIR(info.st_mode):
-        raise LineBusy(f"lock directory {directory} is not a directory")
-    if info.st_uid != os.geteuid():
-        raise LineBusy(f"lock directory {directory} is not owned by the current user")
-    if info.st_mode & 0o022:
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
         raise LineBusy(
-            f"lock directory {directory} is group- or world-writable; "
-            "chmod go-w it or choose another with --line-lock-dir"
-        )
+            f"lock directory {directory} is a symbolic link or not a directory "
+            f"({error.strerror}); refusing to use it"
+        ) from error
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid():
+            raise LineBusy(f"lock directory {directory} is not owned by the current user")
+        if info.st_mode & 0o022:
+            raise LineBusy(
+                f"lock directory {directory} is group- or world-writable; "
+                "chmod go-w it or choose another with --line-lock-dir"
+            )
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 @dataclass(frozen=True)
@@ -104,15 +122,20 @@ class LineGuard:
 
         ``answer_wait_s`` is how long the leg waits for the call to be answered.
         """
-        _check_directory(self.lock_dir)
+        directory_fd = _open_directory(self.lock_dir)
         try:
             descriptor = os.open(
-                self._path(number), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
+                self._path(number).name,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=directory_fd,
             )
         except OSError as error:
             raise LineBusy(
                 f"lock file for {number} is a symbolic link or cannot be opened ({error.strerror})"
             ) from error
+        finally:
+            os.close(directory_fd)
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise LineBusy(f"lock file for {number} is not a regular file")
@@ -228,4 +251,25 @@ def from_arguments(args: argparse.Namespace, env: Mapping[str, str]) -> LineGuar
     if args.min_gap < 0:
         raise SystemExit(f"--min-gap {args.min_gap} is negative; no call was placed")
     where = Path(args.line_lock_dir) if args.line_lock_dir else default_lock_dir(env)
+    if not where.is_absolute():
+        raise SystemExit(f"lock directory {where} is not an absolute path; no call was placed")
     return LineGuard(where, args.min_gap)
+
+
+def check_durations(
+    scenarios: Sequence[tuple[str, float]], *, answer_wait_s: float, max_call_s: float
+) -> None:
+    """Refuse a scenario whose ``max_seconds`` could outlast the bound the guard relies on.
+
+    The carrier is told to end every call at ``max_call_s`` (``TimeLimit``), and the
+    crash wait assumes it. A scenario allowed longer than that would be cut off, and
+    one allowed much longer would make the wait wrong. Raises ``SystemExit`` before
+    anything is dialled.
+    """
+    for name, max_seconds in scenarios:
+        if max_seconds + answer_wait_s > max_call_s:
+            raise SystemExit(
+                f"{name}: max_seconds {max_seconds:g} plus {answer_wait_s:g}s to answer is more "
+                f"than the {max_call_s:g}s a call to a real line may last; lower max_seconds. "
+                "No call was placed"
+            )

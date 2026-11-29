@@ -76,6 +76,17 @@ Locks live in `--line-lock-dir`, else `$SYNTHIQ_CALLER_LOCK_DIR`, else
 `$XDG_STATE_HOME/synthiq-caller/line-locks` (`~/.local/state/...`), never inside
 a run directory, so runs with different `--out` still meet at one lock.
 
+Every call is created with Twilio's `TimeLimit` set to 600 s, so the carrier
+ends it even if this process is gone (without it Twilio's default is 4 hours:
+https://www.twilio.com/docs/voice/api/call-resource#create-a-call-resource).
+A phone scenario whose `max_seconds` plus the time to answer exceeds 600 s is
+refused before anything is dialled.
+
+An end time is recorded only when the call is known to be over. If the hang-up
+request fails, or a create request fails after the carrier may have placed the
+call (so no call id was obtained), no end is recorded and the reason is logged;
+the next call waits out the crash bound below.
+
 A call that dies without releasing its lock leaves no end time. The next call
 to that number is then refused until the dead call's start + the time to answer
 + 600 s (the longest a call can last) + the gap, because the hang-up may never
@@ -85,6 +96,10 @@ the line is known to be quiet.
 The lock directory must be a real directory owned by you and not group- or
 world-writable (it is created 0700); lock files are opened without following
 symbolic links. A directory that fails either is refused.
+
+Lock directories must be absolute paths (a relative `--line-lock-dir` or
+`$XDG_STATE_HOME` is refused). Times are wall-clock: a clock that jumps is not
+handled, so a jump back can shorten a wait and a jump forward lengthen it.
 
 **Limit:** processes that use different lock directories never meet, so they
 can ring one line together. Every session on a machine must share one

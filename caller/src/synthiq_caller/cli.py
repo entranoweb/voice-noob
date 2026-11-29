@@ -830,6 +830,11 @@ def _batch(args: argparse.Namespace) -> int:
             max_calls=args.max_calls,
             allow_many=args.allow_many_calls,
         )
+        from synthiq_caller.phone_batch import refuse_long_scenarios
+
+        refuse_long_scenarios(
+            scenarios, chains, line_guard.from_arguments(args, environment(args.env_file))
+        )
         phone = open_phone_batch(args, environment(args.env_file), out)
     bank = _bank(args)
     batch_id = manifest.open_for(args, out, args.scenarios, scenarios, chains, bank)

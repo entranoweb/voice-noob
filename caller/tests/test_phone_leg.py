@@ -154,6 +154,7 @@ async def test_rest_client_sends_the_call_as_twilio_expects() -> None:
         status_callback="https://h/status/x",
         record=True,
         timeout_s=30,
+        time_limit_s=600,
     )
     await rest.end_call(sid)
     await rest.aclose()
@@ -164,6 +165,7 @@ async def test_rest_client_sends_the_call_as_twilio_expects() -> None:
     body = create.content.decode()
     assert "StatusCallbackMethod=GET" in body
     assert body.count("StatusCallbackEvent=") == 4
+    assert "TimeLimit=600" in body
     assert "Record=true" in body and "RecordingChannels=dual" in body
     assert create.headers["authorization"].startswith("Basic ")
     assert str(end.url).endswith("/Calls/CA123.json") and b"Status=completed" in end.content

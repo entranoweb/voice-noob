@@ -23,6 +23,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -365,3 +366,17 @@ def render_preflight(checks: list[Check]) -> tuple[str, int]:
         "ready for a first call" if not failed else f"not ready: {len(failed)} check(s) failed"
     )
     return "\n".join(lines), 1 if failed else 0
+
+
+def refuse_long_scenarios(
+    scenarios: list[Any], chains: list[Any], guard: line_guard.LineGuard
+) -> None:
+    """Stop, before dialling, a phone scenario that may run longer than a call may last."""
+    defaults = PhoneConfig(to_number="", from_number="")
+    wait = defaults.answer_timeout_s + defaults.stream_grace_s
+    named = [(file, scenario.max_seconds) for file, scenario in scenarios]
+    for file, chain in chains:
+        named += [
+            (f"{file}/{call.id}", float(call.raw.get("max_seconds", 120.0))) for call in chain.calls
+        ]
+    line_guard.check_durations(named, answer_wait_s=wait, max_call_s=guard.max_call_s)

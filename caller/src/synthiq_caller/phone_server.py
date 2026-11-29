@@ -152,6 +152,12 @@ async def run_real(args: argparse.Namespace, scenario: Scenario, env: Mapping[st
             f"{args.to} is not on the list of numbers this caller may dial. List them with "
             f"--allowed-numbers (a file, or a comma-separated list) or {ALLOWED_ENV}"
         )
+    guard = line_guard.from_arguments(args, env)
+    defaults = PhoneConfig(to_number="", from_number="")
+    wait = defaults.answer_timeout_s + defaults.stream_grace_s
+    line_guard.check_durations(
+        [(args.scenario, scenario.max_seconds)], answer_wait_s=wait, max_call_s=guard.max_call_s
+    )
     # The same guard a batch applies: a call that can change the system under
     # test is placed only when the operator has said this level of change is allowed.
     if scenario.mutates not in ALLOWED[args.allow_mutating]:

@@ -20,6 +20,7 @@ from synthiq_caller.legs.twilio_media import (
     TwilioMediaLeg,
 )
 from synthiq_caller.line_guard import (
+    DEFAULT_MAX_CALL_S,
     DEFAULT_MAX_CALLS,
     DEFAULT_MIN_GAP_S,
     LOCK_DIR_ENV,
@@ -27,9 +28,12 @@ from synthiq_caller.line_guard import (
     LineBusy,
     LineGuard,
     check_call_cap,
+    check_durations,
     default_lock_dir,
+    from_arguments,
     planned_calls,
 )
+from synthiq_caller.phone_server import main as phone_main
 
 LINE = "+447700900111"
 OTHER = "+447700900333"
@@ -263,3 +267,147 @@ def test_a_phone_batch_over_the_cap_is_refused_before_any_number_is_looked_at(
     assert "--repeats" in str(stopped.value.code)
     assert "No call was placed" in str(stopped.value.code)
     assert not (tmp_path / "runs").exists()
+
+
+# ----- the longest a call can last is enforced, not assumed ------------------
+
+
+async def test_the_call_is_created_with_a_time_limit_equal_to_the_guards_bound(
+    tmp_path: Path,
+) -> None:
+    guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=300.0)
+    fake = FakeTwilio(agent_lines=[0.2], answer=False)
+    leg = leg_for(fake, guard)
+    leg.config.answer_timeout_s = 1
+    leg.config.stream_grace_s = 0.0
+    await leg.start_server()
+    leg.public_url = "http://127.0.0.1:1"
+    with pytest.raises(CallNotConnected):
+        await leg.connect()
+    assert fake.created[0]["time_limit_s"] == 300
+
+
+def test_a_scenario_that_can_outlast_the_bound_is_refused_before_dialling() -> None:
+    check_durations([("a.json", 120.0)], answer_wait_s=75.0, max_call_s=DEFAULT_MAX_CALL_S)
+    with pytest.raises(SystemExit, match="b.json.*max_seconds"):
+        check_durations(
+            [("a.json", 120.0), ("b.json", 600.0)],
+            answer_wait_s=75.0,
+            max_call_s=DEFAULT_MAX_CALL_S,
+        )
+
+
+def test_a_phone_batch_with_a_long_scenario_is_refused_before_any_number_is_looked_at(
+    tmp_path: Path,
+) -> None:
+    scenarios = tmp_path / "scenarios"
+    scenarios.mkdir()
+    (scenarios / "x.json").write_text(
+        '{"name": "x", "max_seconds": 100000, "steps": [{"when": "help", "clips": ["opener.wav"]}]}'
+    )
+    clips = tmp_path / "clips"
+    clips.mkdir()
+    arguments = [
+        "batch", str(scenarios), "--leg", "phone", "--clips", str(clips),
+        "--out", str(tmp_path / "runs"), "--public-url", "https://caller.example.com",
+        "--from", FROM, "--to", LINE, "--allowed-numbers", LINE,
+    ]  # fmt: skip
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(arguments)
+    assert "max_seconds" in str(stopped.value.code)
+    assert not (tmp_path / "runs").exists()
+
+
+# ----- an end is recorded only when the call is known to be over -------------
+
+
+async def placed_then_closed(tmp_path: Path, fake: FakeTwilio) -> LineGuard:
+    guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=600.0)
+    leg = leg_for(fake, guard)
+    leg.config.answer_timeout_s = 1
+    leg.config.stream_grace_s = 0.0
+    await leg.start_server()
+    leg.public_url = "http://127.0.0.1:1"
+    with pytest.raises(CallNotConnected):
+        await leg.connect()
+    await leg.close()
+    return guard
+
+
+async def test_a_clean_hangup_records_an_end(tmp_path: Path) -> None:
+    guard = await placed_then_closed(tmp_path, FakeTwilio(agent_lines=[0.2], answer=False))
+    (await guard.acquire(LINE)).release()
+
+
+async def test_a_failed_hangup_records_no_end_so_the_crash_bound_applies(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeTwilio(agent_lines=[0.2], answer=False, fail_end=True)
+    guard = await placed_then_closed(tmp_path, fake)
+    with pytest.raises(LineBusy, match="never recorded an end"):
+        await guard.acquire(LINE)
+    assert "hang-up" in caplog.text
+
+
+async def test_a_create_that_never_returned_a_call_id_records_no_end(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=600.0)
+    leg = leg_for(FakeTwilio(agent_lines=[0.2], fail_create=True), guard)
+    await leg.start_server()
+    leg.public_url = "http://127.0.0.1:1"
+    with pytest.raises(TimeoutError):
+        await leg.connect()
+    await leg.close()
+    with pytest.raises(LineBusy, match="never recorded an end"):
+        await guard.acquire(LINE)
+    assert "no call id" in caplog.text
+
+
+async def test_a_call_that_never_got_as_far_as_dialling_leaves_the_line_clean(
+    tmp_path: Path,
+) -> None:
+    guard = LineGuard(tmp_path, min_gap_s=0.0)
+    leg = leg_for(FakeTwilio(agent_lines=[0.2]), guard)
+    leg.public_url = ""  # refused before the lock is even taken
+    with pytest.raises(CallNotConnected):
+        await leg.connect()
+    (await guard.acquire(LINE)).release()
+
+
+# ----- the lock directory --------------------------------------------------
+
+
+async def test_a_relative_lock_directory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(LineBusy, match="absolute"):
+        await LineGuard(Path("locks"), min_gap_s=0.0).acquire(LINE)
+    assert not (tmp_path / "locks").exists()
+    with pytest.raises(SystemExit, match="absolute"):
+        from_arguments(SimpleNamespace(line_lock_dir="locks", min_gap=0.0), {})
+    with pytest.raises(SystemExit, match="absolute"):
+        from_arguments(SimpleNamespace(line_lock_dir="", min_gap=0.0), {"XDG_STATE_HOME": "rel"})
+
+
+def test_the_single_call_command_refuses_a_long_scenario_before_dialling(
+    tmp_path: Path,
+) -> None:
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(
+        '{"name": "x", "max_seconds": 100000, "steps": [{"when": "help", "clips": ["a.wav"]}]}'
+    )
+    clips = tmp_path / "clips"
+    clips.mkdir()
+    with pytest.raises(SystemExit) as stopped:
+        phone_main(
+            [
+                "--scenario", str(scenario), "--clips", str(clips), "--out", str(tmp_path / "r"),
+                "--from", FROM, "--to", LINE, "--public-url", "https://caller.example.com",
+                "--allowed-numbers", LINE,
+            ],
+            env={"TWILIO_ACCOUNT_SID": "AC1", "TWILIO_AUTH_TOKEN": "t"},  # noqa: S106
+        )  # fmt: skip
+    assert "max_seconds" in str(stopped.value.code)
+    assert not (tmp_path / "r").exists()

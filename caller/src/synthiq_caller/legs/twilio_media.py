@@ -30,6 +30,8 @@ import base64
 import contextlib
 import http
 import json
+import logging
+import math
 import secrets
 import time
 from collections.abc import AsyncIterator
@@ -46,7 +48,7 @@ from websockets.http11 import Request, Response
 from synthiq_caller import dtmf
 from synthiq_caller.grading import RIG_ERROR
 from synthiq_caller.leg import AgentAudio, AgentText, Closed, LegEvent
-from synthiq_caller.line_guard import LineBusy, LineGuard, LineHold
+from synthiq_caller.line_guard import DEFAULT_MAX_CALL_S, LineBusy, LineGuard, LineHold
 from synthiq_caller.mulaw import lin2ulaw, ulaw2lin
 from synthiq_caller.numbers import is_allowed, is_e164
 from synthiq_caller.recording import CallRecorder
@@ -57,6 +59,9 @@ RATE = 8000
 FRAME_MS = 20
 FRAME_BYTES = RATE * FRAME_MS // 1000  # one mu-law byte per sample
 MULAW_SILENCE = 0xFF
+
+
+logger = logging.getLogger(__name__)
 
 
 class CallNotConnected(RuntimeError):
@@ -156,6 +161,10 @@ class TwilioMediaLeg:
         self._call_ended = False
         self._rig_fault = ""
         self._line: LineHold | None = None
+        # Set when the line cannot be shown to be free: a hang-up that failed, or a
+        # create request that may have placed a call we hold no id for.
+        self._line_unsafe = ""
+        self._dial_attempted = False
         self.log = PhoneLog(to_number=config.to_number, from_number=config.from_number)
 
     # ----- Leg protocol -------------------------------------------------
@@ -250,12 +259,22 @@ class TwilioMediaLeg:
     def _release_line(self) -> None:
         if self._line is not None:
             line, self._line = self._line, None
-            line.release()
+            if self._dial_attempted and not self._call_sid and not self._line_unsafe:
+                self._line_unsafe = "create_call returned no call id (it may have been placed)"
+            if self._line_unsafe:
+                logger.warning(
+                    "line %s: no end time recorded (%s); the next call waits out the "
+                    "longest a call can last",
+                    self.config.to_number,
+                    self._line_unsafe,
+                )
+            line.release(ended=not self._line_unsafe)
 
     async def _place_call(self) -> None:
         await self.start_server()
         await self._transcriber.start(self._on_agent_text)
         self.log.dialled_at_unix = time.time()
+        self._dial_attempted = True
         self._call_sid = await self._control.create_call(
             to=self.config.to_number,
             from_=self.config.from_number,
@@ -263,6 +282,11 @@ class TwilioMediaLeg:
             status_callback=self.status_url(),
             record=self.config.record,
             timeout_s=self.config.answer_timeout_s,
+            time_limit_s=math.ceil(
+                self.config.line_guard.max_call_s
+                if self.config.line_guard is not None
+                else DEFAULT_MAX_CALL_S
+            ),
         )
         waiter = asyncio.create_task(self._started.wait())
         try:
@@ -311,8 +335,10 @@ class TwilioMediaLeg:
             self._sender = None
         if self._call_sid and not self._call_ended:
             self._call_ended = True
-            with contextlib.suppress(Exception):
+            try:
                 await self._control.end_call(self._call_sid)
+            except Exception as error:
+                self._line_unsafe = f"the hang-up failed: {type(error).__name__}: {error}"
         if self._socket is not None:
             with contextlib.suppress(Exception):
                 await self._socket.close()
