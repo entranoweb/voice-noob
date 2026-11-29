@@ -458,11 +458,11 @@ class TestToolSelectionOnPhoneCalls:
         session.tool_registry = ToolRegistry(test_session, 1)
         executed: list[str] = []
 
-        async def execute(name: str, _arguments: dict[str, Any]) -> dict[str, Any]:
+        async def execute(_self: Any, name: str, _arguments: dict[str, Any]) -> dict[str, Any]:
             executed.append(name)
             return {"success": True}
 
-        monkeypatch.setattr(session.tool_registry, "execute_tool", execute)
+        monkeypatch.setattr(ToolRegistry, "execute_tool", execute)
 
         refused = await session.handle_tool_call(
             {"name": "cancel_appointment", "arguments": {"appointment_id": 7}}

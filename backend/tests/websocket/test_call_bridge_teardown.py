@@ -88,10 +88,14 @@ class _LiveSession:
     # driver connection is invalidated and the session refuses to be used until
     # it is rolled back. SQLAlchemy raises PendingRollbackError for it.
     invalidate_db_on_cancel: ClassVar[bool] = False
+    # Setup that is slow, or that raises before the carrier's start frame is
+    # handled (the Realtime connect failing).
+    enter_delay_s: ClassVar[float] = 0.0
+    fail_on_enter: ClassVar[bool] = False
     call_context: Any = None
 
     def __init__(self, **kwargs: Any) -> None:
-        self.db = kwargs.get("db")
+        self.db_scope = kwargs.get("db_scope")
         self.connection = _LiveConnection()
         self.closed = asyncio.Event()
         self.closed_at: float | None = None
@@ -106,6 +110,11 @@ class _LiveSession:
         self.call_context = call_context
 
     async def __aenter__(self) -> Self:
+        if type(self).enter_delay_s:
+            await asyncio.sleep(type(self).enter_delay_s)
+        if type(self).fail_on_enter:
+            message = "realtime connect failed"
+            raise RuntimeError(message)
         return self
 
     async def __aexit__(self, *_: object) -> None:
@@ -125,9 +134,12 @@ class _LiveSession:
             await asyncio.sleep(type(self).tool_seconds)
         except asyncio.CancelledError:
             self.tool_cancelled = True
-            if type(self).invalidate_db_on_cancel and self.db is not None:
-                connection = await self.db.connection()
-                await connection.invalidate()
+            if type(self).invalidate_db_on_cancel and self.db_scope is not None:
+                # A tool cancelled mid-query invalidates the connection its own
+                # session was using; the teardown writes must not depend on it.
+                async with self.db_scope() as db:
+                    connection = await db.connection()
+                    await connection.invalidate()
             raise
         self.tool_finished = True
         return {"success": True}
@@ -227,6 +239,8 @@ async def open_call(
     _LiveSession.instances = []
     _LiveSession.tool_seconds = 0.0
     _LiveSession.invalidate_db_on_cancel = False
+    _LiveSession.enter_delay_s = 0.0
+    _LiveSession.fail_on_enter = False
 
     if carrier == "twilio":
         # The Twilio fixture agent stores no transcript; this one is asked to.
@@ -990,7 +1004,7 @@ class TestCallEndBookkeeping:
         await _no_bridge_tasks_left()
 
     @pytest.mark.asyncio
-    async def test_a_failed_rollback_before_persisting_is_logged_and_the_call_still_saved(
+    async def test_a_failing_rollback_does_not_stop_the_call_being_saved(
         self, open_call: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def _boom(self: AsyncSession) -> None:
@@ -1004,8 +1018,9 @@ class TestCallEndBookkeeping:
                 await call.stop()
                 await _closed_within(_session(), HANG_UP_BUDGET_S)
 
-        warned = [e for e in logs if e.get("event") == "pre_persist_rollback_failed"]
-        assert [e["log_level"] for e in warned] == ["warning"]
+        # Every write now runs on a session of its own and none is rolled back
+        # first, so nothing in teardown depends on a rollback succeeding.
+        assert [e for e in logs if e.get("event") == "call_persistence_failed"] == []
         assert (await open_call.record()).transcript == "User: hello"
 
     @pytest.mark.asyncio

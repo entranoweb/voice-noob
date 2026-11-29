@@ -9,6 +9,7 @@ This module provides:
 """
 
 import asyncio
+import contextlib
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -27,7 +28,7 @@ from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.config import settings
 from app.core.limiter import limiter
-from app.core.log_redaction import redact_phone
+from app.core.log_redaction import log_exception, redact_phone
 from app.core.ownership import parse_uuid
 from app.core.public_url import public_base_url, public_ws_base_url
 from app.core.stream_token import mint_stream_token
@@ -1185,15 +1186,25 @@ async def finish_call_from_stream(
     if not await _finish_call(db, call_record, status, duration_seconds):
         return False
     await db.commit()
-    await update_campaign_contact_from_call(
-        call_record=call_record,
-        call_status=call_record.status,
-        duration_seconds=call_record.duration_seconds or 0,
-        db=db,
-    )
-    await db.commit()
-    if call_record.status == CallStatus.COMPLETED.value:
-        task = asyncio.create_task(trigger_qa_evaluation(call_record.id), name="call_qa")
+    call_id = call_record.id
+    completed = call_record.status == CallStatus.COMPLETED.value
+    # The row is already terminal, so nothing will run this again: a campaign
+    # update that raises must not take the QA evaluation down with it, and must
+    # not vanish. It is logged with the call's id and QA still runs.
+    try:
+        await update_campaign_contact_from_call(
+            call_record=call_record,
+            call_status=call_record.status,
+            duration_seconds=call_record.duration_seconds or 0,
+            db=db,
+        )
+        await db.commit()
+    except Exception:
+        log_exception(logger, "campaign_update_after_stream_end_failed", None, call_id=str(call_id))
+        with contextlib.suppress(Exception):
+            await db.rollback()
+    if completed:
+        task = asyncio.create_task(trigger_qa_evaluation(call_id), name="call_qa")
         _qa_tasks.add(task)
         task.add_done_callback(_qa_tasks.discard)
     return True

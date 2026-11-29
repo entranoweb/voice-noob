@@ -33,7 +33,7 @@ from app.api import telephony_ws
 from app.core.config import settings
 from app.core.stream_token import STREAM_TOKEN_REJECTED, mint_stream_token
 from app.db.redis import get_redis
-from app.db.session import get_db
+from app.db.session import get_db, get_db_scope
 from app.main import app
 from app.models.agent import Agent
 from app.models.user import User
@@ -164,6 +164,7 @@ async def twilio_env(test_engine: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         return redis
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_db_scope] = lambda: session_maker
     app.dependency_overrides[get_redis] = override_get_redis
     try:
         yield {"agent": agent, "registered": registered}
