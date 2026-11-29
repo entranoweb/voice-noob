@@ -36,7 +36,7 @@ import httpx
 
 from synthiq_caller import completeness
 from synthiq_caller.jsonio import write_json
-from synthiq_caller.report import failing_step, summarise
+from synthiq_caller.report import Summary, failing_step, summarise
 
 BUNDLE_FORMAT = "synthiq-caller-bundle"
 BUNDLE_VERSION = 1
@@ -48,6 +48,13 @@ DEFAULT_TOKEN_ENV = "SYNTHIQ_API_TOKEN"  # noqa: S105 - the name of a variable, 
 
 class UploadError(Exception):
     """The upload could not be made or was refused; the message is fit to print."""
+
+
+def _summary_json(summary: Summary) -> dict[str, Any]:
+    """The summary as plain JSON: its per-version tallies are keyed by tuples, so list them."""
+    data = asdict(summary)
+    data["versions"] = [summary.versions[k].to_json() for k in sorted(summary.versions)]
+    return data
 
 
 def rig_version() -> str:
@@ -169,7 +176,7 @@ def build_bundle(
         # This package's own reading of the directory, sent beside the raw files
         # so the server can show it without knowing how it was worked out.
         "summary": {
-            **asdict(summary),
+            **_summary_json(summary),
             # The three counts, whatever the server makes of the rest: not-reached calls are in
             # "runs" and in neither "graded" nor "passed".
             "reached": summary.reached,

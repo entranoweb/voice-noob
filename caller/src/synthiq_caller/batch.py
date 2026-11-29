@@ -76,6 +76,7 @@ from synthiq_caller.scenario import (
     load_scenario,
 )
 from synthiq_caller.traces.base import Trace, TraceReader
+from synthiq_caller.traces.meta import for_run as provider_meta_for_run
 from synthiq_caller.turns import TurnSettings
 
 # What each --allow-mutating choice lets through.
@@ -601,6 +602,13 @@ async def run_batch(
             except Exception as error:  # noqa: BLE001 - recorded; the grader falls back
                 read_back_error = str(error) or repr(error)
         record.leg = leg_name or kind
+        # Read from the trace the adapter already fetched; never from a label or another call.
+        record.provider_meta = provider_meta_for_run(
+            trace,
+            trace_error=trace_error,
+            had_reader=reader is not None,
+            fake_leg=(leg_name or kind) == "fake",
+        )
         graded = grade(scenario, record, trace, held)
         writes = watch_writes(scenario, trace, write_tools)
         # The cleanup hook for a stray write runs only where the batch may mutate at all.
@@ -886,6 +894,12 @@ async def reread_missing_traces(out: Path, reader: TraceReader, *, every: bool =
             continue  # keep what is there
         payload["trace"] = trace.to_json() if trace else None
         payload["trace_error"] = error
+        if trace is not None or not isinstance(payload["record"].get("provider_meta"), dict):
+            # A fetched trace states the version afresh; a failed fetch never overwrites
+            # what an earlier read recorded.
+            payload["record"]["provider_meta"] = provider_meta_for_run(
+                trace, trace_error=error, had_reader=True
+            )
         write_run(path, payload)
         fetched += trace is not None
     return fetched

@@ -15,7 +15,7 @@ when it ends:
        "clips": {"banks": [{"directory": "clips", "manifest_sha256": "...",
                             "overrides_sha256": "...", "clips": 938}],
                  "played": 14, "played_sha256": "...", "unavailable": []},
-       "target": {"label": "", "version": "", "agent": "", "leg": "", "trace": "",
+       "target": {"label": "", "version_label": "", "agent": "", "leg": "", "trace": "",
                   "profile": {"file": "", "name": "", "sha256": ""}},
        "rehearsal": false, "seed": null, "order": "file name order, not shuffled"},
       {"kind": "regrade", "id": "g001", "at": "...", "rig": {...},
@@ -31,8 +31,10 @@ hashes, not to the ones they were placed under.
 Text files are hashed with their line endings normalised, so the same scenario
 checked out on Windows and on Linux has one hash. Audio is hashed as it is.
 
-Nothing here reads the network. A target's version is what the operator stated
-(``--target-version``); the rig does not ask the platform for one.
+Nothing here reads the network. A target's ``version_label`` is what the operator typed
+(``--target-version``). It is a label for the batch, not a finding: the version each call
+reached is on the run itself (``record.provider_meta``, from the call's own trace), and
+reports say so when the two disagree. Manifests written before this kept it as ``version``.
 """
 
 from __future__ import annotations
@@ -170,8 +172,9 @@ def target_identity(
         profile = {"file": path.name, "name": name, "sha256": file_hash(path)}
     return {
         "label": label,
-        # Stated by whoever ran the batch; the rig asks no platform for it.
-        "version": version,
+        # The operator's own label (--target-version). It is never the version a call
+        # reached: that is read from each call's own trace (``record.provider_meta``).
+        "version_label": version,
         "agent": agent,
         "leg": leg,
         "trace": trace,

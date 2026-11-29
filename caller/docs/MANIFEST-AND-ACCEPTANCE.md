@@ -11,7 +11,7 @@ Every `batch` and `run` writes an entry into `manifest.json` in its run director
 | Rig | Package version, the commit it ran from, and whether the rig's source had changes no commit holds |
 | Scenarios | The SHA-256 of every scenario and chain file the batch was given, and one hash for the set |
 | Clips | For each clip bank directory: the hash of its `manifest.csv`, the hash of its `overrides.json`, and how many clips it holds. One hash over the audio of every clip the scenarios name |
-| Target | The label and version you state (`--target-label`, `--target-version`), the agent id, the leg, the trace source, and the target profile's file name and hash |
+| Target | The label you state (`--target-label`, and `--target-version`, stored as `version_label`: a label only, never the observed version), the agent id, the leg, the trace source, and the target profile's file name and hash |
 | Run | Start and end times, the command line, repeats, the mutation level allowed, whether it was a rehearsal |
 | Order | Scenarios run in file name order. Nothing is shuffled, so the seed is `null` |
 
@@ -78,3 +78,59 @@ Exit code 0 means the claim is met, 1 that it is not or that there are too few c
 Every percentage has its counts beside it. A percentage is never printed on the other side of the claim from the true value: 94.96% against a claim of 95% is printed as 94.96%, not 95.0%.
 
 The page depends only on the run directories and the options given, apart from the line saying when it was generated. It names directories by their last part only, never by full path.
+
+## Agent version per call
+
+Each run record carries a `provider_meta` block, read from the same trace JSON the
+adapter already fetched (no extra request, and never from `--target-version`, a
+previous call, or a later GET of the agent):
+
+| Key | Meaning |
+| --- | --- |
+| `provider` | `elevenlabs`, `retell` or `vapi` |
+| `agent_id` | The agent (Vapi: assistant or squad id) the call states |
+| `agent_version` | The version as a string, or `null` when unknown (Retell version `0` is a version) |
+| `branch_id` | ElevenLabs branch, else `null` |
+| `version_source` | Where the version came from, e.g. `elevenlabs:version_id`, `retell:agent_version`, `vapi:assistantVersion`; `null` when unknown |
+| `version_unknown_reason` | Why the version is unknown (null when known) |
+| `versions_seen` | Only when an ElevenLabs conversation's turns disagree with each other or with the top level: all values seen. The version is then unknown, not picked |
+
+Sources: ElevenLabs top-level `version_id` and `branch_id`, falling back to
+`transcript[].agent_metadata`. Retell `agent_version` and `agent_id`. Vapi
+`assistantId` plus `assistantVersion`, or `squadId` plus `squadVersion`; a null
+Vapi version means "follows the latest", which is recorded as unknown, never as a
+version. The fake leg has no provider record, so it is unknown with the reason
+"fake leg". A call with no trace is unknown, with the reason why. A place for cost
+fields is left in `traces/meta.py` for a later change; none exist yet.
+
+Results are grouped by (provider, agent_id, version, branch); unknown is its own group.
+`report` and `scorecard` show every group and warn when a batch spans more than one.
+`gate` and `acceptance` exit 2 with an `ERROR:` line naming the versions rather than
+pool them; `--allow-mixed-versions` judges each version alone (met only if every
+version is met). Runs stored before this block existed read as one unknown group and
+are not refused. `compare` shows both sides' versions and flags a mixed batch.
+The operator's `--target-version` is shown as a label, and the report says when it
+disagrees with the observed version.
+
+### Details settled in review
+
+- Versions are strings. `3`, `3.0` and `"3"` are one version; `2.5` stays `"2.5"`. A string is an
+  opaque id and is only stripped of surrounding space: `"03"` is a different version from `"3"`.
+- A Vapi call that names both an assistant and a squad is read from whichever has a version
+  (the assistant first); an assistant with a null version beside a squad with one reads the
+  squad (`vapi:squadVersion`).
+- Unknown is one group however it came about. Its label lists every distinct cause with the
+  number of calls that gave it (at most eight, then "other reasons"), and the scorecard JSON
+  carries them as `unknown_reasons`. It is not split by cause, because splitting would make
+  a batch of fake-leg and no-trace calls look like two versions and be refused.
+- `gate` and `acceptance` print `NOTE: agent version not observed for any call: results cannot
+  be tied to a version` when graded calls exist and none has a known version; the acceptance
+  page carries the same statement. The exit code is unchanged.
+- Each version group carries the same counts as the batch: `calls`, `reached`, `not_reached`,
+  `graded`, `passed`, `failed`, `not_graded`. A call that was not reached (never connected, or
+  the agent never spoke) is in no graded count, so it never makes a batch "mixed": only groups
+  with a passed or failed call are counted when `gate` and `acceptance` decide to refuse.
+- `gate` and `acceptance` count a group when it has a graded call (passed or failed) or an
+  unscripted one: an unscripted call is not in `graded` but counts against the pass rate, so a
+  version-1 unscripted call beside version-2 passes is a mixed batch. Not-reached calls never
+  count.

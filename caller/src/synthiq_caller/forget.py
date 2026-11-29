@@ -643,6 +643,13 @@ _KEEP_KEYS = frozenset(
         "role",
         "leg",
         "mutates",
+        # Which agent and version a call reached (``traces/meta.py``): ids, not speech.
+        "provider",
+        "agent_id",
+        "agent_version",
+        "branch_id",
+        "version_source",
+        "versions_seen",
     }
 )
 # The parts of a stored result that can hold what someone said, heard or typed.

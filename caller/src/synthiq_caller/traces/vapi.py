@@ -48,6 +48,7 @@ from synthiq_caller.traces.common import (
     inferred_ok,
     missing_result,
 )
+from synthiq_caller.traces.meta import from_vapi
 
 API = "https://api.vapi.ai"
 
@@ -92,6 +93,7 @@ def parse_call(payload: dict[str, Any], call_ref: str = "") -> Trace:
         termination=str(source.get("endedReason") or ""),
         # An ended call, or an end-of-call report, will have nothing added to it.
         final=source.get("status") == "ended" or bool(source.get("endedReason")),
+        provider_meta=from_vapi(payload),
     )
     # tool call id -> where the call sits in trace.tool_calls, until its result arrives.
     waiting: dict[str, int] = {}

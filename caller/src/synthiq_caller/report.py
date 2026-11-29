@@ -12,6 +12,8 @@ from synthiq_caller.mutation_watch import describe as describe_writes
 from synthiq_caller.mutation_watch import tally as tally_writes
 from synthiq_caller.stats import describe, gate, wilson_interval
 from synthiq_caller.timing import TimingTally, describe_timing, measure
+from synthiq_caller.versions import Key, VersionTally, add_to, key_of
+from synthiq_caller.versions import lines as version_lines
 
 
 @dataclass
@@ -123,6 +125,8 @@ class Summary:
     timing: TimingTally = field(default_factory=TimingTally)
     # Undeclared-write watch over read-only scenarios (``mutation_watch.tally``).
     writes: dict[str, int] = field(default_factory=dict)
+    # Calls by the agent version each one reached (``versions.py``); unknown is a group.
+    versions: dict[Key, VersionTally] = field(default_factory=dict)
 
     @property
     def reached(self) -> int:
@@ -228,13 +232,21 @@ def fail_under_exit(
     )
 
 
-def summarise(directory: str | Path) -> Summary:
+def summarise(directory: str | Path, only: Key | None = None) -> Summary:
+    """The runs of a directory; with ``only``, just those that reached that version group.
+
+    A group's own summary leaves out chains and the not-run list, which belong to
+    the batch and not to one version.
+    """
     root = Path(directory)
     summary = Summary()
     stored: list[dict[str, Any]] = []
     for path in sorted(root.glob("run-*.json")):
         payload = read_run(path)
+        if only is not None and key_of(payload) != only:
+            continue
         stored.append(payload)
+        add_to(summary.versions, payload)
         graded = payload["grade"]
         outcome = graded["outcome"]
         summary.runs += 1
@@ -345,7 +357,7 @@ def summarise(directory: str | Path) -> Summary:
         if payload.get("clips_removed"):
             summary.removed_clip_calls += 1
     summary.writes = tally_writes(stored)
-    for path in sorted(root.glob("chain-*.json")):
+    for path in sorted(root.glob("chain-*.json")) if only is None else []:
         chain = read_object(path)
         chain_tally = summary.chains.setdefault(chain["chain"], [0, 0, 0])
         if chain["outcome"] == "passed":
@@ -358,7 +370,7 @@ def summarise(directory: str | Path) -> Summary:
         else:
             chain_tally[2] += 1
     batch = root / "batch.json"
-    if batch.exists():
+    if batch.exists() and only is None:
         summary.blocked = list(read_object(batch).get("blocked", []))
     return summary
 
@@ -558,7 +570,7 @@ def gate_reading(
     )
 
 
-def render(summary: Summary) -> str:
+def render(summary: Summary, labels: list[str] | None = None) -> str:
     graded = summary.passed + summary.failed
     lines = []
     if summary.rehearsals:
@@ -626,6 +638,7 @@ def render(summary: Summary) -> str:
             "by line: " + ", ".join(f"{name} {n}" for name, n in sorted(summary.legs.items()))
         )
 
+    lines += version_lines(summary.versions, labels)
     lines.append("")
     lines += describe_timing(summary.timing.to_json())
     lines += describe_writes(summary.writes)

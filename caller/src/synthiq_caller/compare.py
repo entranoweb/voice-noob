@@ -21,6 +21,7 @@ from synthiq_caller.completeness import Completeness, read_object
 from synthiq_caller.jsonio import write_json
 from synthiq_caller.report import Summary
 from synthiq_caller.stats import wilson_interval
+from synthiq_caller.versions import VersionTally
 
 # 2: what counts as graded changed (unanswered, early-ended and time-limit
 # calls are now failures; void and ungradeable calls are left out). A baseline
@@ -45,6 +46,9 @@ class Baseline:
     # numbers above, so this is the only place a baseline says how much of its batch that was.
     # None: a baseline made before the class existed did not record it (it is not zero).
     not_reached: int | None = None
+    # The agent versions the calls reached (``versions.py``), one entry per group; empty
+    # for a baseline made before they were kept.
+    agent_versions: list[dict[str, Any]] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +58,7 @@ def make_baseline(
     summary: Summary, source: str = "", completeness: str = "", held_back: int = 0
 ) -> Baseline:
     return Baseline(
+        agent_versions=[summary.versions[k].to_json() for k in sorted(summary.versions)],
         completeness=completeness,
         held_back={"allowed": True, "count": held_back} if held_back else {},
         created=datetime.now(UTC).isoformat(timespec="seconds"),
@@ -85,6 +90,7 @@ def load_baseline(path: str | Path) -> Baseline:
         completeness=str(data.get("completeness", "")),
         held_back=dict(data.get("held_back") or {}),
         not_reached=_count_or_none(data.get("not_reached")),
+        agent_versions=[v for v in data.get("agent_versions") or [] if isinstance(v, dict)],
         scenarios={str(k): [int(v[0]), int(v[1])] for k, v in data.get("scenarios", {}).items()},
         chains={str(k): [int(v[0]), int(v[1])] for k, v in data.get("chains", {}).items()},
     )
@@ -149,6 +155,41 @@ def compare(baseline: Baseline, summary: Summary) -> list[Change]:
     )
 
 
+def _group_names(groups: list[dict[str, Any]]) -> set[str]:
+    return {str(g.get("label") or "") for g in groups}
+
+
+def version_lines(baseline: Baseline, now: dict[Any, VersionTally]) -> list[str]:
+    """The agent versions behind each side of a comparison, and what that does to it."""
+    here = [now[k].to_json() for k in sorted(now)]
+    out = ["agent version of the calls compared"]
+    out.append(
+        "  baseline: "
+        + (
+            "; ".join(str(g["label"]) for g in baseline.agent_versions)
+            if baseline.agent_versions
+            else "not recorded (made before versions were read from the trace)"
+        )
+    )
+    out.append("  now:      " + ("; ".join(str(g["label"]) for g in here) or "no calls"))
+    if len(baseline.agent_versions) > 1 or len(here) > 1:
+        out.append(
+            "  WARNING: a side of this comparison reached more than one agent version "
+            "(unknown counts as one): its rate pools calls that are not one test."
+        )
+    known_then = {g["label"] for g in baseline.agent_versions if g.get("agent_version")}
+    known_now = {g["label"] for g in here if g.get("agent_version")}
+    if known_then and known_now and known_then == known_now:
+        out.append("  Both sides reached the same agent version: a change here is not the agent's.")
+    elif known_then and known_now:
+        out.append("  The two sides reached different agent versions.")
+    else:
+        out.append(
+            "  At least one side has no observed version: this does not show which agent changed."
+        )
+    return out
+
+
 def _rate(counts: tuple[int, int] | None) -> str:
     if counts is None:
         return "-"
@@ -206,7 +247,12 @@ def render_comparison(
 
 
 def comparison_failures(
-    changes: list[Change], fail_on: str, completeness: Completeness | None = None
+    changes: list[Change],
+    fail_on: str,
+    completeness: Completeness | None = None,
+    batch_versions: dict[Any, VersionTally] | None = None,
+    baseline_versions: list[dict[str, Any]] | None = None,
+    allow_mixed_versions: bool = False,
 ) -> list[str]:
     """Why a comparison should fail a pipeline, one line each; empty when it should not.
 
@@ -219,7 +265,28 @@ def comparison_failures(
     """
     if fail_on == "never":
         return []
+    batch_versions = batch_versions or {}
+    baseline_versions = baseline_versions or []
     reasons: list[str] = []
+    if not allow_mixed_versions:
+        if len(batch_versions) > 1:
+            reasons.append(
+                f"the batch reached {len(batch_versions)} agent version groups, so it is not "
+                "one test to compare"
+            )
+        if len(baseline_versions) > 1:
+            reasons.append(
+                f"the baseline was made from {len(baseline_versions)} agent version groups, so "
+                "it is not one test to compare against"
+            )
+        known_now = any(v.known for v in batch_versions.values())
+        known_then = any(g.get("agent_version") for g in baseline_versions)
+        if known_now and not known_then:
+            reasons.append(
+                "this batch reached a known agent version but the baseline has none observed "
+                "(made before versions were read, or from calls with no provider trace), so "
+                "the two cannot be tied to one agent"
+            )
     if completeness is not None and completeness.bad:
         reasons.append(f"the batch is {completeness.status.upper()}, so it is not comparable")
     scenarios = [c for c in changes if c.kind == "scenario" and c.before is not None]

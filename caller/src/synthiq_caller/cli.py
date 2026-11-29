@@ -62,6 +62,9 @@ from synthiq_caller.compare import (
     render_comparison,
     save_baseline,
 )
+from synthiq_caller.compare import (
+    version_lines as compare_version_lines,
+)
 from synthiq_caller.director import RunRecord
 from synthiq_caller.jsonio import utf8_console
 from synthiq_caller.leg import Leg
@@ -81,6 +84,14 @@ from synthiq_caller.validation import (
     ungradeable_problems,
     validate_bank,
     validate_directory,
+)
+from synthiq_caller.versions import (
+    NOT_OBSERVED,
+    MixedVersions,
+    graded_groups,
+    none_observed,
+    operator_labels,
+    refuse_mixed,
 )
 
 
@@ -188,7 +199,7 @@ def report(directory: str, *, details: bool = True, fail_under: float | None = N
             _print_grade(index, completeness.read_run(path))
         print()
     summary = summarise(directory)
-    print(render(summary))
+    print(render(summary, operator_labels(directory)))
     print()
     for line in shape.lines():
         print(line)
@@ -328,13 +339,15 @@ def _gate(
     allow_mixed: bool = False,
     require_complete: bool = False,
     allow_held_back: bool = False,
+    allow_mixed_versions: bool = False,
 ) -> int:
     """Judge a batch against a claimed pass rate. Exit 0 only when it is demonstrated.
 
     The rule is ``report.gate_reading``; this prints it. Exit 1 when it is not
     demonstrated, which includes a directory that is not what was planned (a call
     that never ran, a run file removed or edited) and runs made against different
-    versions of one scenario. Exit 2 when a file cannot be read.
+    versions of one scenario. Exit 2 when a file cannot be read, and when the graded calls
+    reached more than one agent version (``--allow-mixed-versions`` judges each version alone).
     """
     require_runs(directory)
     root = Path(directory)
@@ -345,11 +358,60 @@ def _gate(
     except manifest.MixedScenarios as error:
         print(f"NOT met: {error}")
         return 1
+    try:
+        mixed_versions = refuse_mixed(summary.versions, allow=allow_mixed_versions)
+    except MixedVersions as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+    for line in shape.lines():
+        print(line)
+    if none_observed(summary.versions):
+        print(f"NOTE: {NOT_OBSERVED}.")
+    # One reading over the whole directory; when it spans versions and that was allowed,
+    # one reading per version, and the claim is met only if every version meets it.
+    parts = (
+        [
+            (f"agent version {g.label()}", summarise(directory, g_key))
+            for g_key, g in _keyed(summary)
+        ]
+        if mixed_versions
+        else [("", summary)]
+    )
+    if mixed_versions:
+        print(
+            f"--allow-mixed-versions: the graded calls reached {len(parts)} agent versions; "
+            "each is judged on its own below, and the claim is met only if every one meets it."
+        )
+    met_all = True
+    for title, part in parts:
+        if title:
+            print(f"\n== {title}")
+        met_all &= _print_gate(
+            part, shape, root, rate, confidence, max_unjudged, require_complete, allow_held_back
+        )
+    return 0 if met_all else 1
+
+
+def _keyed(summary: Any) -> list[tuple[Any, Any]]:
+    """(group key, tally) of every group that has a graded call."""
+    graded = {id(g) for g in graded_groups(summary.versions)}
+    return [(k, g) for k, g in sorted(summary.versions.items()) if id(g) in graded]
+
+
+def _print_gate(
+    summary: Any,
+    shape: Any,
+    root: Path,
+    rate: float,
+    confidence: float,
+    max_unjudged: float,
+    require_complete: bool,
+    allow_held_back: bool,
+) -> bool:
+    """Print one gate reading; whether it was met."""
     read = gate_reading(summary, rate, confidence, max_unjudged, shape, allow_held_back)
     if require_complete and shape.unknown:
         read.refused.append(f"completeness could not be shown: {shape.reason}")
-    for line in shape.lines():
-        print(line)
     print(f"by call:     {read.by_call}")
     print(f"by scenario: {read.by_scenario}")
     print(
@@ -388,8 +450,8 @@ def _gate(
         print(f"warning: {warning}")
     if read.refused:
         print("NOT met: " + "; ".join(read.refused) + ".")
-        return 1
-    return 0 if read.met else 1
+        return False
+    return read.met
 
 
 def _clip_warnings(roots: list[Path]) -> list[str]:
@@ -433,6 +495,7 @@ def _acceptance(args: argparse.Namespace) -> int:
             confidence=args.confidence,
             max_unjudged=args.max_unjudged,
             allow_mixed=args.allow_mixed_scenarios,
+            allow_mixed_versions=args.allow_mixed_versions,
             allow_no_manifest=args.allow_no_manifest,
             require_complete=args.require_complete,
             allow_held_back=args.allow_held_back,
@@ -440,9 +503,13 @@ def _acceptance(args: argparse.Namespace) -> int:
         )
     except acceptance.Refused as error:
         print(f"acceptance report refused: {error}")
+        print(f"ERROR: acceptance report refused: {error}", file=sys.stderr)
         return 2
     out = acceptance.write(found, args.out)
     print(f"{found['verdict']}: {found['verdict_reason']}.  ->  {out}")
+    seen = found.get("agent_versions", [])
+    if any(g.get("graded") for g in seen) and not any(g.get("agent_version") for g in seen):
+        print(f"NOTE: {NOT_OBSERVED}.")
     return 0 if found["verdict"] == acceptance.MET else 1
 
 
@@ -451,8 +518,9 @@ TARGET_LABEL_HELP = (
     "keep it neutral"
 )
 TARGET_VERSION_HELP = (
-    "the version or configuration of the system under test, as you state it; the rig does "
-    "not ask the platform, and reports say the version is as stated"
+    "a label for the system under test, typed by you. It is only a label: the agent version "
+    "of each call is read from that call's own provider trace, never from this, and a "
+    "report says so when the two disagree"
 )
 
 
@@ -1171,6 +1239,12 @@ def _main(argv: list[str] | None = None) -> int:
         default="never",
         help="exit 1 on a regression: only one beyond noise, or any drop at all",
     )
+    cmp_.add_argument(
+        "--allow-mixed-versions",
+        action="store_true",
+        help="under --fail-on, do not fail a batch or baseline that spans more than one "
+        "agent version, or a known version against a baseline with none",
+    )
 
     gat = sub.add_parser("gate", help="say whether a batch demonstrates a pass rate")
     gat.add_argument("directory")
@@ -1179,6 +1253,13 @@ def _main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="also fail when completeness is unknown (runs made before plans were recorded). "
         "Without it they are judged on what is there and the line says completeness is unknown",
+    )
+    gat.add_argument(
+        "--allow-mixed-versions",
+        action="store_true",
+        help="judge calls that reached more than one agent version anyway, each version "
+        "on its own: a pass rate over calls to different versions is never given. "
+        "Without it the command stops with exit 2",
     )
     gat.add_argument(
         "--allow-mixed-scenarios",
@@ -1222,6 +1303,13 @@ def _main(argv: list[str] | None = None) -> int:
         type=_share,
         default=0.1,
         help="as for gate: the share of attempted calls that may go unjudged",
+    )
+    acc.add_argument(
+        "--allow-mixed-versions",
+        action="store_true",
+        help="report on calls that reached more than one agent version, each version judged "
+        "on its own; the page lists them and says they are not one test. Without it no "
+        "report is made (exit 2)",
     )
     acc.add_argument(
         "--allow-mixed-scenarios",
@@ -1492,10 +1580,19 @@ def _main(argv: list[str] | None = None) -> int:
                 + ": it may be made from part of a run"
             )
         print(render_comparison(baseline, changes, now))
+        for line in compare_version_lines(baseline, now.versions):
+            print(line)
         print()
         for line in shape.lines():
             print(line)
-        reasons = comparison_failures(changes, args.fail_on, shape)
+        reasons = comparison_failures(
+            changes,
+            args.fail_on,
+            shape,
+            now.versions,
+            baseline_versions=baseline.agent_versions,
+            allow_mixed_versions=args.allow_mixed_versions,
+        )
         for reason in reasons:
             print(f"FAIL ({args.fail_on}): {reason}")
         return 1 if reasons else 0
@@ -1512,6 +1609,7 @@ def _main(argv: list[str] | None = None) -> int:
             allow_mixed=args.allow_mixed_scenarios,
             require_complete=args.require_complete,
             allow_held_back=args.allow_held_back,
+            allow_mixed_versions=args.allow_mixed_versions,
         )
 
     # One scenario goes through the same guards as a batch of them.

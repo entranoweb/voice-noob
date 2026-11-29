@@ -43,6 +43,14 @@ from synthiq_caller.scenario import UNGRADEABLE
 from synthiq_caller.scorecard import _STYLE, _e, _span, _table
 from synthiq_caller.stats import calls_needed, wilson_interval
 from synthiq_caller.validation import ungradeable_why
+from synthiq_caller.versions import (
+    NOT_OBSERVED,
+    MixedVersions,
+    graded_groups,
+    label_lines,
+    operator_labels,
+    refuse_mixed,
+)
 
 MET = "The claim is met"
 NOT_ENOUGH = "Not enough calls to support the claim"
@@ -235,17 +243,28 @@ def _not_shown(report: dict[str, Any]) -> list[str]:
             "agent is consistent, and they are not independent callers; the verdict counts "
             "each scenario once for that reason."
         )
-    stated = [t for t in made["targets"] if t.get("version")]
-    if not made["targets"] or len(stated) < len(made["targets"]):
+    groups = report.get("agent_versions", [])
+    unknown_calls = sum(g["calls"] for g in groups if not g.get("agent_version"))
+    known = [g for g in groups if g.get("agent_version")]
+    if not known:
         limits.append(
-            "The version of the agent under test was not recorded for every batch. A result "
-            "holds only for the agent as it was when the calls were placed."
+            f"Note: {NOT_OBSERVED}. "
+            "No call's own provider record states an agent version, so nothing here shows which "
+            "version of the agent was tested. A result holds only for the agent as it was when "
+            "the calls were placed."
         )
-    else:
+    elif unknown_calls:
         limits.append(
-            "The agent's version is as stated by whoever ran the batch. The rig did not ask "
-            "the platform for it."
+            f"{unknown_calls} call(s) have no observed agent version (their trace was not read, "
+            "or does not state one); they are shown as their own group, not assigned a version."
         )
+    if len(groups) > 1:
+        limits.append(
+            f"The calls reached {len(groups)} different agent version groups (unknown counts as "
+            "one). They are not one test, and no pass rate here pools them."
+        )
+    for note in report.get("operator_label_notes", []):
+        limits.append(note + (" " if not note.endswith(".") else ""))
     fields = report["fields"]
     stored = sum(f["answered"] - f["not_stored"] for f in fields)
     fetched = sum(f["read_back"] for f in fields)
@@ -355,6 +374,7 @@ def build(
     confidence: float = 0.95,
     max_unjudged: float = 0.1,
     allow_mixed: bool = False,
+    allow_mixed_versions: bool = False,
     allow_no_manifest: bool = False,
     require_complete: bool = False,
     allow_held_back: bool = False,
@@ -389,6 +409,13 @@ def build(
     try:
         mixed = manifest.refuse_mixed(roots, allow=allow_mixed)
     except manifest.MixedScenarios as error:
+        raise Refused(str(error)) from error
+
+    try:
+        version_mixed = refuse_mixed(
+            summary.versions, allow=allow_mixed_versions, what="acceptance report"
+        )
+    except MixedVersions as error:
         raise Refused(str(error)) from error
 
     card = scorecard.build(roots)
@@ -432,6 +459,39 @@ def build(
             f"{pct(claim)}"
         )
 
+    per_version: list[dict[str, Any]] = []
+    if version_mixed:
+        # Never one verdict over calls to different versions: each is judged alone, and the
+        # claim is met only if every one of them meets it.
+        for key, group in sorted(summary.versions.items()):
+            if group not in graded_groups(summary.versions):
+                continue
+            part = scorecard.merged([summarise(root, key) for root in roots])
+            reading = gate_reading(part, claim, confidence, max_unjudged, whole, allow_held_back)
+            per_version.append(
+                {
+                    **group.to_json(),
+                    "met": reading.met,
+                    "by_scenario": reading.by_scenario,
+                    "scenarios": reading.scenarios,
+                    "every": reading.every,
+                    "refused": list(reading.refused),
+                }
+            )
+        unmet = [v["label"] for v in per_version if not v["met"]]
+        verdict = NOT_MET if unmet else MET
+        why = (
+            "the calls reached "
+            f"{len(per_version)} agent versions and each was judged alone "
+            "(--allow-mixed-versions); "
+            + (
+                "not met for: " + "; ".join(unmet)
+                if unmet
+                else "every version meets the claim on its own"
+            )
+        )
+    labels = sorted({x for root in roots for x in operator_labels(root)})
+
     report: dict[str, Any] = {
         "title": title or "Acceptance report",
         "generated": generated or datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
@@ -472,6 +532,13 @@ def build(
         "unscripted_words": summary.unscripted_words(),
         "held_back": {"planned_calls_not_run": read.held_back, "allowed": allow_held_back},
         "made_with": _provenance(roots, allow_no_manifest, mixed),
+        # The agent version each group of calls reached, from the provider's own record of
+        # each call; unknown is its own group. Kept apart from the operator's typed label.
+        "agent_versions": [summary.versions[k].to_json() for k in sorted(summary.versions)],
+        "agent_versions_mixed": len(summary.versions) > 1,
+        "per_version_verdicts": per_version,
+        "operator_version_labels": labels,
+        "operator_label_notes": [x.strip() for x in label_lines(labels, summary.versions)],
         "clips": _clips(roots),
         "counts": {
             "attempted": read.attempted,
@@ -562,8 +629,9 @@ def _made_with(report: dict[str, Any]) -> list[str]:
         rows.append(
             [
                 "Target",
-                f"{_e(target.get('label') or NOT_RECORDED)}; version "
-                f"{_e(target.get('version') or NOT_RECORDED)} (as stated by the operator); "
+                f"{_e(target.get('label') or NOT_RECORDED)}; version label "
+                f"{_e(target.get('version_label') or target.get('version') or NOT_RECORDED)} "
+                "(typed by the operator, not read from the platform); "
                 f"agent <code>{_e(target.get('agent') or NOT_RECORDED)}</code>; "
                 f"reached by {_e(target.get('leg') or NOT_RECORDED)}; "
                 f"trace from {_e(target.get('trace') or 'none')}; profile "
@@ -636,6 +704,51 @@ def _made_with(report: dict[str, Any]) -> list[str]:
     return parts
 
 
+def _version_section(report: dict[str, Any]) -> list[str]:
+    """The agent version each group of calls reached, as the calls' own records state it."""
+    groups = report["agent_versions"]
+    if not groups:
+        return []
+    verdicts = {v["label"]: v for v in report["per_version_verdicts"]}
+    rows = []
+    for g in groups:
+        judged = verdicts.get(g["label"])
+        rows.append(
+            [
+                _e(g["label"]),
+                str(g["calls"]),
+                f"{g['reached']} reached, {g['not_reached']} not reached",
+                f"{g['passed']} of {g['graded']}",
+                (_span("ok", "met") if judged["met"] else _span("bad", "not met"))
+                if judged
+                else "",
+            ]
+        )
+    parts = [
+        "<h2>Agent version</h2>",
+        _table(
+            [
+                ("Version, as the calls' own records state it", False),
+                ("Calls", True),
+                ("Reached", True),
+                ("Passed of graded", True),
+                ("Judged alone", False),
+            ],
+            rows,
+        ),
+    ]
+    if len(groups) > 1:
+        parts.append(
+            '<p class="meta"><strong>These calls reached more than one agent version.</strong> '
+            "They are not one test. The verdict above was reached by judging each version on its "
+            "own; the pooled figures further down mix versions and are not a claim about any "
+            "one of them.</p>"
+        )
+    for note in report["operator_label_notes"]:
+        parts.append(f'<p class="meta">{_e(note)}</p>')
+    return parts
+
+
 def _clip_section(report: dict[str, Any]) -> list[str]:
     clips = report["clips"]
     parts = []
@@ -693,6 +806,7 @@ def render_html(report: dict[str, Any]) -> str:
         f"{_e(report['verdict_reason'])}.</div>",
         "<h2>What was tested</h2>",
         *_made_with(report),
+        *_version_section(report),
         "<h2>Calls</h2>",
         _table(
             [("", False), ("Calls", True), ("", False)],

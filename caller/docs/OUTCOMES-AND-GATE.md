@@ -142,3 +142,12 @@ Two readings are printed. By call, every placed call that is not void counts, an
 ## Not verified
 
 Everything on this page is tested against the scripted agent only. No live call and no phone line.
+
+## Versions and the gate
+
+`gate` and `acceptance` do not pool calls across agent versions. If the graded calls
+span more than one (provider, agent_id, version, branch) group, including an unknown
+one, they print `ERROR: ...` naming the versions to stderr and exit 2. With
+`--allow-mixed-versions` each version is judged alone and the result is met only if
+every version is met. Runs stored before the version block existed count as one
+unknown group.
