@@ -85,14 +85,26 @@ def _seconds(entry: dict[str, Any]) -> float | None:
     return float(value) if isinstance(value, int | float) else None
 
 
+def _is_final(source: dict[str, Any]) -> bool:
+    """True when Vapi's own record says the call is over.
+
+    A call object says so with ``status == "ended"``. An end-of-call report, which Vapi sends
+    "after post-call processing", says so by being one. A status that says the call is still
+    running wins over an ``endedReason`` beside it: that contradiction is not taken as final.
+    """
+    status = source.get("status")
+    if status is not None:
+        return bool(status == "ended")
+    return bool(source.get("type") == "end-of-call-report")
+
+
 def parse_call(payload: dict[str, Any], call_ref: str = "") -> Trace:
     """The trace of one Vapi call object or end-of-call report. Pure: no network."""
     source = _unwrap(payload)
     trace = Trace(
         call_ref=call_ref or _call_id(source),
         termination=str(source.get("endedReason") or ""),
-        # An ended call, or an end-of-call report, will have nothing added to it.
-        final=source.get("status") == "ended" or bool(source.get("endedReason")),
+        final=_is_final(source),
         provider_meta=from_vapi(payload),
     )
     # tool call id -> where the call sits in trace.tool_calls, until its result arrives.
