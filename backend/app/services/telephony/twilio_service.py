@@ -6,6 +6,7 @@ from typing import TypeVar
 
 import requests
 import structlog
+from twilio.base.exceptions import TwilioRestException
 from twilio.http.http_client import TwilioHttpClient
 from twilio.rest import Client
 from twilio.twiml.voice_response import Connect, VoiceResponse
@@ -48,6 +49,22 @@ class TwilioTimeoutError(Exception):
                 "sent, so nothing happened; it is safe to try again."
             )
         super().__init__(message)
+
+
+def is_ambiguous_send_failure(exc: BaseException) -> bool:
+    """True when a failed request may still have taken effect at Twilio.
+
+    A read timeout, a gateway error (502/503/504) or a connection cut after the
+    request went out all leave the outcome unknown; redoing the action could do it
+    twice. A connect timeout (nothing was sent) and a definite API error are not.
+    """
+    if isinstance(exc, TwilioTimeoutError):
+        return exc.ambiguous
+    if isinstance(exc, TwilioRestException):
+        return exc.status in (502, 503, 504)
+    return isinstance(
+        exc, requests.exceptions.ConnectionError | requests.exceptions.ChunkedEncodingError
+    )
 
 
 class TwilioService(TelephonyProvider):

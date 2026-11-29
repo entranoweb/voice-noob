@@ -28,7 +28,7 @@ from app.models.campaign import (
 )
 from app.models.contact import Contact
 from app.services.telephony.telnyx_service import TelnyxService
-from app.services.telephony.twilio_service import TwilioService, TwilioTimeoutError
+from app.services.telephony.twilio_service import TwilioService, is_ambiguous_send_failure
 
 logger = structlog.get_logger()
 
@@ -241,7 +241,7 @@ class CampaignWorker:
                     phone=redact_phone(contact.phone_number),
                 )
                 campaign_contact.attempts += 1
-                if isinstance(e, TwilioTimeoutError) and e.ambiguous:
+                if is_ambiguous_send_failure(e):
                     # The call may have been placed. Retrying could ring the contact
                     # twice, so do not: mark it for a person to check.
                     campaign_contact.last_call_outcome = "initiation_unconfirmed"

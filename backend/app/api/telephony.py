@@ -60,7 +60,10 @@ from app.models.workspace import AgentWorkspace
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
 from app.services.telephony.telnyx_service import TelnyxService
-from app.services.telephony.twilio_service import TwilioService, TwilioTimeoutError
+from app.services.telephony.twilio_service import (
+    TwilioService,
+    TwilioTimeoutError,
+)
 
 if TYPE_CHECKING:
     from app.models.contact import Contact
@@ -86,6 +89,8 @@ class PhoneNumberResponse(BaseModel):
     provider: str
     capabilities: dict[str, bool] | None = None
     assigned_agent_id: str | None = None
+    webhook_configured: bool = True
+    webhook_warning: str | None = None
 
 
 class SearchPhoneNumbersRequest(BaseModel):
@@ -656,21 +661,31 @@ async def _configure_webhook_for_provider(
     number_id: str,
     provider: str,
     log: structlog.stdlib.BoundLogger,
-) -> None:
-    """Configure webhook for a purchased phone number."""
+) -> bool:
+    """Configure webhook for a purchased phone number.
+
+    Returns False when configuring was attempted and did not succeed. It never
+    raises for a Twilio timeout: the number is already bought, and failing the
+    request would invite the user to buy a second one.
+    """
     public_url = settings.PUBLIC_URL
     if not public_url or not number_id:
-        return
+        return True
 
     voice_url = f"{public_url}/webhooks/{provider}/voice"
-    webhook_success = await service.configure_phone_number_webhook(
-        phone_number_id=number_id,
-        voice_url=voice_url,
-    )
+    try:
+        webhook_success = await service.configure_phone_number_webhook(
+            phone_number_id=number_id,
+            voice_url=voice_url,
+        )
+    except TwilioTimeoutError:
+        log.warning("webhook_config_timed_out", provider=provider, phone_number_id=number_id)
+        return False
     if webhook_success:
         log.info("webhook_configured", provider=provider, voice_url=voice_url)
     else:
         log.warning("webhook_config_failed", provider=provider, phone_number_id=number_id)
+    return bool(webhook_success)
 
 
 @router.post("/phone-numbers/purchase", response_model=PhoneNumberResponse)
@@ -706,6 +721,7 @@ async def purchase_phone_number(
         raise HTTPException(status_code=400, detail="Invalid workspace_id format") from e
 
     number: PhoneNumber
+    webhook_ok = True
 
     # Get public URL for webhook configuration
     if not settings.PUBLIC_URL:
@@ -719,7 +735,7 @@ async def purchase_phone_number(
                 detail="Twilio credentials not configured. Please add them in Settings.",
             )
         number = await twilio_service.purchase_phone_number(purchase_request.phone_number)
-        await _configure_webhook_for_provider(twilio_service, number.id, "twilio", log)
+        webhook_ok = await _configure_webhook_for_provider(twilio_service, number.id, "twilio", log)
 
     elif purchase_request.provider == "telnyx":
         telnyx_service = await get_telnyx_service(current_user.id, db, workspace_id=workspace_uuid)
@@ -729,7 +745,7 @@ async def purchase_phone_number(
                 detail="Telnyx credentials not configured. Please add them in Settings.",
             )
         number = await telnyx_service.purchase_phone_number(purchase_request.phone_number)
-        await _configure_webhook_for_provider(telnyx_service, number.id, "telnyx", log)
+        webhook_ok = await _configure_webhook_for_provider(telnyx_service, number.id, "telnyx", log)
 
     else:
         raise HTTPException(status_code=400, detail="Invalid provider. Use 'twilio' or 'telnyx'.")
@@ -740,6 +756,11 @@ async def purchase_phone_number(
         friendly_name=number.friendly_name,
         provider=number.provider,
         capabilities=number.capabilities,
+        webhook_configured=webhook_ok,
+        webhook_warning=None
+        if webhook_ok
+        else "The number was purchased, but its webhook could not be configured. "
+        "Do not buy it again: configure the webhook for this number instead.",
     )
 
 
