@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -74,6 +75,7 @@ async def test_another_process_holding_the_line_refuses_the_call(tmp_path: Path)
         "import fcntl, os, sys, time\n"
         "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
         "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "os.write(fd, b'1.000 2.000\\n')\n"
         "open(sys.argv[2], 'w').write('x')\n"
         "time.sleep(60)\n"
     )
@@ -118,7 +120,7 @@ async def test_a_crashed_call_blocks_the_line_for_the_longest_a_call_can_last(
     assert "676" in str(refused.value)  # 75 + 600 + 1 seconds from the start, stated
     # Past that, the line is free again.
     path = guard._path(LINE)  # noqa: SLF001
-    path.write_text(f"{time.time() - 700:.3f}\n")
+    path.write_text(f"{time.time() - 700:.3f} 0.000\n")
     (await guard.acquire(LINE, answer_wait_s=75.0)).release()
 
 
@@ -411,3 +413,116 @@ def test_the_single_call_command_refuses_a_long_scenario_before_dialling(
         )  # fmt: skip
     assert "max_seconds" in str(stopped.value.code)
     assert not (tmp_path / "r").exists()
+
+
+# ----- an interrupted connect hangs up, and a damaged lock file is not "never called" ----
+
+
+async def _connect_task_waiting_for_answer(
+    tmp_path: Path, fake: FakeTwilio
+) -> tuple[LineGuard, asyncio.Task[None]]:
+    guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=600.0)
+    leg = leg_for(fake, guard)
+    leg.config.answer_timeout_s = 30
+    leg.config.stream_grace_s = 0.0
+    await leg.start_server()
+    leg.public_url = "http://127.0.0.1:1"
+    task = asyncio.ensure_future(leg.connect())
+    for _ in range(200):
+        if fake.created:
+            break
+        await asyncio.sleep(0.01)
+    assert fake.created
+    return guard, task
+
+
+async def test_a_cancelled_connect_hangs_up_and_then_frees_the_line(tmp_path: Path) -> None:
+    fake = FakeTwilio(agent_lines=[0.2], answer=False)
+    guard, task = await _connect_task_waiting_for_answer(tmp_path, fake)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(fake.ended) == 1
+    (await guard.acquire(LINE)).release()
+
+
+async def test_a_cancelled_connect_whose_hangup_fails_leaves_the_line_unsafe(
+    tmp_path: Path,
+) -> None:
+    fake = FakeTwilio(agent_lines=[0.2], answer=False, fail_end=True)
+    guard, task = await _connect_task_waiting_for_answer(tmp_path, fake)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(LineBusy):
+        await guard.acquire(LINE)
+
+
+async def test_an_interrupted_connect_hangs_up_too(tmp_path: Path) -> None:
+    fake = FakeTwilio(agent_lines=[0.2], answer=False)
+    guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=600.0)
+    leg = leg_for(fake, guard)
+
+    async def interrupted() -> None:
+        await leg.start_server()
+        raise KeyboardInterrupt
+
+    leg._place_call = interrupted  # type: ignore[method-assign]  # noqa: SLF001
+    leg.public_url = "http://127.0.0.1:1"
+    leg._call_sid = "CA-test"  # noqa: SLF001
+    with pytest.raises(KeyboardInterrupt):
+        await leg.connect()
+    assert fake.ended == ["CA-test"]
+    (await guard.acquire(LINE)).release()
+
+
+async def test_an_interrupted_connect_with_a_failed_hangup_leaves_the_line_unsafe(
+    tmp_path: Path,
+) -> None:
+    fake = FakeTwilio(agent_lines=[0.2], answer=False, fail_end=True)
+    guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=600.0)
+    leg = leg_for(fake, guard)
+
+    async def interrupted() -> None:
+        await leg.start_server()
+        raise KeyboardInterrupt
+
+    leg._place_call = interrupted  # type: ignore[method-assign]  # noqa: SLF001
+    leg.public_url = "http://127.0.0.1:1"
+    leg._call_sid = "CA-test"  # noqa: SLF001
+    with pytest.raises(KeyboardInterrupt):
+        await leg.connect()
+    with pytest.raises(LineBusy):
+        await guard.acquire(LINE)
+
+
+@pytest.mark.parametrize("content", [b"", b"garbage\n", b"1.0\n", b"nan nan\n", b"\xff\xfe"])
+async def test_an_empty_or_unreadable_lock_file_is_unsafe_not_fresh(
+    tmp_path: Path, content: bytes
+) -> None:
+    guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=600.0)
+    (await guard.acquire(LINE)).release()
+    (lock,) = tmp_path.glob("line-*.lock")
+    lock.write_bytes(content)
+    with pytest.raises(LineBusy, match="never recorded an end"):
+        await guard.acquire(LINE)
+
+
+async def test_the_lock_file_is_never_empty_while_a_call_is_held(tmp_path: Path) -> None:
+    guard = LineGuard(tmp_path, min_gap_s=0.0)
+    hold = await guard.acquire(LINE)
+    (lock,) = tmp_path.glob("line-*.lock")
+    assert lock.stat().st_size > 0
+    hold.release()
+    assert lock.stat().st_size > 0
+
+
+async def test_the_busy_hint_does_not_advise_a_bare_delete(tmp_path: Path) -> None:
+    guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=600.0)
+    hold = await guard.acquire(LINE)
+    hold.release(ended=False)
+    with pytest.raises(LineBusy) as caught:
+        await guard.acquire(LINE)
+    text = str(caught.value)
+    assert "no caller process is running" in text
+    assert "carrier shows no live call" in text

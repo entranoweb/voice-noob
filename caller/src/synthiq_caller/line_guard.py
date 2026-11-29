@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import math
 import os
 import re
 import stat
@@ -123,13 +124,19 @@ class LineGuard:
         ``answer_wait_s`` is how long the leg waits for the call to be answered.
         """
         directory_fd = _open_directory(self.lock_dir)
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+        created = False
         try:
-            descriptor = os.open(
-                self._path(number).name,
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-                dir_fd=directory_fd,
-            )
+            try:
+                descriptor = os.open(
+                    self._path(number).name,
+                    flags | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=directory_fd,
+                )
+                created = True
+            except FileExistsError:
+                descriptor = os.open(self._path(number).name, flags, dir_fd=directory_fd)
         except OSError as error:
             raise LineBusy(
                 f"lock file for {number} is a symbolic link or cannot be opened ({error.strerror})"
@@ -149,7 +156,7 @@ class LineGuard:
         except BaseException:
             os.close(descriptor)
             raise
-        started, ended = _read(descriptor)
+        started, ended = _read(descriptor, fresh=created)
         now = time.time()
         if started and ended < started:
             # No end was recorded: the earlier process died mid-call, and its hang-up
@@ -162,8 +169,10 @@ class LineGuard:
                     f"an earlier call to {number} (started {started:.0f}) never recorded an end, "
                     "so it may still be live; not before "
                     f"{free_at:.0f} (start + {answer_wait_s:g}s to answer + {self.max_call_s:g}s "
-                    f"longest call + {self.min_gap_s:g}s gap, {free_at - now:.0f}s from now), "
-                    f"or delete the lock file once the line is known to be quiet"
+                    f"longest call + {self.min_gap_s:g}s gap, {free_at - now:.0f}s from now). "
+                    f"Only if you have confirmed that no caller process is running and the carrier "
+                    f"shows no live call to {number}, delete the lock file; deleting it while "
+                    f"another call holds it breaks the one-call-per-line rule"
                 )
             wait = 0.0
         else:
@@ -181,22 +190,38 @@ class LineGuard:
         return hold
 
 
-def _read(descriptor: int) -> tuple[float, float]:
-    """(started, ended) of the last call; ended is below started when no end was recorded."""
+def _read(descriptor: int, *, fresh: bool = False) -> tuple[float, float]:
+    """(started, ended) of the last call; ended is below started when no end was recorded.
+
+    A lock file that exists but is empty or unreadable (a crash mid-write, a stray edit)
+    is not "never called": it counts as a call with no recorded end, started at the
+    file's modification time. Only a file this process just created is fresh.
+    """
+    if fresh:
+        return 0.0, 0.0
     os.lseek(descriptor, 0, os.SEEK_SET)
     parts = os.read(descriptor, 128).decode("ascii", "replace").split()
     try:
-        started = float(parts[0]) if parts else 0.0
-        ended = float(parts[1]) if len(parts) > 1 else 0.0
+        if len(parts) != 2:
+            raise ValueError("expected two timestamps")
+        started, ended = float(parts[0]), float(parts[1])
+        if not (math.isfinite(started) and math.isfinite(ended)) or started <= 0:
+            raise ValueError("not a timestamp")
     except ValueError:
-        return 0.0, 0.0
+        return max(os.fstat(descriptor).st_mtime, 1.0), 0.0
     return started, ended
 
 
 def _write(descriptor: int, started: float, ended: float) -> None:
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    os.ftruncate(descriptor, 0)
-    os.write(descriptor, f"{started:.3f} {ended:.3f}\n".encode("ascii"))
+    """Overwrite the record in place with one fixed-width write, then fsync.
+
+    The file is never truncated, so there is no moment at which it is empty. It is
+    not replaced by a new file either: the lock is held on this inode, and a
+    replacement would let a second process lock a different one.
+    """
+    record = f"{started:017.3f} {ended:017.3f}\n".encode("ascii")
+    os.pwrite(descriptor, record, 0)
+    os.fsync(descriptor)
 
 
 def planned_calls(scenarios: Sequence[Any], chains: Sequence[Any], repeats: int) -> int:

@@ -90,8 +90,19 @@ the next call waits out the crash bound below.
 A call that dies without releasing its lock leaves no end time. The next call
 to that number is then refused until the dead call's start + the time to answer
 + 600 s (the longest a call can last) + the gap, because the hang-up may never
-have reached the carrier; the refusal says when. Delete the lock file only once
-the line is known to be quiet.
+have reached the carrier; the refusal says when. Delete the lock file only after
+confirming that no caller process is running and the carrier shows no live call to
+that number: deleting it while another call holds it breaks the one-call-per-line
+rule.
+
+If `connect()` is cancelled or interrupted while a call exists, it first sends a
+shielded hang-up and records an end only if the carrier confirmed it.
+
+The lock file is a fixed-width record overwritten in place and fsynced (never
+truncated, and never replaced, since the lock lives on that file). A lock file that
+exists but is empty or unreadable counts as a call with no recorded end, started at
+the file's modification time, so it waits out the crash bound; only a file created
+by this very call is treated as never used.
 
 The lock directory must be a real directory owned by you and not group- or
 world-writable (it is created 0700); lock files are opened without following

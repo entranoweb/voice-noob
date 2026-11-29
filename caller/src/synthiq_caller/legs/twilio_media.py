@@ -253,8 +253,31 @@ class TwilioMediaLeg:
         try:
             await self._place_call()
         except BaseException:
+            # Cancelled or interrupted with a call possibly live: hang it up before the
+            # line is freed. Without a confirmed hang-up, no end time is recorded.
+            await self._hang_up()
             self._release_line()
             raise
+
+    async def _hang_up(self) -> None:
+        """End the call once; mark the line unsafe unless the carrier confirmed it.
+
+        The request is shielded so a cancellation does not abandon it half-sent; a
+        second interruption while waiting leaves the outcome unknown, so unsafe.
+        """
+        if not self._call_sid or self._call_ended:
+            return
+        request = asyncio.ensure_future(self._control.end_call(self._call_sid))
+        try:
+            await asyncio.shield(request)
+        except Exception as error:
+            self._line_unsafe = f"the hang-up failed: {type(error).__name__}: {error}"
+        except BaseException:
+            self._line_unsafe = "the hang-up was interrupted before it was confirmed"
+            request.add_done_callback(lambda done: done.cancelled() or done.exception())
+            raise
+        else:
+            self._call_ended = True
 
     def _release_line(self) -> None:
         if self._line is not None:
@@ -333,12 +356,7 @@ class TwilioMediaLeg:
             with contextlib.suppress(BaseException):
                 await self._sender
             self._sender = None
-        if self._call_sid and not self._call_ended:
-            self._call_ended = True
-            try:
-                await self._control.end_call(self._call_sid)
-            except Exception as error:
-                self._line_unsafe = f"the hang-up failed: {type(error).__name__}: {error}"
+        await self._hang_up()
         if self._socket is not None:
             with contextlib.suppress(Exception):
                 await self._socket.close()
