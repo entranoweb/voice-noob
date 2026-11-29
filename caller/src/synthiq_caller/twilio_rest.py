@@ -7,19 +7,35 @@ them here keeps the caller's dependencies to two.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
-from collections.abc import Mapping
+import logging
+import random
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from xml.sax.saxutils import quoteattr
 
 import httpx
 
+from synthiq_caller.backoff import RetryPolicy, Sleep, retryable_status, send_with_backoff
+
+logger = logging.getLogger(__name__)
+
 API_BASE = "https://api.twilio.com"
 STATUS_EVENTS = ("initiated", "ringing", "answered", "completed")
 ENDED_STATUSES = frozenset({"completed", "busy", "failed", "no-answer", "canceled"})
+
+
+# A call in any of these states is live (Calls resource, ``Status``).
+LIVE_STATUSES = frozenset({"queued", "ringing", "in-progress"})
+# How far back an unconfirmed create is looked for. Twilio's StartTime filter is a date, so the
+# list is also narrowed by From, To and status; any live call from our From to our To is ours.
+LOOKBACK = timedelta(minutes=1)
 
 
 class MissingCredentials(RuntimeError):
@@ -34,6 +50,23 @@ class ProviderRefused(RuntimeError):
         super().__init__(f"{provider} refused the request: {status_code}{suffix}")
         self.provider = provider
         self.status_code = status_code
+
+
+class CallCreateUncertain(RuntimeError):
+    """The create request may have reached Twilio and made a call; it was not sent again.
+
+    ``line_clear`` is True only when every live call found for this From and To was hung up
+    and the carrier confirmed it. Otherwise the line must be treated as possibly live.
+    """
+
+    def __init__(self, message: str, *, line_clear: bool = False) -> None:
+        super().__init__(message)
+        self.line_clear = line_clear
+
+
+def _could_not_have_been_sent(error: httpx.TransportError) -> bool:
+    """A connection that never opened: nothing reached Twilio, so a create may be retried."""
+    return isinstance(error, httpx.ConnectError | httpx.ConnectTimeout)
 
 
 @dataclass(frozen=True)
@@ -130,18 +163,60 @@ class TwilioRest:
         *,
         client: httpx.AsyncClient | None = None,
         base_url: str = API_BASE,
+        policy: RetryPolicy = RetryPolicy(),  # noqa: B008 - frozen
+        sleep: Sleep = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        jitter: Callable[[], float] = random.random,
     ) -> None:
         self._credentials = credentials
         self._client = client or httpx.AsyncClient(timeout=30)
+        self._policy = policy
+        self._sleep = sleep
+        self._clock = clock
+        self._jitter = jitter
         self._root = f"{base_url}/2010-04-01/Accounts/{credentials.account_sid}"
 
-    async def _post(self, path: str, data: list[tuple[str, str]]) -> dict[str, Any]:
-        response = await self._client.post(
-            f"{self._root}{path}", data=dict_of_lists(data), auth=self._credentials.basic_auth()
+    async def _send(
+        self,
+        send: Callable[[], Awaitable[httpx.Response]],
+        *,
+        retry_transport: Callable[[httpx.TransportError], bool] = lambda _: True,
+        retry_status: Callable[[int], bool] = retryable_status,
+    ) -> httpx.Response:
+        return await send_with_backoff(
+            send,
+            policy=self._policy,
+            sleep=self._sleep,
+            clock=self._clock,
+            jitter=self._jitter,
+            retry_transport=retry_transport,
+            retry_status=retry_status,
+        )
+
+    async def _post(
+        self,
+        path: str,
+        data: list[tuple[str, str]],
+        *,
+        retry_transport: Callable[[httpx.TransportError], bool] = lambda _: True,
+        retry_status: Callable[[int], bool] = retryable_status,
+        on_refused: Callable[[ProviderRefused], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        response = await self._send(
+            lambda: self._client.post(
+                f"{self._root}{path}",
+                data=dict_of_lists(data),
+                auth=self._credentials.basic_auth(),
+            ),
+            retry_transport=retry_transport,
+            retry_status=retry_status,
         )
         if response.status_code >= 400:
             # The body names the cause (unverified number, geo permission, bad TwiML).
-            raise ProviderRefused("Twilio", response.status_code, response.text)
+            refused = ProviderRefused("Twilio", response.status_code, response.text)
+            if on_refused is not None:
+                await on_refused(refused)
+            raise refused
         payload: dict[str, Any] = response.json()
         return payload
 
@@ -171,8 +246,84 @@ class TwilioRest:
         data.extend(("StatusCallbackEvent", event) for event in STATUS_EVENTS)
         if record:
             data.extend([("Record", "true"), ("RecordingChannels", "dual")])
-        payload = await self._post("/Calls.json", data)
+        try:
+            # Only 429 (Twilio did not create the call) waits and retries. A 4xx refusal does
+            # not, and a 5xx or a transport failure after the request may have gone out is
+            # never retried: the call may exist already (never two calls to one line).
+            payload = await self._post(
+                "/Calls.json",
+                data,
+                retry_transport=_could_not_have_been_sent,
+                retry_status=lambda status: status == 429,
+                on_refused=lambda refused: self._after_server_error(to, from_, refused),
+            )
+        except httpx.TransportError as error:
+            raise await self._after_unconfirmed_create(to, from_, error) from error
         return str(payload["sid"])
+
+    async def _after_server_error(self, to: str, from_: str, refused: ProviderRefused) -> None:
+        """A 5xx on create may follow a created call: hang up any live one, then fail.
+
+        The line stays unsafe whatever is found (the caller sees no call id), and the error
+        raised is still the 5xx refusal.
+        """
+        if refused.status_code < 500:
+            return
+        try:
+            for sid in await self._live_calls(to, from_):
+                await self.end_call(sid)
+        except Exception as error:  # noqa: BLE001 - the refusal is what is raised
+            logger.warning(
+                "after a %s on create: %s: %s", refused.status_code, type(error).__name__, error
+            )
+
+    async def _after_unconfirmed_create(
+        self, to: str, from_: str, error: httpx.TransportError
+    ) -> CallCreateUncertain:
+        """Hang up whatever the lost create made, so no orphan call stays live."""
+        what = f"{type(error).__name__}: {error}"
+        try:
+            live = await self._live_calls(to, from_)
+        except Exception as lookup_error:  # noqa: BLE001 - any failure leaves the line unsafe
+            return CallCreateUncertain(
+                f"the create call was lost ({what}) and the lookup for a live call from "
+                f"{from_} to {to} failed ({type(lookup_error).__name__}: {lookup_error}); "
+                "the line may be live and the create was not repeated"
+            )
+        try:
+            for sid in live:
+                await self.end_call(sid)
+        except Exception as end_error:  # noqa: BLE001
+            return CallCreateUncertain(
+                f"the create call was lost ({what}); hanging up a call it made failed "
+                f"({type(end_error).__name__}: {end_error}); the line may be live"
+            )
+        if live:
+            logger.warning("hung up %d call(s) left by a lost create (%s)", len(live), what)
+            return CallCreateUncertain(
+                f"the create call was lost ({what}); {len(live)} live call(s) it made were "
+                "hung up and the create was not repeated",
+                line_clear=True,
+            )
+        return CallCreateUncertain(
+            f"the create call was lost ({what}) and no live call was found; "
+            "the create was not repeated"
+        )
+
+    async def _live_calls(self, to: str, from_: str) -> list[str]:
+        """Sids of live calls from ``from_`` to ``to`` started in the last minute (a read)."""
+        since = (datetime.now(UTC) - LOOKBACK).date().isoformat()
+        response = await self._send(
+            lambda: self._client.get(
+                f"{self._root}/Calls.json",
+                params={"From": from_, "To": to, "StartTime>": since, "PageSize": "20"},
+                auth=self._credentials.basic_auth(),
+            )
+        )
+        if response.status_code >= 400:
+            raise ProviderRefused("Twilio", response.status_code, "(live-call lookup)")
+        calls: list[dict[str, Any]] = response.json().get("calls", [])
+        return [str(c["sid"]) for c in calls if c.get("status") in LIVE_STATUSES and c.get("sid")]
 
     async def end_call(self, call_sid: str) -> None:
         await self._post(f"/Calls/{call_sid}.json", [("Status", "completed")])

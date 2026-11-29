@@ -53,7 +53,13 @@ from synthiq_caller.mulaw import lin2ulaw, ulaw2lin
 from synthiq_caller.numbers import is_allowed, is_e164
 from synthiq_caller.recording import CallRecorder
 from synthiq_caller.transcribe import NullTranscriber, Transcriber
-from synthiq_caller.twilio_rest import ENDED_STATUSES, CallControl, stream_twiml, valid_signature
+from synthiq_caller.twilio_rest import (
+    ENDED_STATUSES,
+    CallControl,
+    CallCreateUncertain,
+    stream_twiml,
+    valid_signature,
+)
 
 RATE = 8000
 FRAME_MS = 20
@@ -298,19 +304,13 @@ class TwilioMediaLeg:
         await self._transcriber.start(self._on_agent_text)
         self.log.dialled_at_unix = time.time()
         self._dial_attempted = True
-        self._call_sid = await self._control.create_call(
-            to=self.config.to_number,
-            from_=self.config.from_number,
-            twiml=stream_twiml(self.stream_url(), {"token": self._token}),
-            status_callback=self.status_url(),
-            record=self.config.record,
-            timeout_s=self.config.answer_timeout_s,
-            time_limit_s=math.ceil(
-                self.config.line_guard.max_call_s
-                if self.config.line_guard is not None
-                else DEFAULT_MAX_CALL_S
-            ),
-        )
+        try:
+            self._call_sid = await self._create_call()
+        except CallCreateUncertain as uncertain:
+            if uncertain.line_clear:
+                # Every call the lost create made was hung up and confirmed: nothing is live.
+                self._dial_attempted = False
+            raise
         waiter = asyncio.create_task(self._started.wait())
         try:
             await asyncio.wait_for(
@@ -324,6 +324,21 @@ class TwilioMediaLeg:
             await self.close()
             raise CallNotConnected(f"the call ended before it was answered: {self.log.statuses}")
         self._sender = asyncio.create_task(self._send_frames())
+
+    async def _create_call(self) -> str:
+        return await self._control.create_call(
+            to=self.config.to_number,
+            from_=self.config.from_number,
+            twiml=stream_twiml(self.stream_url(), {"token": self._token}),
+            status_callback=self.status_url(),
+            record=self.config.record,
+            timeout_s=self.config.answer_timeout_s,
+            time_limit_s=math.ceil(
+                self.config.line_guard.max_call_s
+                if self.config.line_guard is not None
+                else DEFAULT_MAX_CALL_S
+            ),
+        )
 
     async def send_pcm(self, pcm: bytes) -> None:
         """Queue caller audio: 16-bit mono PCM at 8000 Hz."""
