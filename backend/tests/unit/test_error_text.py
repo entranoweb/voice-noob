@@ -96,7 +96,9 @@ async def test_crm_database_error_is_not_returned() -> None:
 async def test_ghl_error_is_not_returned(handler: Callable[..., httpx.Response]) -> None:
     tools = GoHighLevelTools("token", "loc1")
     _wire(tools, GHL_BASE_URL, handler)
-    result = await tools.ghl_create_contact(first_name="Sam", phone=PHONE)
+    result = await tools.ghl_create_contact(
+        first_name="Sam", phone=PHONE, call_context=_on_a_call()
+    )
     _assert_clean(result)
 
 
@@ -122,7 +124,7 @@ async def test_calendly_error_is_not_returned(handler: Callable[..., httpx.Respo
     tools = CalendlyTools("token")
     tools._user_uri = "https://api.calendly.com/users/placeholder"  # type: ignore[attr-defined]
     _wire(tools, CalendlyTools.BASE_URL, handler)
-    _assert_clean(await tools.get_event("abc123"))
+    _assert_clean(await tools.get_event("abc123", call_context=_on_a_call()))
 
 
 @pytest.mark.asyncio
@@ -130,7 +132,7 @@ async def test_calendly_error_is_not_returned(handler: Callable[..., httpx.Respo
 async def test_shopify_error_is_not_returned(handler: Callable[..., httpx.Response]) -> None:
     tools = ShopifyTools("token", "demo-shop.myshopify.com")
     _wire(tools, f"https://demo-shop.myshopify.com/admin/api/{ShopifyTools.API_VERSION}", handler)
-    _assert_clean(await tools.get_order("1001"))
+    _assert_clean(await tools.get_order("1001", call_context=_on_a_call()))
 
 
 def test_tool_failure_is_fixed_per_class_and_keeps_success_false() -> None:
@@ -167,7 +169,7 @@ async def test_shopify_only_404_is_not_found() -> None:
     for code in (404, 500):
         tools = ShopifyTools("token", "demo-shop.myshopify.com")
         _wire(tools, base, _status(code))
-        results[code] = await tools.get_order("1001")
+        results[code] = await tools.get_order("1001", call_context=_on_a_call())
     assert results[404]["error_code"] == "not_found"
     assert results[404]["error"] == "Order not found"
     assert results[500]["error_code"] == "unavailable"
@@ -179,11 +181,15 @@ async def test_shopify_only_404_is_not_found() -> None:
 @pytest.mark.parametrize(
     ("make", "base", "call"),
     [
-        (lambda: CalendlyTools("t"), CalendlyTools.BASE_URL, lambda t: t.get_event("abc")),
+        (
+            lambda: CalendlyTools("t"),
+            CalendlyTools.BASE_URL,
+            lambda t: t.get_event("abc", call_context=_on_a_call()),
+        ),
         (
             lambda: ShopifyTools("t", "demo-shop.myshopify.com"),
             f"https://demo-shop.myshopify.com/admin/api/{ShopifyTools.API_VERSION}",
-            lambda t: t.get_order_tracking("1001"),
+            lambda t: t.get_order_tracking("1001", call_context=_on_a_call()),
         ),
         (
             lambda: TwilioSMSTools("ACtest", "s", "+15550100000"),

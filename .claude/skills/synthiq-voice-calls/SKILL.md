@@ -121,12 +121,14 @@ the public URL (`PUBLIC_URL` + path), because that is the URL Twilio signed.
 `/ws/telephony/{provider}/{agent_id}` admits nobody without the stream token
 the answering webhook minted (`app/core/stream_token.py`): HMAC-SHA256 over
 provider, agent id, call id and expiry, keyed from `SECRET_KEY`, valid for two
-minutes. A refusal comes before 4003 and 4004 are ever reached, so an
-unauthenticated caller cannot even learn whether an agent exists. What the
-caller sees differs: the Telnyx check runs before the socket is accepted, so
-the refusal is an **HTTP 403** on the upgrade (the code 4401 exists only in the
-server's log and close call, never on the wire); Twilio's runs after accept and
-is a real close frame, **4401**.
+minutes and good for one stream (claimed on first use). A refusal comes before
+4003 and 4004 are ever reached, so an unauthenticated caller cannot even learn
+whether an agent exists. What the caller sees differs: the Telnyx check runs
+before the socket is accepted, so the refusal is an **HTTP 403** on the upgrade
+and no close frame is sent (the code 4401 exists only in the server's log and
+close call, never on the wire); Twilio's runs after accept and is a real close
+frame, **4401**. A Telnyx refusal covers a missing, forged, expired or replayed
+token, and any token while Redis cannot record its claim.
 
 - **Telnyx**: the token is a `token=` query parameter on the `<Stream>` URL,
   beside `call_id`, and is checked before the socket is accepted. It is bound

@@ -307,15 +307,21 @@ class CRMTools:
         if ctx is None:
             return self._refusal()
         try:
+            # No text match against the stored phone: results are already limited to
+            # the caller's number, and a number as spoken ("555-000-1111") would not
+            # match the stored one. The caller's own number, in any format, simply
+            # means "me"; any other text is matched against email and name.
             full_name = func.concat(Contact.first_name, " ", func.coalesce(Contact.last_name, ""))
             search_conditions = (
-                (Contact.phone_number.ilike(f"%{query}%"))
-                | (Contact.email.ilike(f"%{query}%"))
+                (Contact.email.ilike(f"%{query}%"))
                 | (Contact.first_name.ilike(f"%{query}%"))
                 | (Contact.last_name.ilike(f"%{query}%"))
                 | (full_name.ilike(f"%{query}%"))
             )
-            contacts = await self._callers_contacts(ctx, search_conditions)
+            asks_for_self = is_callers_number(query, ctx.caller_number)
+            contacts = await self._callers_contacts(
+                ctx, None if asks_for_self else search_conditions
+            )
 
             if not contacts:
                 return {

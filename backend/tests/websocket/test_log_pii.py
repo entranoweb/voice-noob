@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from structlog.testing import capture_logs
 
 from app.main import app
+from app.services.call_context import CallContext
 from app.services.gpt_realtime import GPTRealtimeSession
 from app.services.telephony.telnyx_service import TelnyxService
 from app.services.tools.gohighlevel_tools import GoHighLevelTools
@@ -187,6 +188,12 @@ def _assert_clean(records: list[dict[str, Any]]) -> None:
     assert any(r.get("error_type") == "ConnectError" for r in records)
 
 
+def _on_a_call() -> CallContext:
+    return CallContext(
+        provider="twilio", call_id="CApii", direction="inbound", caller_number=SECRET_NUMBER
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["shopify", "gohighlevel"])
 async def test_tool_error_with_email_and_number_in_message_is_masked(tool: str) -> None:
@@ -194,11 +201,11 @@ async def test_tool_error_with_email_and_number_in_message_is_masked(tool: str) 
         if tool == "shopify":
             shopify = ShopifyTools("token", "shop.myshopify.com")
             shopify._client = _raising_client("https://shop.myshopify.com")
-            result = await shopify.search_customers(SECRET_EMAIL)
+            result = await shopify.search_customers(SECRET_EMAIL, call_context=_on_a_call())
         else:
             ghl = GoHighLevelTools("token", "loc1")
             ghl._client = _raising_client("https://services.example.invalid")
-            result = await ghl.ghl_search_contact(SECRET_EMAIL)
+            result = await ghl.ghl_search_contact(SECRET_EMAIL, call_context=_on_a_call())
 
     assert result["success"] is False
     _assert_clean(records)
