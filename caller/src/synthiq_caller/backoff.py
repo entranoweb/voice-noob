@@ -42,7 +42,7 @@ def retry_after_s(headers: Mapping[str, str], *, now: datetime | None = None) ->
     value = next((v for k, v in headers.items() if k.lower() == "retry-after"), "").strip()
     if not value:
         return None
-    if value.isdigit():
+    if value.isascii() and value.isdigit():
         return float(value)
     try:
         when = parsedate_to_datetime(value)
@@ -59,11 +59,12 @@ def next_delay(
     spent_s: float,
     headers: Mapping[str, str] | None,
     jitter: Callable[[], float],
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> float | None:
     """How long to wait before attempt ``attempt + 1``; None means give up."""
     if attempt >= policy.max_attempts:
         return None
-    delay = retry_after_s(headers) if headers is not None else None
+    delay = retry_after_s(headers, now=now()) if headers is not None else None
     if delay is None:
         ceiling = min(policy.cap_s, policy.base_s * 2 ** (attempt - 1))
         delay = ceiling * (0.5 + 0.5 * jitter())
@@ -81,6 +82,7 @@ async def send_with_backoff(
     jitter: Callable[[], float] = random.random,
     retry_transport: Callable[[httpx.TransportError], bool] = lambda _: True,
     retry_status: Callable[[int], bool] = retryable_status,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> httpx.Response:
     """Send until a non-retryable answer or the bounds run out; returns the last response.
 
@@ -105,7 +107,7 @@ async def send_with_backoff(
             continue
         if not retry_status(response.status_code):
             return response
-        delay = next_delay(policy, attempt, clock() - began, response.headers, jitter)
+        delay = next_delay(policy, attempt, clock() - began, response.headers, jitter, now)
         if delay is None:
             return response
         await sleep(delay)

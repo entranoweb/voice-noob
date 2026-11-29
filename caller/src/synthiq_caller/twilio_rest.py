@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import hmac
 import logging
@@ -16,7 +17,7 @@ import random
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from xml.sax.saxutils import quoteattr
 
@@ -33,9 +34,9 @@ ENDED_STATUSES = frozenset({"completed", "busy", "failed", "no-answer", "cancele
 
 # A call in any of these states is live (Calls resource, ``Status``).
 LIVE_STATUSES = frozenset({"queued", "ringing", "in-progress"})
-# How far back an unconfirmed create is looked for. Twilio's StartTime filter is a date, so the
-# list is also narrowed by From, To and status; any live call from our From to our To is ours.
-LOOKBACK = timedelta(minutes=1)
+# An unconfirmed create is looked for by From, To and live status, with no time filter: any
+# live call from our From to our To is ours (the line guard allows one).
+MAX_LOOKUP_PAGES = 5
 
 
 class MissingCredentials(RuntimeError):
@@ -167,7 +168,10 @@ class TwilioRest:
         sleep: Sleep = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         jitter: Callable[[], float] = random.random,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self._now = now
+        self._host = base_url
         self._credentials = credentials
         self._client = client or httpx.AsyncClient(timeout=30)
         self._policy = policy
@@ -191,6 +195,7 @@ class TwilioRest:
             jitter=self._jitter,
             retry_transport=retry_transport,
             retry_status=retry_status,
+            now=self._now,
         )
 
     async def _post(
@@ -310,20 +315,42 @@ class TwilioRest:
             "the create was not repeated"
         )
 
+    async def _get_page(self, url: str, params: dict[str, str] | None) -> httpx.Response:
+        return await self._client.get(url, params=params, auth=self._credentials.basic_auth())
+
     async def _live_calls(self, to: str, from_: str) -> list[str]:
-        """Sids of live calls from ``from_`` to ``to`` started in the last minute (a read)."""
-        since = (datetime.now(UTC) - LOOKBACK).date().isoformat()
-        response = await self._send(
-            lambda: self._client.get(
-                f"{self._root}/Calls.json",
-                params={"From": from_, "To": to, "StartTime>": since, "PageSize": "20"},
-                auth=self._credentials.basic_auth(),
-            )
-        )
-        if response.status_code >= 400:
-            raise ProviderRefused("Twilio", response.status_code, "(live-call lookup)")
-        calls: list[dict[str, Any]] = response.json().get("calls", [])
-        return [str(c["sid"]) for c in calls if c.get("status") in LIVE_STATUSES and c.get("sid")]
+        """Sids of every live call from ``from_`` to ``to`` (a read).
+
+        One request per live status, filtered server side by Status, From and To, and no
+        StartTime filter (a call still queued has no start time yet). Pages are followed up
+        to ``MAX_LOOKUP_PAGES``; more than that is a failed lookup, never a partial answer.
+        """
+        found: dict[str, None] = {}
+        for status in sorted(LIVE_STATUSES):
+            url: str = f"{self._root}/Calls.json"
+            params: dict[str, str] | None = {
+                "From": from_,
+                "To": to,
+                "Status": status,
+                "PageSize": "50",
+            }
+            for _ in range(MAX_LOOKUP_PAGES):
+                response = await self._send(functools.partial(self._get_page, url, params))
+                if response.status_code >= 400:
+                    raise ProviderRefused("Twilio", response.status_code, "(live-call lookup)")
+                body = response.json()
+                for call in body.get("calls", []):
+                    if call.get("status") in LIVE_STATUSES and call.get("sid"):
+                        found[str(call["sid"])] = None
+                following = body.get("next_page_uri")
+                if not following:
+                    break
+                url, params = f"{self._host}{following}", None
+            else:
+                raise RuntimeError(
+                    f"more than {MAX_LOOKUP_PAGES} pages of {status} calls from {from_} to {to}"
+                )
+        return list(found)
 
     async def end_call(self, call_sid: str) -> None:
         await self._post(f"/Calls/{call_sid}.json", [("Status", "completed")])

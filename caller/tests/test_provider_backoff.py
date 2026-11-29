@@ -77,6 +77,44 @@ def rest_with(
     )
 
 
+def calls_listing(
+    calls: list[dict[str, str | None]], *, page_size: int = 50, seen: list[httpx.URL] | None = None
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Twilio's Calls list: the Status, From and To filters applied server side, and paged.
+
+    https://www.twilio.com/docs/voice/api/call-resource#read-multiple-call-resources
+    A call that is still queued has no start time yet (``start_time`` null).
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request.url)
+        params = request.url.params
+        matching = [
+            c
+            for c in calls
+            if c.get("status") == params.get("Status", c.get("status"))
+            and params.get("From", FROM) == FROM
+            and params.get("To", TO) == TO
+            # A StartTime filter cannot match a call that has not started (still queued).
+            and not (
+                any(k.startswith("StartTime") for k in params)
+                and "start_time" in c
+                and c["start_time"] is None
+            )
+        ]
+        page = int(params.get("Page", 0))
+        chunk = matching[page * page_size : (page + 1) * page_size]
+        more = (page + 1) * page_size < len(matching)
+        next_uri = None
+        if more:
+            query = httpx.QueryParams({**dict(params), "Page": str(page + 1)})
+            next_uri = f"{request.url.path}?{query}"
+        return httpx.Response(200, json={"calls": chunk, "next_page_uri": next_uri})
+
+    return handler
+
+
 # ----- Retry-After ------------------------------------------------------------------------
 
 
@@ -117,7 +155,9 @@ async def test_a_5xx_on_create_is_not_retried_but_looked_up_and_hung_up() -> Non
             creates.append(request)
             return httpx.Response(503, text="unavailable")
         if request.method == "GET":
-            return httpx.Response(200, json={"calls": [{"sid": "CAlive", "status": "queued"}]})
+            return calls_listing([{"sid": "CAlive", "status": "queued", "start_time": None}])(
+                request
+            )
         ended.append(request.url.path)
         return httpx.Response(200, json={"status": "completed"})
 
@@ -151,7 +191,7 @@ async def test_a_5xx_on_create_leaves_the_line_unsafe(tmp_path: Path) -> None:
             creates.append(request)
             return httpx.Response(502)
         if request.method == "GET":
-            return httpx.Response(200, json={"calls": [{"sid": "CAlive", "status": "ringing"}]})
+            return calls_listing([{"sid": "CAlive", "status": "ringing"}])(request)
         return httpx.Response(200, json={"status": "completed"})
 
     guard = LineGuard(tmp_path, min_gap_s=0.0, max_call_s=600.0)
@@ -230,16 +270,10 @@ async def test_a_create_that_times_out_finds_the_call_hangs_it_up_and_never_crea
             creates.append(request)
             return httpx.ReadTimeout("no answer", request=request)
         if request.method == "GET":
-            listed.append(request.url.params)
-            return httpx.Response(
-                200,
-                json={
-                    "calls": [
-                        {"sid": "CAlive", "status": "ringing"},
-                        {"sid": "CAold", "status": "completed"},
-                    ]
-                },
-            )
+            listed.append(request.url)
+            return calls_listing(
+                [{"sid": "CAlive", "status": "ringing"}, {"sid": "CAold", "status": "completed"}]
+            )(request)
         ended.append(request.url.path)
         return httpx.Response(200, json={"status": "completed"})
 
@@ -249,9 +283,10 @@ async def test_a_create_that_times_out_finds_the_call_hangs_it_up_and_never_crea
     assert len(creates) == 1
     assert [p.rsplit("/", 1)[-1] for p in ended] == ["CAlive.json"]
     assert caught.value.line_clear is True
-    params = listed[0]
+    params = listed[0].params
     assert params["From"] == FROM and params["To"] == TO
-    assert "StartTime>" in params or "StartTime>=" in params
+    assert not any(k.startswith("StartTime") for k in params)
+    assert {u.params["Status"] for u in listed} == {"queued", "ringing", "in-progress"}
 
 
 async def test_a_create_whose_lookup_finds_nothing_leaves_the_line_unconfirmed() -> None:
@@ -261,7 +296,7 @@ async def test_a_create_whose_lookup_finds_nothing_leaves_the_line_unconfirmed()
         if _is_create(request):
             creates.append(request)
             return httpx.ReadTimeout("no answer", request=request)
-        return httpx.Response(200, json={"calls": []})
+        return calls_listing([])(request)
 
     with pytest.raises(CallCreateUncertain) as caught:
         await rest_with(handler, sleeper).create_call(**CALL_KW)
@@ -333,14 +368,14 @@ def _leg(rest: TwilioRest, guard: LineGuard) -> TwilioMediaLeg:
 
 
 def _timeout_rest(
-    sleeper: Sleeper, *, lookup_ok: bool, live: list[dict[str, str]], creates: list[object]
+    sleeper: Sleeper, *, lookup_ok: bool, live: list[dict[str, str | None]], creates: list[object]
 ) -> TwilioRest:
     def handler(request: httpx.Request) -> httpx.Response | Exception:
         if _is_create(request):
             creates.append(request)
             return httpx.ReadTimeout("no answer", request=request)
         if request.method == "GET":
-            return httpx.Response(200, json={"calls": live}) if lookup_ok else httpx.Response(500)
+            return calls_listing(live)(request) if lookup_ok else httpx.Response(500)
         return httpx.Response(200, json={"status": "completed"})
 
     return rest_with(handler, sleeper)
@@ -495,3 +530,83 @@ async def test_lookup_reader_surfaces_a_giveup_not_a_not_found() -> None:
     )
     with pytest.raises(httpx.HTTPStatusError):
         await reader.read("CA1")
+
+
+# ----- the live-call lookup ---------------------------------------------------------------
+
+
+def _timeout_create(calls_handler: Callable[[httpx.Request], httpx.Response], ended: list[str]):  # type: ignore[no-untyped-def]
+    def handler(request: httpx.Request) -> httpx.Response | Exception:
+        if _is_create(request):
+            return httpx.ReadTimeout("no answer", request=request)
+        if request.method == "GET":
+            return calls_handler(request)
+        ended.append(request.url.path.rsplit("/", 1)[-1])
+        return httpx.Response(200, json={"status": "completed"})
+
+    return handler
+
+
+async def test_a_queued_call_with_no_start_time_is_found_and_hung_up() -> None:
+    ended: list[str] = []
+    calls: list[dict[str, str | None]] = [
+        {"sid": "CAqueued", "status": "queued", "start_time": None}
+    ]
+    rest = rest_with(_timeout_create(calls_listing(calls), ended), Sleeper())
+    with pytest.raises(CallCreateUncertain) as caught:
+        await rest.create_call(**CALL_KW)
+    assert ended == ["CAqueued.json"]
+    assert caught.value.line_clear is True
+
+
+async def test_the_lookup_follows_pages_to_find_every_live_call() -> None:
+    ended: list[str] = []
+    calls: list[dict[str, str | None]] = [
+        {"sid": f"CA{i}", "status": "in-progress"} for i in range(5)
+    ]
+    rest = rest_with(_timeout_create(calls_listing(calls, page_size=2), ended), Sleeper())
+    with pytest.raises(CallCreateUncertain):
+        await rest.create_call(**CALL_KW)
+    assert sorted(ended) == [f"CA{i}.json" for i in range(5)]
+
+
+async def test_a_lookup_with_more_pages_than_the_bound_is_a_failed_lookup() -> None:
+    ended: list[str] = []
+    calls: list[dict[str, str | None]] = [{"sid": f"CA{i}", "status": "ringing"} for i in range(40)]
+    rest = rest_with(_timeout_create(calls_listing(calls, page_size=1), ended), Sleeper())
+    with pytest.raises(CallCreateUncertain) as caught:
+        await rest.create_call(**CALL_KW)
+    assert caught.value.line_clear is False
+    assert "look" in str(caught.value)
+
+
+# ----- Retry-After edge cases ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["\u00b2", "\u0663", "1e3", "-5", "5 seconds"])
+def test_a_retry_after_that_is_not_plain_seconds_falls_back_to_backoff(value: str) -> None:
+    assert retry_after_s({"Retry-After": value}, now=datetime(2026, 1, 1, tzinfo=UTC)) is None
+
+
+async def test_an_http_date_retry_after_is_measured_from_the_injected_clock() -> None:
+    sleeper, posts = Sleeper(), []
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+    when = format_datetime(now + timedelta(seconds=9), usegmt=True)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        if len(posts) == 1:
+            return httpx.Response(429, headers={"Retry-After": when})
+        return httpx.Response(201, json={"sid": "CA1"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    rest = TwilioRest(
+        Credentials("AC1", "t"),
+        client=client,
+        sleep=sleeper.sleep,
+        clock=sleeper.clock,
+        jitter=lambda: 1.0,
+        now=lambda: now,
+    )
+    await rest.create_call(**CALL_KW)
+    assert sleeper.slept == [9.0]
