@@ -139,20 +139,21 @@ def test_reserved_numbers_are_accepted(number: str) -> None:
     assert offenders(f"call {number} now") == []
 
 
+# Every sample below is flagged by the scanner and cannot belong to anyone.
 @pytest.mark.parametrize(
     "number",
     [
-        "+441111111111",
-        "+447400123456",
-        "07400 123456",
-        "07700901000",
-        "07699 900123",
-        "+14155561234",
-        "+12137771234",
-        "(415) 556-1234",
-        "213-777-0123",
-        "+33123456789",
-        "+4916012345678",
+        "+441111111111",  # UK 01111: no such area code (geographic codes here are 011x, x 3-8)
+        "+441111123456",  # same unused 01111 prefix, other digits
+        "07700901000",  # 07700 9 outside Ofcom's 900000-900999 drama block: flagged, never accepted
+        "0999 123 4567",  # UK 0999: not an allocated prefix in the 09 range
+        "01111 123456",  # UK 01111 national form: unused prefix
+        "+10115501234",  # NANP: area code starting 0 is invalid (first digit must be 2-9)
+        "+12130551234",  # NANP: exchange starting 0 is invalid, so no line can have it
+        "(213) 055-1234",  # NANP national form: exchange starts with 0
+        "213-155-0123",  # NANP: exchange starts with 1, invalid
+        "+33123456789012345",  # 17 digits: over the 15-digit E.164 maximum
+        "+49123456789012345",  # 17 digits: over the 15-digit E.164 maximum
     ],
 )
 def test_other_numbers_are_flagged(number: str) -> None:
