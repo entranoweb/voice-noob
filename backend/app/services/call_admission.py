@@ -13,18 +13,23 @@ different gunicorn workers and neither can see the other's memory.
 * **Socket** (exact, in-process). Counts bridges running in this worker and
   closes the one past the cap. It is the backstop for the burst above.
 
-Entries of a crashed worker linger until ``CALL_REGISTRY_TTL``, so after a crash
-the webhook check is conservative for up to that long; the in-process count dies
+Each live call's registry entry is heartbeated by its bridge, and expires
+``CALL_REGISTRY_TTL`` (90 s) after the last beat, so after a crash the webhook
+check is conservative for at most that long; the in-process count dies
 with its worker and cannot leak.
 """
 
 from __future__ import annotations
 
-import multiprocessing
+import asyncio
 import os
+
+import structlog
 
 from app.core.config import settings
 from app.services.call_registry import get_call_count
+
+logger = structlog.get_logger()
 
 BUSY_MESSAGE = "All our lines are busy, please call back shortly."
 
@@ -47,18 +52,61 @@ def cap() -> int:
 
 
 def worker_count() -> int:
-    """Gunicorn's worker count, resolved the way ``gunicorn.conf.py`` does."""
-    raw = os.environ.get("GUNICORN_WORKERS", "").strip()
-    if raw.isdigit() and int(raw) >= 1:
-        return int(raw)
-    return min(multiprocessing.cpu_count() * 2 + 1, 8)
+    """Worker processes the cap multiplies by.
+
+    ``GUNICORN_WORKERS``, else ``WEB_CONCURRENCY`` (gunicorn's ``post_fork`` hook
+    sets it to the number it resolved, default included). Neither set means a
+    bare ``uvicorn``: one worker. A value that is not a whole number of at least
+    1 is an operator error: it is logged as one and counts as 1.
+    """
+    for name in ("GUNICORN_WORKERS", "WEB_CONCURRENCY"):
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            continue
+        if raw.isdigit() and int(raw) >= 1:
+            return int(raw)
+        logger.error("call_admission_bad_worker_count", variable=name, value=raw, assumed=1)
+        return 1
+    return 1
+
+
+def log_startup() -> None:
+    """Say at boot what the cap works out to, and warn when it is guessing."""
+    if cap() == 0:
+        logger.info("call_admission_disabled")
+        return
+    if not (
+        os.environ.get("GUNICORN_WORKERS", "").strip()
+        or os.environ.get("WEB_CONCURRENCY", "").strip()
+    ):
+        logger.warning(
+            "call_admission_assumes_one_worker",
+            per_worker=cap(),
+            hint="set GUNICORN_WORKERS or WEB_CONCURRENCY if more than one worker runs",
+        )
+    logger.info("call_admission_enabled", per_worker=cap(), workers=worker_count())
 
 
 async def webhook_at_capacity() -> bool:
-    """True when the registry shows every worker's share of calls in use."""
+    """True when the registry shows every worker's share of calls in use.
+
+    A count that takes longer than ``CALL_ADMISSION_COUNT_TIMEOUT_S`` admits the
+    call: the caller is better served by a stream than by a stalled answer.
+    """
     if cap() == 0:
         return False
-    return await get_call_count() >= cap() * worker_count()
+    try:
+        count = await asyncio.wait_for(
+            get_call_count(), timeout=settings.CALL_ADMISSION_COUNT_TIMEOUT_S
+        )
+    except TimeoutError:
+        logger.warning(
+            "call_admission_count_timeout",
+            timeout_s=settings.CALL_ADMISSION_COUNT_TIMEOUT_S,
+            admitted=True,
+        )
+        return False
+    return count >= cap() * worker_count()
 
 
 class SocketSlot:

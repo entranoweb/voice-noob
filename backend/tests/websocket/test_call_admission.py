@@ -6,16 +6,19 @@ cannot leak: a leaked slot would refuse every caller until the process restarts.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from urllib.parse import urlencode
 from xml.etree import ElementTree as ET
 
 import fakeredis
 import pytest
+import structlog
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from app.core.config import settings
+from app.db.session import get_db_scope
 from app.main import app
 from app.models.call_record import CallRecord, CallStatus
 from app.monitoring.metrics import REGISTRY
@@ -323,3 +326,307 @@ class TestSlotAccounting:
             assert await webhook_at_capacity() is False
         finally:
             await redis.aclose()
+
+
+# --- Review round: stale counts, slow Redis, worker count, refused-call rows ---
+
+
+def _fake_registry(monkeypatch: pytest.MonkeyPatch) -> Any:
+    redis = fakeredis.FakeAsyncRedis(decode_responses=True)
+
+    async def get_redis() -> Any:
+        return redis
+
+    monkeypatch.setattr(call_registry, "get_redis", get_redis)
+    monkeypatch.setattr(settings, "ENABLE_CALL_REGISTRY", True)
+    return redis
+
+
+class TestRegistryEntriesExpire:
+    @pytest.mark.asyncio
+    async def test_an_entry_without_a_heartbeat_drops_out_and_a_beating_one_stays(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        redis = _fake_registry(monkeypatch)
+        monkeypatch.setattr(settings, "CALL_REGISTRY_TTL", 1)
+        monkeypatch.setattr(settings, "CALL_REGISTRY_HEARTBEAT_S", 0.2)
+        await call_registry.register_call("dead-worker", "agent")
+        await call_registry.register_call("live", "agent")
+        beat = asyncio.create_task(call_registry.heartbeat_call("live"))
+        try:
+            await asyncio.sleep(1.6)  # past the TTL, several beats in
+            assert await call_registry.get_call_count() == 1
+            assert await redis.exists(f"{call_registry.CALL_REGISTRY_PREFIX}live")
+            assert not await redis.exists(f"{call_registry.CALL_REGISTRY_PREFIX}dead-worker")
+        finally:
+            beat.cancel()
+            await redis.aclose()
+
+    def test_the_default_ttl_clears_a_crashed_worker_within_two_minutes(self) -> None:
+        assert settings.CALL_REGISTRY_TTL <= 120
+        assert settings.CALL_REGISTRY_HEARTBEAT_S * 2 < settings.CALL_REGISTRY_TTL
+
+    @pytest.mark.asyncio
+    async def test_a_dead_workers_entries_stop_refusing_callers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        redis = _fake_registry(monkeypatch)
+        monkeypatch.setattr(settings, "CALL_REGISTRY_TTL", 1)
+        monkeypatch.setattr(settings, "MAX_ACTIVE_CALLS_PER_WORKER", 2)
+        monkeypatch.setattr(call_admission, "get_call_count", call_registry.get_call_count)
+        try:
+            await call_registry.register_call("a", "agent")
+            await call_registry.register_call("b", "agent")
+            assert await webhook_at_capacity() is True
+            await asyncio.sleep(1.5)
+            assert await webhook_at_capacity() is False
+        finally:
+            await redis.aclose()
+
+    @pytest.mark.asyncio
+    async def test_drain_waits_for_a_beating_call_and_ignores_an_expired_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        redis = _fake_registry(monkeypatch)
+        monkeypatch.setattr(settings, "CALL_REGISTRY_TTL", 1)
+        monkeypatch.setattr(settings, "CALL_REGISTRY_HEARTBEAT_S", 0.2)
+        try:
+            await call_registry.register_call("live", "agent")
+            beat = asyncio.create_task(call_registry.heartbeat_call("live"))
+            assert await call_registry.wait_for_calls_to_drain(2) is False
+            beat.cancel()
+            await call_registry.unregister_call("live")
+            assert await call_registry.wait_for_calls_to_drain(2) is True
+            await call_registry.register_call("orphan", "agent")  # never beats
+            assert await call_registry.wait_for_calls_to_drain(4) is True
+        finally:
+            await redis.aclose()
+
+    @pytest.mark.asyncio
+    async def test_the_count_scans_in_large_batches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        redis = _fake_registry(monkeypatch)
+        seen: list[Any] = []
+        real = redis.scan_iter
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            seen.append(kwargs.get("count"))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(redis, "scan_iter", spy)
+        try:
+            await call_registry.get_call_count()
+        finally:
+            await redis.aclose()
+        assert seen == [500]
+
+
+class TestHeartbeatLifecycle:
+    @pytest.fixture
+    def beats(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        state: dict[str, Any] = {"started": 0, "cancelled": 0, "order": []}
+
+        async def fake_heartbeat(call_id: str) -> None:
+            state["started"] += 1
+            try:
+                await asyncio.Event().wait()
+            finally:
+                state["cancelled"] += 1
+                state["order"].append("heartbeat_cancelled")
+
+        async def register(call_id: str, **_: Any) -> bool:
+            return True
+
+        async def unregister(call_id: str) -> bool:
+            state["order"].append("unregistered")
+            return True
+
+        monkeypatch.setattr("app.api.telephony_ws.heartbeat_call", fake_heartbeat)
+        monkeypatch.setattr("app.api.telephony_ws.register_call", register)
+        monkeypatch.setattr("app.api.telephony_ws.unregister_call", unregister)
+        return state
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("how_it_ends", ["stop", "drop"])
+    async def test_the_heartbeat_is_cancelled_before_the_entry_is_removed(
+        self, telnyx_env: dict[str, Any], beats: dict[str, Any], how_it_ends: str
+    ) -> None:
+        query = await _place_webhook(telnyx_env)
+        async with ASGIWebSocketClient(
+            app, f"/ws/telephony/telnyx/{telnyx_env['agent'].id}", query_string=query
+        ) as ws:
+            await ws.send_json(
+                {"event": "start", "stream_id": "s", "start": {"call_control_id": CALL_SID}}
+            )
+            await ws.send_json({"event": "media", "media": {"payload": ULAW_FRAME}})
+            await ws.drain(deadline_s=0.5)
+            assert beats["started"] == 1
+            if how_it_ends == "stop":
+                await ws.send_json({"event": "stop"})
+            else:
+                await ws.disconnect()
+            await ws.drain(deadline_s=0.5)
+
+        assert beats["cancelled"] == 1
+        assert beats["order"] == ["heartbeat_cancelled", "unregistered"]
+        assert live_sockets() == 0
+
+
+class TestWorkerCount:
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("GUNICORN_WORKERS", raising=False)
+        monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+
+    def test_gunicorn_workers_wins_then_web_concurrency(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("WEB_CONCURRENCY", "3")
+        assert call_admission.worker_count() == 3
+        monkeypatch.setenv("GUNICORN_WORKERS", "5")
+        assert call_admission.worker_count() == 5
+        monkeypatch.setenv("GUNICORN_WORKERS", "")  # compose passes it blank
+        assert call_admission.worker_count() == 3
+
+    def test_unset_assumes_one_worker_and_the_startup_says_so(self) -> None:
+        assert call_admission.worker_count() == 1
+        with structlog.testing.capture_logs() as logs:
+            call_admission.log_startup()
+        assert any(e["event"] == "call_admission_assumes_one_worker" for e in logs)
+
+    def test_a_configured_count_has_no_assumption_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GUNICORN_WORKERS", "4")
+        with structlog.testing.capture_logs() as logs:
+            call_admission.log_startup()
+        assert not any(e["event"] == "call_admission_assumes_one_worker" for e in logs)
+
+    @pytest.mark.parametrize("bad", ["many", "0", "-2", "1.5"])
+    def test_a_bad_value_is_logged_as_an_error_not_swallowed(
+        self, monkeypatch: pytest.MonkeyPatch, bad: str
+    ) -> None:
+        monkeypatch.setenv("GUNICORN_WORKERS", bad)
+        with structlog.testing.capture_logs() as logs:
+            assert call_admission.worker_count() == 1
+        errors = [e for e in logs if e["event"] == "call_admission_bad_worker_count"]
+        assert errors
+        assert errors[0]["log_level"] == "error"
+        assert errors[0]["value"] == bad
+
+
+class TestSlowRedis:
+    @pytest.mark.asyncio
+    async def test_a_hanging_count_admits_within_the_bound(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def hang() -> int:
+            await asyncio.Event().wait()
+            return 10_000
+
+        monkeypatch.setattr(call_admission, "get_call_count", hang)
+        monkeypatch.setattr(settings, "CALL_ADMISSION_COUNT_TIMEOUT_S", 0.1)
+        with structlog.testing.capture_logs() as logs:
+            started = asyncio.get_running_loop().time()
+            refused = await asyncio.wait_for(webhook_at_capacity(), timeout=2)
+            elapsed = asyncio.get_running_loop().time() - started
+        assert refused is False
+        assert elapsed < 1.0
+        assert any(e["event"] == "call_admission_count_timeout" for e in logs)
+
+
+class TestRefusedCallRows:
+    @pytest.mark.asyncio
+    async def test_a_status_callback_for_a_call_refused_at_the_webhook_makes_no_row(
+        self, telnyx_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _count_is(monkeypatch, 2)
+        _assert_busy((await _telnyx_webhook(telnyx_env)).text)
+        body = (
+            f"CallSid={CALL_SID}&CallStatus=completed&CallDuration=3"
+            f"&From={CALLER_NUMBER.replace('+', '%2B')}&To={TELNYX_NUMBER.replace('+', '%2B')}"
+        ).encode()
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="https://voice.example.com"
+        ) as client:
+            response = await client.post(
+                "/webhooks/telnyx/status",
+                content=body,
+                headers={
+                    "content-type": "application/x-www-form-urlencoded",
+                    **telnyx_env["sign"](body),
+                },
+            )
+        assert response.status_code == 200
+        assert await _rows(telnyx_env, CALL_SID) == []
+
+    @pytest.mark.asyncio
+    async def test_twilio_status_callback_for_a_refused_call_makes_no_row(
+        self, twilio_ready: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _count_is(monkeypatch, 2)
+        _assert_busy((await _twilio_webhook()).text)
+        params = {"CallSid": TWILIO_SID, "CallStatus": "completed", "CallDuration": "3"}
+        path = "/webhooks/twilio/status"
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://internal:8000"
+        ) as client:
+            response = await client.post(
+                path,
+                content=urlencode(params).encode(),
+                headers={
+                    "content-type": "application/x-www-form-urlencoded",
+                    "X-Twilio-Signature": _signature(f"{PUBLIC_ORIGIN}{path}", params),
+                },
+            )
+        assert response.status_code == 200
+        async with app.dependency_overrides[get_db_scope]()() as session:
+            rows = (
+                await session.execute(
+                    select(CallRecord).where(CallRecord.provider_call_id == TWILIO_SID)
+                )
+            ).scalars()
+            assert list(rows) == []
+
+    @pytest.mark.asyncio
+    async def test_a_socket_refused_row_stays_failed_and_fires_no_qa(
+        self, telnyx_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        qa: list[Any] = []
+
+        async def fake_qa(call_id: Any) -> None:
+            qa.append(call_id)
+
+        monkeypatch.setattr("app.api.telephony.trigger_qa_evaluation", fake_qa)
+        monkeypatch.setattr(settings, "MAX_ACTIVE_CALLS_PER_WORKER", 1)
+        query = await _place_webhook(telnyx_env)
+        held = SocketSlot()
+        assert held.acquire()
+        try:
+            async with ASGIWebSocketClient(
+                app, f"/ws/telephony/telnyx/{telnyx_env['agent'].id}", query_string=query
+            ) as ws:
+                await ws.drain(deadline_s=1.0)
+        finally:
+            held.release()
+        (row,) = await _rows(telnyx_env, CALL_SID)
+        assert row.status == CallStatus.FAILED.value
+        assert (row.duration_seconds or 0) == 0
+
+        # The carrier's own hangup callback arrives afterwards and must not
+        # turn the refused call into a completed one.
+        body = f"CallSid={CALL_SID}&CallStatus=completed&CallDuration=0".encode()
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="https://voice.example.com"
+        ) as client:
+            await client.post(
+                "/webhooks/telnyx/status",
+                content=body,
+                headers={
+                    "content-type": "application/x-www-form-urlencoded",
+                    **telnyx_env["sign"](body),
+                },
+            )
+        await asyncio.sleep(0.1)
+        (row,) = await _rows(telnyx_env, CALL_SID)
+        assert row.status == CallStatus.FAILED.value
+        assert qa == []

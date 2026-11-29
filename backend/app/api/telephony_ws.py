@@ -80,7 +80,12 @@ from app.monitoring.metrics import (
 )
 from app.services.call_admission import SOCKET_CAPACITY_CLOSE, SocketSlot
 from app.services.call_context import load_call_context
-from app.services.call_registry import is_shutting_down, register_call, unregister_call
+from app.services.call_registry import (
+    heartbeat_call,
+    is_shutting_down,
+    register_call,
+    unregister_call,
+)
 from app.services.gpt_realtime import GPTRealtimeSession, RealtimeConnectError
 
 router = APIRouter(prefix="/ws/telephony", tags=["telephony-ws"])
@@ -351,11 +356,30 @@ class _CallRegistration:
     """
 
     task: asyncio.Task[bool] | None = None
+    heartbeat: asyncio.Task[None] | None = None
 
     async def start(self, **call: Any) -> bool:
-        """Register; whether the registry took the call (``register_call``'s answer)."""
+        """Register; whether the registry took the call (``register_call``'s answer).
+
+        On success a heartbeat keeps the entry alive; ``stop_heartbeat`` ends it.
+        """
         self.task = asyncio.create_task(register_call(**call), name="call_registration")
-        return await asyncio.shield(self.task)
+        registered = await asyncio.shield(self.task)
+        if registered:
+            self.heartbeat = asyncio.create_task(
+                heartbeat_call(call["call_id"]), name="call_heartbeat"
+            )
+        return registered
+
+    async def stop_heartbeat(self) -> None:
+        """Cancel the heartbeat and wait until it has stopped. Idempotent.
+
+        Called before the entry is removed, so no beat can follow the removal.
+        """
+        beat, self.heartbeat = self.heartbeat, None
+        if beat is not None:
+            beat.cancel()
+            await asyncio.wait({beat})
 
     async def settle(self) -> bool:
         """Wait for the write to land; whether the call is in the registry.
@@ -1171,6 +1195,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         log_exception(log, "twilio_websocket_error", e)
     finally:
         slot.release()
+        await registration.stop_heartbeat()
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
@@ -1714,6 +1739,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         log_exception(log, "telnyx_websocket_error", e)
     finally:
         slot.release()
+        await registration.stop_heartbeat()
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():

@@ -46,6 +46,7 @@ from app.middleware.request_tracing import RequestTracingMiddleware
 from app.middleware.security import SecurityHeadersMiddleware
 from app.monitoring import get_metrics_router, loop_lag
 from app.monitoring.tracing import configure_tracing, shutdown_tracing
+from app.services import call_admission
 from app.services.call_registry import set_shutting_down, wait_for_calls_to_drain
 from app.services.caller_audio import start_audio_expiry_worker, stop_audio_expiry_worker
 from app.services.campaign_worker import start_campaign_worker, stop_campaign_worker
@@ -75,6 +76,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # noqa: PLR0912
     # OpenTelemetry API hands out non-recording spans and every call trace is
     # created and dropped.
     configure_tracing()
+    call_admission.log_startup()
 
     try:
         # Initialize Redis (fatal if fails)

@@ -422,13 +422,21 @@ class Settings(BaseSettings):
     # the bridges' tool grace and database writes, so it must stay well below:
     # a longer drain is cut off by the SIGKILL that follows.
     SHUTDOWN_DRAIN_TIMEOUT: int = 15
-    CALL_REGISTRY_TTL: int = 1800  # 30 minutes TTL for call entries
+    # A registry entry lives this long without a heartbeat. The bridge that owns
+    # the call refreshes it every CALL_REGISTRY_HEARTBEAT_S, so a live call never
+    # expires and a crashed worker's entries clear within this many seconds
+    # (the admission cap counts them, so a long TTL would refuse callers).
+    CALL_REGISTRY_TTL: int = 90
+    CALL_REGISTRY_HEARTBEAT_S: float = 30.0
 
     # Admission cap: live phone calls one gunicorn worker will carry. Past it the
     # answering webhook tells the caller the lines are busy instead of connecting
     # a stream, and a media socket that still arrives is closed. 0 turns the cap
     # off. See app/services/call_admission.py for how the webhook counts.
     MAX_ACTIVE_CALLS_PER_WORKER: int = 20
+    # How long the webhook waits for the registry count. On a timeout the call
+    # is admitted (and a warning logged): a slow Redis must not stall answering.
+    CALL_ADMISSION_COUNT_TIMEOUT_S: float = 1.5
 
     # How long one phone call may run before the bridge ends it (MAX_DURATION).
     # The model provider's own ceiling is 60 minutes; the default leaves room
