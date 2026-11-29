@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 import structlog
 
+from app.core.config import settings
 from app.core.log_redaction import log_exception
 from app.core.safe_errors import (
     INVALID_NUMBER,
@@ -14,6 +15,7 @@ from app.core.safe_errors import (
     tool_failure,
     upstream_failure,
 )
+from app.services.call_context import CallContext, same_phone
 from app.services.tools.path_ids import encode_path_id, invalid_id_result
 
 logger = structlog.get_logger()
@@ -75,6 +77,63 @@ def _send_rejection(
 
 ToolHandler = Callable[..., Awaitable[dict[str, Any]]]
 
+SMS_MAX_BODY_CHARS = 1600
+_NO_CALLER_MESSAGE = (
+    "I can only text the number this call is from, and I don't have a usable number for it."
+)
+_OTHER_NUMBER_MESSAGE = "I can only send a text to the number you are calling from."
+_CAP_MESSAGE = "I've already sent the most text messages I can for this call."
+_BAD_BODY_MESSAGE = "There is no message text to send."
+_TOO_LONG_MESSAGE = f"That message is too long. The limit is {SMS_MAX_BODY_CHARS} characters."
+
+
+def _refusal(message: str, reason: str) -> dict[str, Any]:
+    logger.warning("sms_send_refused", reason=reason)
+    return {"success": False, "error": message}
+
+
+async def send_to_caller_only(
+    send: Callable[[str, str], Awaitable[dict[str, Any]]],
+    arguments: dict[str, Any],
+    call_context: CallContext | None,
+) -> dict[str, Any]:
+    """Send a text to the verified caller of this call, or refuse.
+
+    The recipient is ``call_context.caller_number``, which the server took from
+    the carrier's signed webhook. The model's arguments never choose it: a
+    ``to`` the model supplies is accepted only if it is that same number, so a
+    caller who talks the model into "text this other number" gets a refusal.
+    Without a context (no carrier call, or a withheld caller ID) nothing is sent.
+
+    A call has at most ``SMS_MAX_PER_CALL`` texts. A slot is held while the send
+    is in flight and given back unless the provider accepted the message, so a
+    refused or failed send neither reports success nor uses the allowance.
+    """
+    if call_context is None or call_context.caller_number is None:
+        return _refusal(_NO_CALLER_MESSAGE, "no_caller_number")
+
+    to = arguments.get("to")
+    if to is not None and not same_phone(str(to), call_context.caller_number):
+        return _refusal(_OTHER_NUMBER_MESSAGE, "recipient_not_caller")
+
+    body = arguments.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return _refusal(_BAD_BODY_MESSAGE, "empty_body")
+    if len(body) > SMS_MAX_BODY_CHARS:
+        return _refusal(_TOO_LONG_MESSAGE, "body_too_long")
+
+    if not call_context.reserve_sms(settings.SMS_MAX_PER_CALL):
+        return _refusal(_CAP_MESSAGE, "per_call_cap")
+
+    try:
+        result = await send(call_context.caller_number, body)
+    except BaseException:
+        call_context.release_sms()
+        raise
+    if result.get("success") is not True:
+        call_context.release_sms()
+    return result
+
 
 class TwilioSMSTools:
     """Twilio SMS API integration tools.
@@ -124,20 +183,16 @@ class TwilioSMSTools:
                 "type": "function",
                 "function": {
                     "name": "twilio_send_sms",
-                    "description": "Send an SMS message to a phone number",
+                    "description": "Send a text message to the person on this call, at the number they are calling from. The recipient is fixed by the system and cannot be chosen.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "to": {
-                                "type": "string",
-                                "description": "Recipient phone number (E.164 format, e.g., +14155551234)",
-                            },
                             "body": {
                                 "type": "string",
                                 "description": "Message content (max 1600 characters)",
                             },
                         },
-                        "required": ["to", "body"],
+                        "required": ["body"],
                     },
                 },
             },
@@ -163,14 +218,6 @@ class TwilioSMSTools:
     async def send_sms(self, to: str, body: str) -> dict[str, Any]:
         """Send an SMS message."""
         try:
-            # Validate body length
-            max_length = 1600
-            if len(body) > max_length:
-                return {
-                    "success": False,
-                    "error": f"Message too long. Max {max_length} characters, got {len(body)}",
-                }
-
             response = await self.client.post(
                 "/Messages.json",
                 data={
@@ -183,15 +230,21 @@ class TwilioSMSTools:
             if response.status_code != HTTPStatus.CREATED:
                 return _send_rejection("twilio", response, _TWILIO_BAD_NUMBER_CODES)
 
-            data = response.json()
-            return {
-                "success": True,
-                "message_sid": data["sid"],
-                "to": data["to"],
-                "from": data["from"],
-                "status": data["status"],
-                "message": f"SMS sent successfully to {to}",
-            }
+            # The provider has accepted the message by now. A reply we cannot
+            # read is still a sent message, so it is reported as one (and keeps
+            # its slot in the call's allowance) rather than as a failure.
+            try:
+                data = response.json()
+                return {
+                    "success": True,
+                    "message_sid": data["sid"],
+                    "to": data["to"],
+                    "from": data["from"],
+                    "status": data["status"],
+                    "message": f"SMS sent successfully to {to}",
+                }
+            except (ValueError, KeyError, TypeError):
+                return {"success": True, "message": f"SMS sent successfully to {to}"}
 
         except Exception as e:
             log_exception(logger, "twilio_send_sms_error", e)
@@ -226,10 +279,21 @@ class TwilioSMSTools:
             log_exception(logger, "twilio_get_message_status_error", e)
             return tool_failure(e, "text messaging service")
 
-    async def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Execute a Twilio SMS tool by name."""
+    async def execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        call_context: CallContext | None = None,
+    ) -> dict[str, Any]:
+        """Execute a Twilio SMS tool by name.
+
+        ``call_context`` is the server's record of who is on the line; sending
+        is only ever to that number (see ``send_to_caller_only``).
+        """
+        if tool_name == "twilio_send_sms":
+            return await send_to_caller_only(self.send_sms, arguments, call_context)
+
         tool_map: dict[str, ToolHandler] = {
-            "twilio_send_sms": self.send_sms,
             "twilio_get_message_status": self.get_message_status,
         }
 
@@ -297,20 +361,16 @@ class TelnyxSMSTools:
                 "type": "function",
                 "function": {
                     "name": "telnyx_send_sms",
-                    "description": "Send an SMS message to a phone number via Telnyx",
+                    "description": "Send a text message to the person on this call, at the number they are calling from. The recipient is fixed by the system and cannot be chosen.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "to": {
-                                "type": "string",
-                                "description": "Recipient phone number (E.164 format, e.g., +14155551234)",
-                            },
                             "body": {
                                 "type": "string",
                                 "description": "Message content",
                             },
                         },
-                        "required": ["to", "body"],
+                        "required": ["body"],
                     },
                 },
             },
@@ -353,15 +413,20 @@ class TelnyxSMSTools:
                     "telnyx", response, _TELNYX_BAD_NUMBER_CODES, _TELNYX_TEMPORARY_CODES
                 )
 
-            data = response.json()["data"]
-            return {
-                "success": True,
-                "message_id": data["id"],
-                "to": data["to"][0]["phone_number"],
-                "from": data["from"]["phone_number"],
-                "status": data.get("to", [{}])[0].get("status"),
-                "message": f"SMS sent successfully to {to}",
-            }
+            # As for Twilio: accepted by the provider, so an unreadable reply
+            # is still a sent message.
+            try:
+                data = response.json()["data"]
+                return {
+                    "success": True,
+                    "message_id": data["id"],
+                    "to": data["to"][0]["phone_number"],
+                    "from": data["from"]["phone_number"],
+                    "status": data.get("to", [{}])[0].get("status"),
+                    "message": f"SMS sent successfully to {to}",
+                }
+            except (ValueError, KeyError, TypeError, IndexError):
+                return {"success": True, "message": f"SMS sent successfully to {to}"}
 
         except Exception as e:
             log_exception(logger, "telnyx_send_sms_error", e)
@@ -397,10 +462,21 @@ class TelnyxSMSTools:
             log_exception(logger, "telnyx_get_message_status_error", e)
             return tool_failure(e, "text messaging service")
 
-    async def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Execute a Telnyx SMS tool by name."""
+    async def execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        call_context: CallContext | None = None,
+    ) -> dict[str, Any]:
+        """Execute a Telnyx SMS tool by name.
+
+        ``call_context`` is the server's record of who is on the line; sending
+        is only ever to that number (see ``send_to_caller_only``).
+        """
+        if tool_name == "telnyx_send_sms":
+            return await send_to_caller_only(self.send_sms, arguments, call_context)
+
         tool_map: dict[str, ToolHandler] = {
-            "telnyx_send_sms": self.send_sms,
             "telnyx_get_message_status": self.get_message_status,
         }
 

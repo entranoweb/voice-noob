@@ -208,6 +208,9 @@ class Settings(BaseSettings):
     # Redis unreachable: accept signed webhooks anyway (False, default) or refuse
     # them with 503 (True). See app/core/webhook_replay.py.
     WEBHOOK_REPLAY_FAIL_CLOSED: bool = False
+    # Text messages one phone call may send, to the caller's own number only
+    # (app.services.tools.sms_tools). A cap stops a talked-into loop of texts.
+    SMS_MAX_PER_CALL: int = 2
     # Host names this server may call even though they resolve to a private
     # address (app.core.safe_http). Empty by default. For an operator's own
     # private endpoint only; never a value a customer supplies.

@@ -20,6 +20,7 @@ from app.core.auth import user_id_to_uuid
 from app.core.limits import MARKER_RESERVE, TRANSCRIPT_MAX_CHARS, truncation_marker
 from app.core.log_redaction import describe_value, log_exception, redact_arguments, scrub_text
 from app.core.safe_http import assert_public_url
+from app.services.call_context import CallContext
 from app.services.realtime_models import input_transcription, realtime_model_for_tier
 from app.services.tools.registry import ToolRegistry
 
@@ -191,6 +192,9 @@ class GPTRealtimeSession:
         self.session_id = session_id or str(uuid.uuid4())
         self.connection: Any = None
         self.tool_registry: ToolRegistry | None = None
+        # The verified caller, known only once the carrier's stream announces
+        # the call, which is after ``initialize``; applied to the registry then.
+        self.call_context: CallContext | None = None
         self.client: AsyncOpenAI | None = None
         # Transcript accumulation
         self._transcript_entries: list[TranscriptEntry] = []
@@ -282,10 +286,18 @@ class GPTRealtimeSession:
             self.db, self.user_id, integrations=integrations, workspace_id=self.workspace_id
         )
 
+        self.tool_registry.set_call_context(self.call_context)
+
         # Connect to OpenAI Realtime API
         await self._connect_realtime_api()
 
         self.logger.info("gpt_realtime_session_initialized")
+
+    def set_call_context(self, call_context: CallContext | None) -> None:
+        """Tell the tools who is on the line (server-side, never from the model)."""
+        self.call_context = call_context
+        if self.tool_registry:
+            self.tool_registry.set_call_context(call_context)
 
     async def _connect_realtime_api(self) -> None:
         """Establish connection to OpenAI Realtime API using official SDK."""
