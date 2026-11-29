@@ -43,14 +43,16 @@ import hashlib
 import json
 import os
 import subprocess
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
+from synthiq_caller import completeness
 from synthiq_caller.chain import Chain, variables_in
 from synthiq_caller.clips import OVERRIDES_FILE, ClipBank
-from synthiq_caller.completeness import Unreadable, read_json, read_object
+from synthiq_caller.completeness import Unreadable, read_json, read_runs
 from synthiq_caller.jsonio import write_json
 from synthiq_caller.scenario import Scenario
 
@@ -223,6 +225,7 @@ def open_batch(
     seed: int | None = None,
     started: str = "",
     plan: list[dict[str, Any]] | None = None,
+    settings: dict[str, Any] | None = None,
 ) -> str:
     """Record a batch that is about to start; returns the id its runs must carry.
 
@@ -259,6 +262,10 @@ def open_batch(
         entry["plan"] = {"units": plan}
         entry["status"] = "running"
         entry["held_back"] = []
+    if settings is not None:
+        # What ``batch --resume`` must find unchanged before it places another call.
+        entry["settings"] = settings
+        entry["fingerprint"] = fingerprint(settings)
     _save(root, manifest)
     return entry_id
 
@@ -312,13 +319,10 @@ def record_regrade(
 
 def _runs(directory: Path) -> list[tuple[str, str, str]]:
     """(run file, scenario file, batch id) for every stored run."""
-    found = []
-    for path in sorted(directory.glob("run-*.json")):
-        payload = read_object(path)
-        found.append(
-            (path.name, str(payload.get("scenario_file", "")), str(payload.get("batch", "")))
-        )
-    return found
+    return [
+        (path.name, str(payload.get("scenario_file", "")), str(payload.get("batch", "")))
+        for path, payload in read_runs(directory)
+    ]
 
 
 def run_hashes(directory: str | Path) -> dict[str, dict[str, int]]:
@@ -415,6 +419,207 @@ def plan_units(
     return units
 
 
+def settings_for(
+    args: Any,
+    directory: str | Path,
+    scenarios: list[tuple[str, Scenario]],
+    chains: list[tuple[str, Chain]],
+    bank: ClipBank,
+) -> dict[str, Any]:
+    """Everything about a batch that decides which calls are placed and how they are graded.
+
+    Two batches with equal settings are one test, so ``--resume`` may finish the one with the
+    other's command line. Not in it: where the output goes, pacing (``--settle``,
+    ``--name-budget``) and the order shown on screen.
+    """
+    leg = str(getattr(args, "leg", "") or "")
+    repeats = getattr(args, "repeats", 1)
+    return {
+        "scenarios": scenario_identity(
+            directory, [file for file, _ in scenarios] + [file for file, _ in chains]
+        )["files"],
+        "plan": plan_units(scenarios, chains, repeats),
+        "clips_played_sha256": clip_identity(bank, named_clips(scenarios, chains))["played_sha256"],
+        "leg": leg,
+        "repeats": repeats,
+        "allow_mutating": getattr(args, "allow_mutating", "none"),
+        "seed": getattr(args, "shuffle_seed", None),
+        "target": target_identity(
+            label=getattr(args, "target_label", ""),
+            version=getattr(args, "target_version", ""),
+            agent=getattr(args, "agent", ""),
+            leg=leg,
+            trace="" if getattr(args, "no_trace", False) else (getattr(args, "trace", "") or ""),
+            profile_path=getattr(args, "target", ""),
+        ),
+        "allow": {
+            name: bool(getattr(args, name, False))
+            for name in (
+                "allow_ungradeable",
+                "allow_unverified_clips",
+                "allow_unknown_provenance",
+                "allow_missing_consent",
+            )
+        },
+    }
+
+
+def fingerprint(settings: dict[str, Any]) -> str:
+    """SHA-256 of ``settings`` in one fixed spelling."""
+    text = json.dumps(settings, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
+    if isinstance(value, dict):
+        flat: dict[str, Any] = {}
+        for key, inner in value.items():
+            flat.update(_flatten(inner, f"{prefix}.{key}" if prefix else str(key)))
+        return flat or {prefix: {}}
+    return {prefix: value}
+
+
+def differences(stored: dict[str, Any], now: dict[str, Any]) -> list[str]:
+    """What differs between two settings, one line each, in the words of the command line."""
+    before, after = _flatten(stored), _flatten(now)
+    lines: list[str] = []
+    for key in sorted(set(before) | set(after)):
+        if key == "plan" or key.startswith("plan."):
+            continue  # follows from the scenarios and repeats, which are named below
+        if key.startswith("scenarios."):
+            name = key.removeprefix("scenarios.")
+            if key not in before:
+                lines.append(f"scenario file {name} was added")
+            elif key not in after:
+                lines.append(f"scenario file {name} is gone")
+            elif before[key] != after[key]:
+                lines.append(f"scenario file {name} was edited")
+        elif before.get(key) != after.get(key):
+            lines.append(f"{key}: {before.get(key)!r} when the batch began, {after.get(key)!r} now")
+    if not lines and stored.get("plan") != now.get("plan"):
+        lines.append("plan: the calls to place are not the calls that were planned")
+    return lines
+
+
+class ResumeRefused(ValueError):
+    """``batch --resume`` will not go on: continuing could place calls that are not the batch's."""
+
+
+@dataclass
+class Resume:
+    """What a resumed batch has already done and what is left."""
+
+    entry_id: str
+    remaining: list[dict[str, Any]]
+    skip: set[tuple[str, str, int]]
+    ran: int
+    chains: int
+
+
+def _unit(kind: str, file: Any, repeat: Any) -> tuple[str, str, int]:
+    return kind, str(file), repeat if isinstance(repeat, int) else 0
+
+
+def plan_resume(directory: str | Path, settings: dict[str, Any]) -> Resume:
+    """Work out what is left of an unfinished batch, or raise ``ResumeRefused`` and say why.
+
+    Raises ``completeness.Unreadable`` (naming each file) when a stored file is torn:
+    guessing what a torn run held could place a call twice.
+    """
+    root = Path(directory)
+    shape = completeness.check(root)
+    if shape.status == completeness.ALTERED:
+        raise ResumeRefused(
+            "a stored run is not as the rig wrote it, so what was done cannot be trusted: "
+            + "; ".join(shape.problems[:4])
+        )
+    document = load(root)
+    planned = [
+        e
+        for e in (document or {}).get("entries", [])
+        if e.get("kind") == "batch" and isinstance(e.get("plan"), dict)
+    ]
+    if not planned:
+        raise ResumeRefused(
+            f"nothing to resume: {root} holds no batch with a recorded plan (batches made before "
+            "plans were recorded cannot be resumed)"
+        )
+    entry = planned[-1]
+    batch = str(entry.get("id"))
+    if entry.get("status") == "finished":
+        raise ResumeRefused(
+            f"nothing to resume: batch {batch} in {root} finished; every planned call is "
+            "accounted for"
+        )
+    stored = entry.get("settings")
+    if not isinstance(stored, dict) or not entry.get("fingerprint"):
+        raise ResumeRefused(
+            f"batch {batch} in {root} has no fingerprint of its scenarios and settings (it was "
+            "started before resume existed), so it cannot be checked against this command line; "
+            "start a new directory"
+        )
+    if entry["fingerprint"] != fingerprint(settings) or fingerprint(stored) != fingerprint(
+        settings
+    ):
+        found = differences(stored, settings) or ["the stored fingerprint does not match"]
+        raise ResumeRefused(
+            f"these are not the scenarios and settings batch {batch} began with, so it would not "
+            "be one test: " + "; ".join(found[:6]) + ". Nothing was placed."
+        )
+    done: set[tuple[str, str, int]] = set()
+    cut_off: dict[tuple[str, str, int], int] = {}
+    ran = chains = 0
+    for _path, run in completeness.read_runs(root):
+        if run.get("batch") != batch:
+            continue
+        ran += 1
+        link = run.get("chain")
+        if isinstance(link, dict):
+            key = _unit("chain", link.get("file"), run.get("repeat"))
+            cut_off[key] = cut_off.get(key, 0) + 1
+        else:
+            done.add(_unit("run", run.get("scenario_file"), run.get("repeat")))
+    for _path, chain in completeness.read_runs(root, "chain-*.json"):
+        if chain.get("batch") == batch:
+            chains += 1
+            done.add(_unit("chain", chain.get("chain_file"), chain.get("repeat")))
+    for key, count in sorted(cut_off.items()):
+        if key not in done:
+            raise ResumeRefused(
+                f"chain {key[1]} (repeat {key[2]}) was cut off after {count} stored call(s). "
+                "Resuming it would re-dial calls that already happened and a chain cannot "
+                "continue from the middle; move those run files out and start the chain again "
+                "in a new directory. Nothing was placed."
+            )
+    remaining = [
+        unit
+        for unit in entry["plan"].get("units", [])
+        if _unit(unit.get("kind", "run"), unit.get("file"), unit.get("repeat")) not in done
+    ]
+    return Resume(batch, remaining, done, ran, chains)
+
+
+def reopen_batch(directory: str | Path, resume: Resume, *, argv: list[str], stored: int) -> None:
+    """Mark the batch running again, and record that it was resumed and how much was left."""
+    root = Path(directory)
+    document = load(root)
+    if document is None:
+        raise ResumeRefused(f"{root}: the manifest is gone")
+    for entry in document["entries"]:
+        if entry.get("id") == resume.entry_id:
+            entry["status"] = "running"
+            entry["ended"] = None
+            entry.setdefault("resumes", []).append(
+                {
+                    "at": now(),
+                    "argv": list(argv),
+                    "already_stored": stored,
+                    "to_place": len(resume.remaining),
+                }
+            )
+    _save(root, document)
+
+
 def open_for(
     args: Any,
     out: Path,
@@ -430,6 +635,7 @@ def open_for(
     return open_batch(
         out,
         plan=plan_units(scenarios, chains, repeats),
+        settings=settings_for(args, directory, scenarios, chains, bank),
         argv=list(getattr(args, "argv_raw", [])),
         scenarios=scenario_identity(
             directory, [file for file, _ in scenarios] + [file for file, _ in chains]

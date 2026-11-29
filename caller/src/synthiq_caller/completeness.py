@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,13 +73,60 @@ def read_object(path: Path) -> dict[str, Any]:
     return data
 
 
-def read_run(path: Path) -> dict[str, Any]:
-    """A stored run: an object, and if it carries a grade, a grade that is an object."""
+def read_run(path: Path, need: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A stored run: an object, and if it carries a grade, a grade that is an object.
+
+    ``need`` names the parts the caller cannot do without (``"record"``, ``"grade"``): a
+    file that parses but lacks them is torn or foreign, and is named, not met as a KeyError.
+    """
     data = read_object(path)
     grade = data.get("grade")
     if grade is not None and not isinstance(grade, dict):
         raise Unreadable(f"{path}: 'grade' is not an object")
+    for part in need:
+        if not isinstance(data.get(part), dict):
+            raise Unreadable(f"{path}: has no '{part}' object (not a complete stored run)")
     return data
+
+
+def joined(problems: list[str]) -> Unreadable:
+    """One ``Unreadable`` that names every file in ``problems`` with its reason."""
+    if len(problems) == 1:
+        return Unreadable(problems[0])
+    return Unreadable(
+        f"{len(problems)} stored file(s) cannot be read:\n" + "\n".join(f"  {p}" for p in problems)
+    )
+
+
+def read_each(
+    paths: list[Path], reader: Callable[[Path], dict[str, Any]], problems: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Read every file; what cannot be read is added to ``problems`` and does not stop the rest."""
+    found: dict[str, dict[str, Any]] = {}
+    for path in paths:
+        try:
+            found[path.name] = reader(path)
+        except Unreadable as error:
+            problems.append(str(error))
+    return found
+
+
+def read_runs(
+    directory: str | Path, pattern: str = "run-*.json", need: tuple[str, ...] = ()
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Every stored run of ``directory``, in file order, or an ``Unreadable`` that names each
+    file that could not be read and why (not just the first)."""
+    root = Path(directory)
+    problems: list[str] = []
+    found: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted(root.glob(pattern)):
+        try:
+            found.append((path, read_run(path, need)))
+        except Unreadable as error:
+            problems.append(str(error))
+    if problems:
+        raise joined(problems)
+    return found
 
 
 def digest(payload: dict[str, Any]) -> str:
@@ -214,11 +262,20 @@ def check(directory: str | Path) -> Completeness:
     from synthiq_caller import manifest  # late: manifest reads files through this module
 
     root = Path(directory)
-    runs = {path.name: read_run(path) for path in sorted(root.glob("run-*.json"))}
-    chains = {path.name: read_object(path) for path in sorted(root.glob("chain-*.json"))}
+    unreadable: list[str] = []  # every file that cannot be read, so one pass names them all
+    runs = read_each(sorted(root.glob("run-*.json")), read_run, unreadable)
+    chains = read_each(sorted(root.glob("chain-*.json")), read_object, unreadable)
     held = root / "batch.json"
-    summary = read_object(held) if held.exists() else None
-    document = manifest.load(root)
+    summary = None
+    if held.exists():
+        summary = read_each([held], read_object, unreadable).get("batch.json")
+    document = None
+    try:
+        document = manifest.load(root)
+    except Unreadable as error:
+        unreadable.append(str(error))
+    if unreadable:
+        raise joined(unreadable)
     entries = [e for e in (document or {}).get("entries", []) if e.get("kind") == "batch"]
     planned_entries = [e for e in entries if isinstance(e.get("plan"), dict)]
     ids = {str(e.get("id")) for e in planned_entries}

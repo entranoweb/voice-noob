@@ -37,11 +37,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import json
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -56,7 +55,7 @@ from synthiq_caller.chain import (
     variables_in,
 )
 from synthiq_caller.clips import ClipBank, ClipExcluded
-from synthiq_caller.completeness import read_object, read_run
+from synthiq_caller.completeness import Unreadable, read_json, read_object, read_run, read_runs
 from synthiq_caller.director import Director, RunRecord
 from synthiq_caller.external import ExternalFailed, run_blocking, safe_id
 from synthiq_caller.grading import Grade, grade
@@ -253,8 +252,11 @@ class NameBudget:
         if self.clock is time.monotonic:
             self.clock = time.time  # a file outlives the process; so must its clock
         if self.path.exists():
-            stored = json.loads(self.path.read_text(encoding="utf-8"))
-            self._used = {str(k): [float(t) for t in v] for k, v in stored.items()}
+            stored = read_json(self.path)  # a torn file is named, not a bare parse error
+            try:
+                self._used = {str(k): [float(t) for t in v] for k, v in stored.items()}
+            except (AttributeError, TypeError, ValueError) as error:
+                raise Unreadable(f"{self.path}: not a name budget file ({error})") from error
 
     @staticmethod
     def key(name: str) -> str:
@@ -469,7 +471,13 @@ async def run_batch(
     batch_id: str = "",
     result: BatchResult | None = None,
     write_tools: Sequence[str] | None = None,
+    skip: Collection[tuple[str, str, int]] = (),
 ) -> BatchResult:
+    """Place every call of ``scenarios`` and ``chains`` ``repeats`` times.
+
+    ``skip`` holds calls to leave out, as ``("run" | "chain", file, repeat)``: a resumed batch
+    names the ones it already stored, so that no completed call is placed again.
+    """
     if allow_mutating not in ALLOWED:
         raise ValueError(f"allow_mutating must be one of {sorted(ALLOWED)}")
     allowed = ALLOWED[allow_mutating]
@@ -862,9 +870,13 @@ async def run_batch(
         one(file, scenario, repeat)
         for repeat in range(1, repeats + 1)
         for file, scenario in scenarios
+        if ("run", file, repeat) not in skip
     ]
     jobs += [
-        one_chain(file, chain, repeat) for repeat in range(1, repeats + 1) for file, chain in chains
+        one_chain(file, chain, repeat)
+        for repeat in range(1, repeats + 1)
+        for file, chain in chains
+        if ("chain", file, repeat) not in skip
     ]
     # Whatever happens to one call, and even if the batch is stopped, its own record is
     # written: a stopped batch says so (``finished`` false) instead of leaving no record.
@@ -887,8 +899,7 @@ async def reread_missing_traces(out: Path, reader: TraceReader, *, every: bool =
     is already stored is never replaced by a failed fetch.
     """
     fetched = 0
-    for path in sorted(out.glob("run-*.json")):
-        payload = read_run(path)
+    for path, payload in read_runs(out, need=("record",)):
         record = RunRecord.from_json(payload["record"])
         old = Trace.from_json(payload["trace"]) if payload.get("trace") else None
         usable = old is not None and not looks_unfinished(old, record)
@@ -917,8 +928,7 @@ def runs_matching(
     files = {file for file, _ in scenarios}
     chain_files = {file for file, _ in chains}
     found = 0
-    for path in sorted(out.glob("run-*.json")):
-        payload = read_run(path)
+    for _path, payload in read_runs(out):
         link = payload.get("chain")
         if link:
             found += link.get("file") in chain_files
@@ -936,8 +946,7 @@ def regrade(out: Path, scenarios: list[tuple[str, Scenario]]) -> int:
     by_file = dict(scenarios)
     changed = 0
     skipped = 0
-    for path in sorted(out.glob("run-*.json")):
-        payload = read_run(path)
+    for path, payload in read_runs(out, need=("record", "grade")):
         scenario = by_file.get(payload.get("scenario_file", ""))
         if scenario is None:
             continue
@@ -985,8 +994,7 @@ def regrade_chains(out: Path, chains: list[tuple[str, Chain]]) -> int:
     by_file = dict(chains)
     changed = 0
     skipped = 0
-    for path in sorted(out.glob("run-*.json")):
-        payload = read_run(path)
+    for path, payload in read_runs(out, need=("record", "grade")):
         link = payload.get("chain")
         chain = by_file.get(link["file"]) if link else None
         call = (
