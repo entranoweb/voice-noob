@@ -172,6 +172,16 @@ def version_lines(baseline: Baseline, now: dict[Any, VersionTally]) -> list[str]
         )
     )
     out.append("  now:      " + ("; ".join(str(g["label"]) for g in here) or "no calls"))
+    out.append("cost (as each call's own trace states it; units are never added together)")
+    if not baseline.agent_versions or not any("cost" in g for g in baseline.agent_versions):
+        out.append("  baseline cost: not recorded (baseline made before cost was kept)")
+    else:
+        for g in baseline.agent_versions:
+            out.append(
+                f"  baseline {g['label']}: {(g.get('cost') or {}).get('text', 'not recorded')}"
+            )
+    for g in here:
+        out.append(f"  now {g['label']}: {g['cost']['text']}")
     if len(baseline.agent_versions) > 1 or len(here) > 1:
         out.append(
             "  WARNING: a side of this comparison reached more than one agent version "

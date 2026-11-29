@@ -28,12 +28,30 @@ Field names are from the providers' reference pages as read on 28 November 2026
 the ElevenLabs conversations are recorded shapes and carry no version fields, so
 the ElevenLabs tests extend them by hand and say so.
 
-R6 (cost per call) adds its own keys to this block. None are here yet.
+Cost (R6) is in the same block, read the same way, from the call's own trace only::
+
+    {"cost_amount": number | None, "cost_unit": "usd" | "cents" | "credits" | None,
+     "cost_final": True | False | None,   # None: nothing says whether it is final
+     "cost_source": "elevenlabs:metadata.cost_fiat" | ... | None,
+     "cost_unknown_reason": str | None}   # always set when cost_amount is None
+
+A missing cost is ``None`` plus a reason, never ``0`` or ``""``. Units are never converted:
+cents stay cents. No provider documents when a cost becomes final, so ``cost_final`` is
+``None`` wherever nothing says so, and ``False`` only when the provider says the usage was
+incomplete (Vapi ``usageComplete: false``): a partial cost, never an exact one. ElevenLabs
+``metadata.cost`` is an integer whose unit the reference page does not give, so it is not
+recorded (not as credits, not as anything). Reference pages, read 29 November 2026:
+https://elevenlabs.io/docs/api-reference/conversations/get,
+https://docs.retellai.com/api-references/get-call,
+https://docs.vapi.ai/api-reference/calls/get.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
+
+COST_UNITS = ("usd", "cents", "credits")
 
 
 def _text(value: Any) -> str | None:
@@ -49,6 +67,42 @@ def _text(value: Any) -> str | None:
     return text or None
 
 
+def cost_block(
+    amount: Any,
+    unit: str,
+    final: bool | None,
+    source: str,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """The cost keys. An amount that is not a plain non-negative number is unknown, not 0."""
+    ok = (
+        isinstance(amount, int | float)
+        and not isinstance(amount, bool)
+        and math.isfinite(amount)
+        and amount >= 0
+        and unit in COST_UNITS
+    )
+    if not ok:
+        return {
+            "cost_amount": None,
+            "cost_unit": None,
+            "cost_final": None,
+            "cost_source": None,
+            "cost_unknown_reason": reason or f"{source} is not a usable amount ({amount!r})",
+        }
+    return {
+        "cost_amount": amount,
+        "cost_unit": unit,
+        "cost_final": final,
+        "cost_source": source,
+        "cost_unknown_reason": None,
+    }
+
+
+def no_cost(reason: str) -> dict[str, Any]:
+    return cost_block(None, "", None, "", reason)
+
+
 def make(
     provider: str | None,
     *,
@@ -58,6 +112,7 @@ def make(
     source: str | None = None,
     reason: str | None = None,
     seen: list[str] | None = None,
+    cost: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One block. A version with no source, or no version with no reason, is not allowed."""
     shown = _text(version)
@@ -71,6 +126,7 @@ def make(
         if shown is not None
         else (reason or "the provider's record does not state a version"),
     }
+    block.update(cost or no_cost("the provider's record was not read for a cost"))
     if seen:
         block["versions_seen"] = seen
     return block
@@ -78,7 +134,21 @@ def make(
 
 def unknown(reason: str, provider: str | None = None) -> dict[str, Any]:
     """No trace, or nothing in it, to read a version from."""
-    return make(provider, reason=reason)
+    return make(provider, reason=reason, cost=no_cost(reason))
+
+
+def elevenlabs_cost(conversation: dict[str, Any]) -> dict[str, Any]:
+    """``metadata.cost_fiat`` (USD, nullable). ``metadata.cost`` has no documented unit: unused."""
+    meta = conversation.get("metadata")
+    fiat = meta.get("cost_fiat") if isinstance(meta, dict) else None
+    if fiat is None:
+        extra = (
+            "; metadata.cost is present but its unit is not documented, so it is not used"
+            if isinstance(meta, dict) and meta.get("cost") is not None
+            else ""
+        )
+        return no_cost("the conversation has no metadata.cost_fiat (null or absent)" + extra)
+    return cost_block(fiat, "usd", None, "elevenlabs:metadata.cost_fiat")
 
 
 def from_elevenlabs(conversation: dict[str, Any]) -> dict[str, Any]:
@@ -88,6 +158,12 @@ def from_elevenlabs(conversation: dict[str, Any]) -> dict[str, Any]:
     When they disagree the call is recorded as unknown with every value seen,
     not as either one.
     """
+    block = _from_elevenlabs_version(conversation)
+    block.update(elevenlabs_cost(conversation))
+    return block
+
+
+def _from_elevenlabs_version(conversation: dict[str, Any]) -> dict[str, Any]:
     top = _text(conversation.get("version_id"))
     branch_top = _text(conversation.get("branch_id"))
     agent = _text(conversation.get("agent_id"))
@@ -148,6 +224,15 @@ def from_elevenlabs(conversation: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def retell_cost(call: dict[str, Any]) -> dict[str, Any]:
+    """``call_cost.combined_cost``, in CENTS."""
+    found = call.get("call_cost")
+    combined = found.get("combined_cost") if isinstance(found, dict) else None
+    if combined is None:
+        return no_cost("the call has no call_cost.combined_cost")
+    return cost_block(combined, "cents", None, "retell:call_cost.combined_cost")
+
+
 def from_retell(call: dict[str, Any]) -> dict[str, Any]:
     version = call.get("agent_version")
     return make(
@@ -156,7 +241,26 @@ def from_retell(call: dict[str, Any]) -> dict[str, Any]:
         version=version,
         source="retell:agent_version",
         reason="the call has no agent_version",
+        cost=retell_cost(call),
     )
+
+
+def _incomplete(node: Any) -> bool:
+    """Any ``usageComplete: false`` anywhere in a ``costs`` list or ``costBreakdown``."""
+    if isinstance(node, dict):
+        return node.get("usageComplete") is False or any(_incomplete(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_incomplete(v) for v in node)
+    return False
+
+
+def _vapi_cost(holders: list[dict[str, Any]]) -> dict[str, Any]:
+    """``cost`` in USD. Incomplete usage anywhere makes it partial (``cost_final`` False)."""
+    amount = next((h["cost"] for h in holders if h.get("cost") is not None), None)
+    if amount is None:
+        return no_cost("the call record has no cost")
+    partial = any(_incomplete(h.get(k)) for h in holders for k in ("costs", "costBreakdown"))
+    return cost_block(amount, "usd", False if partial else None, "vapi:cost")
 
 
 def from_vapi(payload: dict[str, Any]) -> dict[str, Any]:
@@ -180,6 +284,7 @@ def from_vapi(payload: dict[str, Any]) -> dict[str, Any]:
                 return holder[key]
         return None
 
+    cost = _vapi_cost(holders)
     named = [k for k in ("assistant", "squad") if _text(find(f"{k}Id")) is not None]
     # A call that names both is read from whichever has a version; the assistant first.
     named.sort(key=lambda k: _text(find(f"{k}Version")) is None)
@@ -194,10 +299,12 @@ def from_vapi(payload: dict[str, Any]) -> dict[str, Any]:
             reason=(
                 f"{kind}Version is null: the call follows the latest {kind}, which is not a version"
             ),
+            cost=cost,
         )
     return make(
         "vapi",
         reason="the call names no assistantId or squadId (an inline assistant, or not given)",
+        cost=cost,
     )
 
 

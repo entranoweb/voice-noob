@@ -650,6 +650,9 @@ _KEEP_KEYS = frozenset(
         "branch_id",
         "version_source",
         "versions_seen",
+        # What the call cost, and where that was read: numbers and field names, not speech.
+        "cost_unit",
+        "cost_source",
     }
 )
 # The parts of a stored result that can hold what someone said, heard or typed.

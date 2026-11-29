@@ -639,6 +639,7 @@ def _versions(card: dict[str, Any]) -> list[str]:
                 ("Graded", True),
                 ("Passed", True),
                 ("Failed", True),
+                ("Cost (per unit; never added across units)", False),
             ],
             [
                 [
@@ -649,6 +650,7 @@ def _versions(card: dict[str, Any]) -> list[str]:
                     str(v["graded"]),
                     str(v["passed"]),
                     str(v["failed"]),
+                    _e(v["cost"]["text"]),
                 ]
                 for v in versions
             ],
