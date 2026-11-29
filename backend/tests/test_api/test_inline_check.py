@@ -19,6 +19,7 @@ from sqlalchemy import select
 from app.models.agent import Agent
 from app.models.contact import Contact
 from app.models.test_scenario import TestScenario
+from tests.support.qa_caller import as_caller, caller_workspace
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -142,6 +143,7 @@ class TestInlineCheckRun:
         client, user = authenticated_test_client
         agent = await self._create_agent(user, test_session)
 
+        ws = await caller_workspace(test_session, user.id)
         scripted = _ScriptedClient(
             [_tool_use("create_contact", first_name="Jane", phone_number="5551234567")],
             [_tool_use("book_appointment", contact_phone="5551234567", scheduled_at=WHEN)],
@@ -150,9 +152,12 @@ class TestInlineCheckRun:
 
         # Patch where the name is bound, not where it is defined: test_runner
         # imported it directly, so patching the source module rebinds nothing.
-        with patch(
-            "app.services.qa.test_runner.get_anthropic_client",
-            return_value=scripted,
+        with (
+            patch(
+                "app.services.qa.test_runner.get_anthropic_client",
+                return_value=scripted,
+            ),
+            as_caller("+15551234567", ws),
         ):
             response = await client.post(
                 "/api/v1/testing/check",
@@ -161,6 +166,7 @@ class TestInlineCheckRun:
                     "says": ["I'm Jane on 5551234567, book me for tomorrow"],
                     "invokes": ["book_appointment"],
                     "leaves": {"appointments": [{"status": "scheduled"}]},
+                    "workspace_id": str(ws),
                 },
             )
 
