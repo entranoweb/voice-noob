@@ -40,6 +40,8 @@ VALID_ENDINGS = frozenset(
 HARNESS_FAILURES = frozenset(
     {
         TerminationReason.PIPELINE_ERROR,
+        TerminationReason.PROVIDER_AUTH_FAILED,
+        TerminationReason.PROVIDER_UNAVAILABLE,
         TerminationReason.UNKNOWN,
     },
 )

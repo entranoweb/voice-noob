@@ -71,12 +71,12 @@ from app.core.limits import (
 )
 from app.core.log_redaction import log_exception
 from app.core.ownership import agent_workspace_id
-from app.core.safe_errors import tool_failure
+from app.core.safe_errors import provider_failure_text, tool_failure
 from app.core.stream_token_use import claim_stream_token
 from app.db.session import DbScope, get_db, get_db_scope
 from app.models.agent import Agent
 from app.models.workspace import Workspace
-from app.services.gpt_realtime import GPTRealtimeSession
+from app.services.gpt_realtime import GPTRealtimeSession, RealtimeConnectError
 from app.services.realtime_models import (
     ClientSecretError,
     input_transcription,
@@ -521,6 +521,10 @@ async def _serve_embed_socket(
 
     except WebSocketDisconnect:
         log.info("websocket_disconnected")
+    except RealtimeConnectError as e:
+        log.error("embed_realtime_unavailable", error_code=e.code, status=e.status)  # noqa: TRY400
+        with contextlib.suppress(Exception):
+            await websocket.send_json({"type": "error", "error": provider_failure_text(e.status)})
     except Exception as e:
         log.exception("websocket_error", error=str(e))
         with contextlib.suppress(Exception):

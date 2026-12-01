@@ -422,8 +422,12 @@ async def _close_call_record(
     duration_seconds: float,
     db_scope: DbScope,
     log: Any,
+    failure_reason: TerminationReason | None = None,
 ) -> None:
     """End the call's row now that its stream has ended, unless a callback did.
+
+    ``failure_reason`` is why a call that failed before its conversation ended
+    (the model could not be opened): written to the row beside the close.
 
     Never raises: the call is over, and a database that fails here must not
     change how the socket is torn down. It runs on a session of its own, so
@@ -441,6 +445,10 @@ async def _close_call_record(
                 failed=failed,
                 duration_seconds=max(0, round(duration_seconds)),
             )
+            if failure_reason is not None:
+                await save_termination_reason(
+                    record_key, failure_reason, db, log, uuid.UUID(agent_id)
+                )
         log.info("call_record_closed_on_stream_end", closed=closed, failed=failed)
     except Exception:
         log_exception(log, "call_record_close_failed", None)
@@ -815,6 +823,13 @@ def _record_transcript_event(
         return True
 
     return False
+
+
+def _connect_failure_reason(error: RealtimeConnectError) -> TerminationReason:
+    """The fixed reason a refused Realtime handshake is recorded under."""
+    if error.key_refused:
+        return TerminationReason.PROVIDER_AUTH_FAILED
+    return TerminationReason.PROVIDER_UNAVAILABLE
 
 
 async def _close_for_unavailable_model(
@@ -1715,9 +1730,12 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         log.info("twilio_websocket_disconnected")
     except RealtimeConnectError as e:
         call_failed = True
+        termination = _connect_failure_reason(e)
         await _close_for_unavailable_model(websocket, log, e)
     except Exception as e:
         call_failed = True
+        if termination is TerminationReason.UNKNOWN:
+            termination = TerminationReason.PIPELINE_ERROR
         log_exception(log, "twilio_websocket_error", e)
     finally:
         slot.release()
@@ -1759,6 +1777,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                 duration_seconds=call_duration,
                 db_scope=db_scope,
                 log=log,
+                failure_reason=termination if call_failed else None,
             )
         log.info("twilio_websocket_closed", stream_sid=stream_sid, call_sid=call_sid)
 
@@ -2302,9 +2321,12 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         log.info("telnyx_websocket_disconnected")
     except RealtimeConnectError as e:
         call_failed = True
+        termination = _connect_failure_reason(e)
         await _close_for_unavailable_model(websocket, log, e)
     except Exception as e:
         call_failed = True
+        if termination is TerminationReason.UNKNOWN:
+            termination = TerminationReason.PIPELINE_ERROR
         log_exception(log, "telnyx_websocket_error", e)
     finally:
         slot.release()
@@ -2350,6 +2372,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 duration_seconds=call_duration,
                 db_scope=db_scope,
                 log=log,
+                failure_reason=termination if call_failed else None,
             )
 
         # Only for a call that actually carried something: a stream that

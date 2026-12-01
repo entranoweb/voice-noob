@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import random
+import re
 import time
 import types
 import uuid
@@ -19,7 +20,7 @@ from openai.types.realtime.realtime_session_create_request import (
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app.api.integrations import get_workspace_integrations
 from app.api.settings import get_user_api_keys
@@ -63,6 +64,11 @@ class RealtimeConnectError(Exception):
         self.code = code
         self.status = status
 
+    @property
+    def key_refused(self) -> bool:
+        """The provider refused the workspace's credentials (401 or 403)."""
+        return self.status in (401, 403)
+
 
 def _handshake_status(exc: BaseException) -> int | None:
     """HTTP status of a rejected handshake, or None for any other error.
@@ -87,6 +93,20 @@ def _handshake_error_code(exc: InvalidStatus) -> str:
         if isinstance(code, str) and code:
             return code[:64]
     return f"handshake_http_{exc.response.status_code}"
+
+
+def _closed_during_setup(exc: ConnectionClosed) -> RealtimeConnectError:
+    """A socket the provider closed while the session was being configured.
+
+    The reason is the provider's own short word (``invalid_request_error.
+    invalid_api_key``); only its last dotted part, restricted to word
+    characters, is kept as the code. A refused key is a 401 for everything
+    downstream; any other close is a connection that did not hold.
+    """
+    reason = exc.rcvd.reason if exc.rcvd is not None else ""
+    word = reason.rsplit(".", 1)[-1]
+    code = word[:64] if re.fullmatch(r"\w+", word) else "ws_closed_during_setup"
+    return RealtimeConnectError(code, 401 if code == "invalid_api_key" else None)
 
 
 def _is_retryable_handshake_error(exc: BaseException) -> bool:
@@ -498,8 +518,15 @@ class GPTRealtimeSession:
 
             self.logger.info("realtime_connection_established")
 
-            # Configure session with internal tools
-            await self._configure_session()
+            # Configure session with internal tools. A provider that refuses the
+            # key does so here, after the upgrade: it closes the socket (3000,
+            # "invalid_request_error.invalid_api_key") rather than failing it.
+            try:
+                await self._configure_session()
+            except ConnectionClosed as exc:
+                error = _closed_during_setup(exc)
+                record_fatal_provider_error(error.code)
+                raise error from exc
 
             self.logger.info("connected_to_openai_realtime")
 
