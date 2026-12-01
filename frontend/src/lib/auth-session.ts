@@ -31,12 +31,17 @@ export type RefreshResult = "ok" | "denied" | "unavailable";
 
 let inflightRefresh: Promise<RefreshResult> | null = null;
 
-async function requestRefresh(): Promise<RefreshResult> {
+async function requestRefresh(attempt = 1): Promise<RefreshResult> {
   try {
     const response = await fetch(`${API_BASE}/api/v1/auth/refresh`, {
       method: "POST",
       credentials: "include",
     });
+    // 409: another tab of this browser spent the cookie a moment ago. Its response has
+    // set the new cookie by now, so asking again (once) sends that one.
+    if (response.status === 409) {
+      return attempt === 1 ? await requestRefresh(2) : "unavailable";
+    }
     if (response.status === 401 || response.status === 403) return "denied";
     if (!response.ok) return "unavailable";
     const data = (await response.json()) as { access_token?: unknown };

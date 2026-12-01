@@ -71,6 +71,32 @@ describe("refreshAccessToken", () => {
   });
 });
 
+describe("a refresh that lost a race with another tab", () => {
+  it("asks again once after a 409 and uses the answer", async () => {
+    let n = 0;
+    const { calls } = installApi(async () => {
+      n += 1;
+      return n === 1
+        ? json(409, { detail: "Refresh in progress" })
+        : json(200, { access_token: "fresh" });
+    });
+
+    expect(await refreshAccessToken()).toBe("ok");
+
+    expect(refreshCalls(calls)).toBe(2);
+    expect(localStorage.getItem("access_token")).toBe("fresh");
+  });
+
+  it("gives up after a second 409 without logging out", async () => {
+    const { calls } = installApi(async () => json(409, { detail: "Refresh in progress" }));
+
+    expect(await refreshAccessToken()).toBe("unavailable");
+
+    expect(refreshCalls(calls)).toBe(2);
+    expect(localStorage.getItem("access_token")).toBe("stale");
+  });
+});
+
 describe("a 401 on an ordinary request", () => {
   it("fetch clients: five parallel 401s cause one refresh and each request is repeated once", async () => {
     const { calls } = installApi(async () => json(200, { access_token: "fresh" }));

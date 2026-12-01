@@ -19,8 +19,10 @@ from app.core.limiter import limiter, require_rate_limit_store
 from app.db.session import get_db
 from app.models.user import User
 from app.services.refresh_tokens import (
+    ConcurrentRefreshError,
     InvalidRefreshTokenError,
     issue_refresh_token,
+    purge_expired_refresh_tokens,
     revoke_refresh_family,
     rotate_refresh_token,
 )
@@ -291,6 +293,7 @@ async def login(
         )
 
     access_token = create_access_token(user.id)
+    await purge_expired_refresh_tokens(db, user.id)
     _set_session_cookies(response, await issue_refresh_token(db, user.id))
     await record_audit(
         db,
@@ -315,8 +318,12 @@ def _session_expired() -> JSONResponse:
     return expired
 
 
-@router.post("/refresh", response_model=TokenResponse)
+@router.post(
+    "/refresh", response_model=TokenResponse, dependencies=[Depends(require_rate_limit_store)]
+)
+@limiter.limit("30/minute")  # Generous: one call per tab per 15 minutes is normal
 async def refresh(
+    request: Request,  # Required for rate limiter
     response: Response,
     db: AsyncSession = Depends(get_db),
     refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
@@ -329,6 +336,11 @@ async def refresh(
         return _session_expired()
     try:
         user_id, next_token = await rotate_refresh_token(db, refresh_token)
+    except ConcurrentRefreshError:
+        # Another tab spent this cookie a moment ago; its response carries the new one.
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT, content={"detail": "Refresh in progress"}
+        )
     except InvalidRefreshTokenError:
         return _session_expired()
     user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()

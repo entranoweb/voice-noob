@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -15,8 +15,20 @@ from app.models.refresh_token import RefreshToken
 logger = structlog.get_logger()
 
 
+# A token spent this recently, and still the family's most recent spent one, is
+# a second tab holding the cookie the first tab just replaced, not a thief.
+REFRESH_GRACE_SECONDS = 30
+
+
 class InvalidRefreshTokenError(Exception):
     """The token is unknown, expired, revoked or was already used."""
+
+
+class ConcurrentRefreshError(Exception):
+    """The token was spent a moment ago by another request of the same browser.
+
+    The family stays alive: the browser now holds the newer cookie and can retry.
+    """
 
 
 def _hash(raw: str) -> str:
@@ -53,10 +65,36 @@ async def _revoke_family(db: AsyncSession, family_id: uuid.UUID) -> None:
     )
 
 
+async def _is_recent_previous(db: AsyncSession, token: RefreshToken, now: datetime) -> bool:
+    """Whether ``token`` is the family's latest spent token and was spent within the grace window."""
+    await db.refresh(token)
+    if token.used_at is None or now - _aware(token.used_at) > timedelta(
+        seconds=REFRESH_GRACE_SECONDS
+    ):
+        return False
+    latest = await db.execute(
+        select(RefreshToken.id)
+        .where(RefreshToken.family_id == token.family_id, RefreshToken.used_at.is_not(None))
+        .order_by(RefreshToken.used_at.desc())
+        .limit(1)
+    )
+    return latest.scalar_one() == token.id
+
+
+async def purge_expired_refresh_tokens(db: AsyncSession, user_id: int) -> None:
+    """Delete this user's expired rows (revoked ones included); the caller commits."""
+    await db.execute(
+        delete(RefreshToken).where(
+            RefreshToken.user_id == user_id, RefreshToken.expires_at < datetime.now(UTC)
+        )
+    )
+
+
 async def rotate_refresh_token(db: AsyncSession, raw: str) -> tuple[int, str]:
     """Spend ``raw`` and return ``(user_id, next_token)``.
 
-    Raises ``InvalidRefreshTokenError``. Presenting a token that was already
+    Raises ``ConcurrentRefreshError`` for the previous token inside the grace window
+    (nothing is revoked), else ``InvalidRefreshTokenError``. Presenting a token that was already
     spent revokes its whole family before raising.
     """
     result = await db.execute(select(RefreshToken).where(RefreshToken.token_hash == _hash(raw)))
@@ -73,6 +111,8 @@ async def rotate_refresh_token(db: AsyncSession, raw: str) -> tuple[int, str]:
         .values(used_at=now)
     )
     if spent.rowcount == 0:  # type: ignore[attr-defined]
+        if await _is_recent_previous(db, token, now):
+            raise ConcurrentRefreshError
         await _revoke_family(db, token.family_id)
         await db.commit()
         logger.warning("refresh_token_reuse", user_id=token.user_id)
