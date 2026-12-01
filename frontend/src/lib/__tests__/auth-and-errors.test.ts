@@ -64,3 +64,21 @@ describe("tierToSend", () => {
     expect(tierToSend("premium", "balanced")).toBeUndefined();
   });
 });
+
+describe("formatApiError with a phone-number validation error", () => {
+  it("shows the message of a 422 detail list, not [object Object]", () => {
+    const detail = [
+      {
+        type: "phone_number_no_plus",
+        loc: ["body", "to_number"],
+        msg: "Use international format with a leading + and country code, e.g. +447700900123",
+        input: "15551234567",
+      },
+    ];
+    const text = formatApiError(detail, "Failed to initiate call");
+    expect(text).toBe(
+      "to_number: Use international format with a leading + and country code, e.g. +447700900123"
+    );
+    expect(text).not.toContain("[object Object]");
+  });
+});

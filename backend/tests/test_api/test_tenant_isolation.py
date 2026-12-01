@@ -321,18 +321,26 @@ class TestPhoneNumberAssignment:
         assert response.json()["assigned_agent_id"] == str(world.alice.agent.id)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("spelling", [BOB_NUMBER])
-    async def test_a_second_account_cannot_register_a_held_number(
-        self, world: World, spelling: str
-    ) -> None:
-        # The bare-digit spelling is no longer reachable here: it is refused as
-        # not E.164 (422) before the ownership check, so it is never registered.
+    async def test_a_second_account_cannot_register_a_held_number(self, world: World) -> None:
         await _register_number(world, world.bob, BOB_NUMBER)
 
         response = await world.client.post(
             "/api/v1/phone-numbers",
             headers=world.alice.headers,
-            json={"phone_number": spelling, "provider": "twilio", "provider_id": "PNalice"},
+            json={"phone_number": BOB_NUMBER, "provider": "twilio", "provider_id": "PNalice"},
+        )
+
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_bare_digit_row_still_blocks_the_plus_form(self, world: World) -> None:
+        """Rows stored before E.164 validation may lack the plus; the check is by variants."""
+        await _register_number(world, world.bob, BOB_NUMBER.lstrip("+"))
+
+        response = await world.client.post(
+            "/api/v1/phone-numbers",
+            headers=world.alice.headers,
+            json={"phone_number": BOB_NUMBER, "provider": "twilio", "provider_id": "PNalice"},
         )
 
         assert response.status_code == 409

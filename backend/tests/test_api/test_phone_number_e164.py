@@ -15,7 +15,17 @@ if TYPE_CHECKING:
 
     from app.models.user import User
 
-BAD = ["", "12345", "+1555abc", "+" + "1" * 20, "+0123456789", " 447700900123", "+44 7700 900123"]
+BAD = [
+    "",
+    "12345",
+    "+1555abc",
+    "+" + "1" * 20,
+    "+0123456789",
+    "447700900123",
+    "+44\u0667\u0667\u0660\u0660\u0669\u0660\u0660\u0661\u0662\u0663",
+    "+0",
+    "++447700900123",
+]
 GOOD = "+447700900123"
 UID = "00000000-0000-4000-8000-000000000001"
 
@@ -31,7 +41,35 @@ async def test_register_rejects_malformed_number(
     client, _ = authenticated_test_client
     resp = await client.post("/api/v1/phone-numbers", json=_body(number))
     assert resp.status_code == 422, resp.text
-    assert "E.164" in resp.text
+    assert "E.164" in resp.text or "international format" in resp.text
+
+
+async def test_register_without_plus_says_how_to_fix_it(
+    authenticated_test_client: tuple[AsyncClient, User],
+) -> None:
+    client, _ = authenticated_test_client
+    resp = await client.post("/api/v1/phone-numbers", json=_body("15551234567"))
+    assert resp.status_code == 422
+    assert resp.json()["detail"][0]["msg"] == (
+        "Use international format with a leading + and country code, e.g. +447700900123"
+    )
+
+
+@pytest.mark.parametrize(
+    ("typed", "stored"),
+    [
+        ("+1 (555) 123-4567", "+15551234567"),
+        ("+44.7700.900123", "+447700900123"),
+        ("+44 7700-900-123", "+447700900123"),
+    ],
+)
+async def test_register_removes_visual_separators_only(
+    authenticated_test_client: tuple[AsyncClient, User], typed: str, stored: str
+) -> None:
+    client, _ = authenticated_test_client
+    resp = await client.post("/api/v1/phone-numbers", json=_body(typed))
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["phone_number"] == stored
 
 
 async def test_register_accepts_e164_and_stores_it_as_sent(
