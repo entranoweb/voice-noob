@@ -239,7 +239,7 @@ class TestOkIsNeverInvented:
         assert "timed out" in events[0]["error"]
 
     @pytest.mark.asyncio
-    async def test_a_tool_that_raises_is_recorded_and_still_raises(
+    async def test_a_tool_that_raises_is_recorded_as_failed(
         self,
         authenticated_test_client: tuple[AsyncClient, User],
         maker: async_sessionmaker[AsyncSession],
@@ -252,12 +252,12 @@ class TestOkIsNeverInvented:
             raise RuntimeError("clinic system down for +447700900999")
 
         session.handle_tool_call = boom  # type: ignore[method-assign]
-        with pytest.raises(RuntimeError):
-            await session.handle_function_call_event(_event())
+        result = await session.handle_function_call_event(_event())
 
+        assert result["success"] is False
         events = (await client.get(f"/api/v1/calls/{call.id}")).json()["tool_events"]
         assert [e["ok"] for e in events] == [False]
-        assert events[0]["error"] == "RuntimeError"  # the type, never the message
+        assert "+447700900999" not in json.dumps(events)  # the message is never stored
 
     @pytest.mark.asyncio
     async def test_unparseable_arguments_are_recorded_as_a_failure(
@@ -414,6 +414,56 @@ class TestHangUpAndOrdering:
 
         shared.commit.assert_not_awaited()
         shared.add.assert_not_called()
+
+
+class TestConcurrentToolsOnThePhoneBridge:
+    @pytest.mark.asyncio
+    async def test_two_concurrent_tools_in_one_turn_are_two_records_and_a_restored_answer_adds_none(
+        self,
+        authenticated_test_client: tuple[AsyncClient, User],
+        maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from app.api import telephony_ws
+
+        client, user = authenticated_test_client
+        call = await _make_call(maker, user)
+        session = await _session_on_call(maker, call, user)
+        both_running = asyncio.Event()
+        running = 0
+
+        async def tool(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal running
+            running += 1
+            if running == 2:
+                both_running.set()
+            await asyncio.wait_for(both_running.wait(), 2)  # proves they overlap
+            return {"success": True, "echo": args["arguments"]["n"]}
+
+        session.handle_tool_call = tool  # type: ignore[method-assign]
+
+        async def run_tool(event: Any) -> bool:
+            result = await session.execute_function_call(event)
+            return result.get("action") == "end_call"
+
+        tools = telephony_ws._ToolCalls(
+            realtime_session=session,
+            state=telephony_ws._BridgeState(),
+            log=MagicMock(),
+            run_tool=run_tool,
+            on_end=lambda: None,
+        )
+        tools.start(SimpleNamespace(call_id="a", name="search_customer", arguments='{"n": 1}'))
+        tools.start(SimpleNamespace(call_id="b", name="check_availability", arguments='{"n": 2}'))
+        await asyncio.gather(*tools._tasks)
+
+        # The provider rejects the one answer we asked for; it is asked for again.
+        sent = next(iter(tools._sent))
+        await tools.provider_error(event_id=sent, code="conversation_already_has_active_response")
+        await tools.response_done()
+
+        events = (await client.get(f"/api/v1/calls/{call.id}")).json()["tool_events"]
+        assert sorted(e["tool_name"] for e in events) == ["check_availability", "search_customer"]
+        assert all(e["ok"] for e in events)
 
 
 class TestWhatIsStored:

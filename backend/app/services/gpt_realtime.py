@@ -9,6 +9,7 @@ import types
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any, Self
 
 import structlog
@@ -31,6 +32,7 @@ from app.db.session import DbScope
 from app.monitoring.metrics import record_fatal_provider_error, record_realtime_connect
 from app.services.call_context import CallContext
 from app.services.realtime_models import input_transcription, realtime_model_for_tier
+from app.services.tool_events import record_tool_event
 from app.services.tools.registry import ToolRegistry
 
 logger = structlog.get_logger()
@@ -336,8 +338,11 @@ class GPTRealtimeSession:
                 yield shared  # type: ignore[misc]
 
             self._db_scope: Any = _borrowed
+            # A borrowed session is the caller's own: recording must never commit it.
+            self._recording_scope: DbScope | None = None
         else:
             self._db_scope = db_scope
+            self._recording_scope = db_scope
         self.user_id = user_id  # int for ToolRegistry (Contact queries)
         self.user_id_uuid = user_id_to_uuid(user_id)  # UUID for UserSettings queries
         self.workspace_id = workspace_id  # For workspace-isolated API key lookup
@@ -863,61 +868,100 @@ class GPTRealtimeSession:
                 raw_arguments=describe_value(event.arguments),
                 error=str(e),
             )
-            # Return error to GPT so it can retry
+            # Return error to GPT so it can retry; the record is written after, so a
+            # slow database never delays the reply.
+            try:
+                if self.connection:
+                    await self.connection.conversation.item.create(
+                        item={
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": json.dumps(
+                                {"success": False, "error": "Invalid JSON arguments"}
+                            ),
+                        }
+                    )
+            finally:
+                await record_tool_event(
+                    self._recording_scope,
+                    self.call_context,
+                    tool_name=name,
+                    arguments={"_unparsed": describe_value(event.arguments)},
+                    result={"success": False, "error": "Invalid JSON arguments"},
+                    started_at=datetime.now(UTC),
+                    duration_ms=0,
+                )
+            return {"success": False, "error": "Invalid JSON arguments"}
+
+        # Recorded exactly once per execution, here: every channel's tools (the
+        # phone bridges' concurrent tasks included) come through this function.
+        started_wall = datetime.now(UTC)
+        started_mono = time.monotonic()
+        raised: BaseException | None = None
+        result: dict[str, Any] = {}
+        try:
+            # Execute tool via internal tool registry
+            # The tool as a whole: a stuck CRM must not leave the caller in dead air, and a
+            # result the model never got is a result it cannot tell them about.
+            try:
+                result = await asyncio.wait_for(
+                    self.handle_tool_call({"name": name, "arguments": arguments}),
+                    timeout=settings.TOOL_CALL_TIMEOUT_S,
+                )
+            except TimeoutError:
+                self.logger.error(  # noqa: TRY400 - a timeout has no traceback worth keeping
+                    "tool_call_timeout",
+                    tool_call_id=call_id,
+                    tool_name=name,
+                    timeout_s=settings.TOOL_CALL_TIMEOUT_S,
+                )
+                # Never success: the tool was cancelled part-way, so whether it
+                # took effect is unknown and the model must not say it did.
+                result = {
+                    "success": False,
+                    "error": (
+                        "The action timed out and may not have completed. Tell the caller "
+                        "you could not complete it; do not say it was done."
+                    ),
+                }
+            except Exception as e:
+                # Not a timeout and not a cancel: the tool broke. The model is
+                # waiting on this call's output, so it gets one that says so.
+                log_exception(
+                    self.logger, "tool_call_failed", e, tool_call_id=call_id, tool_name=name
+                )
+                result = {
+                    "success": False,
+                    "error": (
+                        "The action failed and may not have completed. Tell the caller "
+                        "you could not complete it; do not say it was done."
+                    ),
+                }
+
+            # Send result back using SDK
             if self.connection:
                 await self.connection.conversation.item.create(
                     item={
                         "type": "function_call_output",
                         "call_id": call_id,
-                        "output": json.dumps({"success": False, "error": "Invalid JSON arguments"}),
+                        "output": json.dumps(result),
                     }
                 )
-            return {"success": False, "error": "Invalid JSON arguments"}
-
-        # Execute tool via internal tool registry
-        # The tool as a whole: a stuck CRM must not leave the caller in dead air, and a
-        # result the model never got is a result it cannot tell them about.
-        try:
-            result = await asyncio.wait_for(
-                self.handle_tool_call({"name": name, "arguments": arguments}),
-                timeout=settings.TOOL_CALL_TIMEOUT_S,
-            )
-        except TimeoutError:
-            self.logger.error(  # noqa: TRY400 - a timeout has no traceback worth keeping
-                "tool_call_timeout",
-                tool_call_id=call_id,
+        except asyncio.CancelledError as exc:
+            # A hang-up mid-tool: whether it took effect is unknown, so not ok.
+            raised = exc
+            raise
+        finally:
+            # Never raises; written after the output has gone to the model.
+            await record_tool_event(
+                self._recording_scope,
+                self.call_context,
                 tool_name=name,
-                timeout_s=settings.TOOL_CALL_TIMEOUT_S,
-            )
-            # Never success: the tool was cancelled part-way, so whether it
-            # took effect is unknown and the model must not say it did.
-            result = {
-                "success": False,
-                "error": (
-                    "The action timed out and may not have completed. Tell the caller "
-                    "you could not complete it; do not say it was done."
-                ),
-            }
-        except Exception as e:
-            # Not a timeout and not a cancel: the tool broke. The model is
-            # waiting on this call's output, so it gets one that says so.
-            log_exception(self.logger, "tool_call_failed", e, tool_call_id=call_id, tool_name=name)
-            result = {
-                "success": False,
-                "error": (
-                    "The action failed and may not have completed. Tell the caller "
-                    "you could not complete it; do not say it was done."
-                ),
-            }
-
-        # Send result back using SDK
-        if self.connection:
-            await self.connection.conversation.item.create(
-                item={
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": json.dumps(result),
-                }
+                arguments=arguments,
+                result=result,
+                exception=raised,
+                started_at=started_wall,
+                duration_ms=(time.monotonic() - started_mono) * 1000.0,
             )
 
         self.logger.info(
