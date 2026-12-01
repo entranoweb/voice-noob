@@ -111,6 +111,8 @@ class _LiveSession:
         self.tool_started = False
         self.tool_finished = False
         self.tool_cancelled = False
+        self.outputs: list[str] = []
+        self.response_creates: list[list[str]] = []
         type(self).instances.append(self)
 
     def set_call_context(self, call_context: Any) -> None:
@@ -137,7 +139,8 @@ class _LiveSession:
         self.greetings += 1
         return True
 
-    async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
+    async def execute_function_call(self, event: Any) -> dict[str, Any]:
+        """The tool and its function_call_output, without asking for a response."""
         self.tool_started = True
         try:
             await asyncio.sleep(type(self).tool_seconds)
@@ -151,7 +154,18 @@ class _LiveSession:
                     await connection.invalidate()
             raise
         self.tool_finished = True
+        self.outputs.append(getattr(event, "call_id", ""))
         return {"success": True}
+
+    async def request_response(self) -> None:
+        """One ``response.create``; records which outputs it was sent after."""
+        self.response_creates.append(list(self.outputs))
+
+    async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
+        """The real session's tool call: output, then its own response.create."""
+        result = await self.execute_function_call(event)
+        await self.request_response()
+        return result
 
     def add_user_transcript(self, text: str) -> None:
         return None
@@ -589,7 +603,7 @@ class TestModelEnds:
             async def _end_call(event: Any) -> dict[str, Any]:
                 return {"success": True, "action": "end_call", "reason": "done"}
 
-            session.handle_function_call_event = _end_call  # type: ignore[method-assign]
+            session.execute_function_call = _end_call  # type: ignore[method-assign]
             session.connection.push("response.done", response=SimpleNamespace(status="completed"))
 
             assert await _carrier_closed(call) == 1000
@@ -786,6 +800,123 @@ class TestToolInFlightAtTeardown:
 
         assert (await open_call.record()).termination_reason == "max_duration"
         await _no_bridge_tasks_left()
+
+
+async def _frames_until(call: _Call, event: str, *, within_s: float) -> bool:
+    """Whether the carrier is sent a frame of this type within the time."""
+    deadline = time.monotonic() + within_s
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            frame = await call.ws.receive_json(deadline_s=left)
+        except TimeoutError:
+            return False
+        if frame is not None and frame.get("event") == event:
+            return True
+    return False
+
+
+def _function_call(session: _LiveSession, call_id: str, name: str = "lookup") -> None:
+    session.connection.push(
+        "response.function_call_arguments.done", call_id=call_id, name=name, arguments="{}"
+    )
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestToolsDoNotBlockTheEventLoop:
+    @pytest.mark.asyncio
+    async def test_the_caller_cutting_in_during_a_tool_clears_playback_at_once(
+        self, open_call: Any
+    ) -> None:
+        """A tool runs for seconds; barge-in during it must not wait for it."""
+        _LiveSession.tool_seconds = 1.5
+        async with open_call.call() as call:
+            session = _session()
+            session.connection.push(
+                "response.output_audio.delta", delta=ULAW_FRAME, item_id="item-1", content_index=0
+            )
+            _function_call(session, "fc-1")
+            session.connection.push("input_audio_buffer.speech_started")
+
+            assert await _frames_until(call, "clear", within_s=0.7), (
+                "the carrier was not told to drop playback while the tool ran"
+            )
+            await asyncio.sleep(0.05)
+            assert session.tool_started
+            assert not session.tool_finished
+
+    @pytest.mark.asyncio
+    async def test_a_tool_that_raises_does_not_end_the_call(self, open_call: Any) -> None:
+        async with open_call.call() as call:
+            session = _session()
+
+            async def _boom(event: Any) -> dict[str, Any]:
+                raise RuntimeError("tool exploded")
+
+            session.execute_function_call = _boom  # type: ignore[method-assign]
+            _function_call(session, "fc-1")
+            await asyncio.sleep(0.2)
+
+            assert not session.closed.is_set()
+            assert session.response_creates == [], "answered a call that has no output"
+            await call.stop()
+            await _closed_within(session, HANG_UP_BUDGET_S)
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestParallelToolCalls:
+    @pytest.mark.asyncio
+    async def test_two_calls_in_one_response_get_one_response_create_after_both_outputs(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.tool_seconds = 0.05
+        async with open_call.call():
+            session = _session()
+            session.connection.push("response.created")
+            _function_call(session, "fc-1")
+            _function_call(session, "fc-2")
+            await asyncio.sleep(0.3)
+            assert sorted(session.outputs) == ["fc-1", "fc-2"]
+            assert session.response_creates == [], "answered before the response was done"
+
+            session.connection.push("response.done", response=SimpleNamespace(status="completed"))
+            await asyncio.sleep(0.2)
+
+            assert len(session.response_creates) == 1, session.response_creates
+            assert sorted(session.response_creates[0]) == ["fc-1", "fc-2"]
+
+    @pytest.mark.asyncio
+    async def test_a_tool_slower_than_the_response_holds_the_create_until_it_has_output(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.tool_seconds = 0.4
+        async with open_call.call():
+            session = _session()
+            session.connection.push("response.created")
+            _function_call(session, "fc-1")
+            session.connection.push("response.done", response=SimpleNamespace(status="completed"))
+            await asyncio.sleep(0.15)
+            assert session.response_creates == [], "answered before the tool had output"
+
+            await asyncio.sleep(0.6)
+            assert session.response_creates == [["fc-1"]]
+
+    @pytest.mark.asyncio
+    async def test_the_next_response_with_calls_is_answered_again(self, open_call: Any) -> None:
+        _LiveSession.tool_seconds = 0.0
+        done = SimpleNamespace(status="completed")
+        async with open_call.call():
+            session = _session()
+            for call_ids in (["fc-1", "fc-2"], ["fc-3"]):
+                session.connection.push("response.created")
+                for call_id in call_ids:
+                    _function_call(session, call_id)
+                session.connection.push("response.done", response=done)
+                await asyncio.sleep(0.2)
+
+            assert [sorted(c) for c in session.response_creates] == [
+                ["fc-1", "fc-2"],
+                ["fc-1", "fc-2", "fc-3"],
+            ]
 
 
 @pytest.mark.parametrize("open_call", CARRIERS, indirect=True)

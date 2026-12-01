@@ -806,7 +806,28 @@ class GPTRealtimeSession:
             )
 
     async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
-        """Handle function call from GPT Realtime.
+        """Run a function call, send its output, and ask the model to answer.
+
+        For a loop that handles one call at a time. A loop that can see several
+        calls in one response, or that must keep reading events while a tool
+        runs (the phone bridges), uses ``execute_function_call`` and asks for the
+        answer itself with ``request_response``: Realtime allows one active
+        response, so a ``response.create`` after each of two calls loses the
+        second.
+        """
+        result = await self.execute_function_call(event)
+        await self.request_response()
+        return result
+
+    async def request_response(self) -> None:
+        """Ask the model to speak, once the outputs it is waiting for are in."""
+        if self.connection:
+            await self.connection.response.create()
+
+    async def execute_function_call(self, event: Any) -> dict[str, Any]:
+        """Run a function call and send its ``function_call_output`` item.
+
+        Sends no ``response.create``: the caller decides when the model answers.
 
         Args:
             event: Function call event from SDK
@@ -865,6 +886,17 @@ class GPTRealtimeSession:
                     "you could not complete it; do not say it was done."
                 ),
             }
+        except Exception as e:
+            # Not a timeout and not a cancel: the tool broke. The model is
+            # waiting on this call's output, so it gets one that says so.
+            log_exception(self.logger, "tool_call_failed", e, tool_call_id=call_id, tool_name=name)
+            result = {
+                "success": False,
+                "error": (
+                    "The action failed and may not have completed. Tell the caller "
+                    "you could not complete it; do not say it was done."
+                ),
+            }
 
         # Send result back using SDK
         if self.connection:
@@ -875,8 +907,6 @@ class GPTRealtimeSession:
                     "output": json.dumps(result),
                 }
             )
-            # Trigger GPT to generate a response after the function call
-            await self.connection.response.create()
 
         self.logger.info(
             "function_call_completed",

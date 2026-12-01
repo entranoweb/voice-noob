@@ -47,7 +47,7 @@ import contextlib
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -313,6 +313,9 @@ class _BridgeState:
     tools_in_flight: int = 0
     tools_running: list[str] = field(default_factory=list)
     tools_idle: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set when the call has a reason to end, so the bridge notices an ending
+    # decided somewhere other than one of its two direction loops (a tool task).
+    ended: asyncio.Event = field(default_factory=asyncio.Event)
     # True once the model has confirmed the session configuration
     # (``session.updated``). Until then the session still has its defaults,
     # PCM16 at 24 kHz, and anything said on it reaches a phone line as noise.
@@ -331,6 +334,7 @@ class _BridgeState:
     def end(self, reason: TerminationReason) -> None:
         if self.reason is None:
             self.reason = reason
+        self.ended.set()
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
@@ -346,19 +350,25 @@ class _BridgeState:
         self.first_audio_timed = True
         record_first_audio(carrier, tier, time.monotonic() - self.stream_started_at)
 
-    @contextlib.asynccontextmanager
-    async def tool_call(self, name: str = "") -> AsyncIterator[None]:
+    def begin_tool(self, name: str = "") -> None:
         self.tools_in_flight += 1
         self.tools_running.append(name)
         self.tools_idle.clear()
+
+    def end_tool(self, name: str = "") -> None:
+        self.tools_in_flight -= 1
+        self.tools_running.remove(name)
+        self.touch()
+        if self.tools_in_flight == 0:
+            self.tools_idle.set()
+
+    @contextlib.asynccontextmanager
+    async def tool_call(self, name: str = "") -> AsyncIterator[None]:
+        self.begin_tool(name)
         try:
             yield
         finally:
-            self.tools_in_flight -= 1
-            self.tools_running.remove(name)
-            self.touch()
-            if self.tools_in_flight == 0:
-                self.tools_idle.set()
+            self.end_tool(name)
 
 
 # What uvicorn closes every websocket with when the worker is told to stop
@@ -564,6 +574,7 @@ async def _run_bridge(
     """
     carrier_task = asyncio.create_task(carrier(), name="carrier_to_model")
     model_task = asyncio.create_task(model(), name="model_to_carrier")
+    ended_task = asyncio.create_task(state.ended.wait(), name="call_ended")
     tasks = {carrier_task, model_task}
     started = time.monotonic()
     max_s = settings.CALL_MAX_DURATION_S
@@ -593,7 +604,7 @@ async def _run_bridge(
                 timeout = min(timeout, idle_left)
 
             done, _ = await asyncio.wait(
-                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                {*tasks, ended_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
             )
             if not done:
                 continue
@@ -616,9 +627,10 @@ async def _run_bridge(
                     grace_s=settings.CALL_TOOL_GRACE_S,
                 )
     finally:
+        ended_task.cancel()
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(ended_task, *tasks, return_exceptions=True)
 
     with contextlib.suppress(Exception):
         await websocket.close(code=1000, reason="Call ended")
@@ -815,21 +827,119 @@ async def _run_tool_call(
 ) -> bool:
     """Execute a tool the model asked for and record it for the trace.
 
-    Returns whether the tool asked for the call to end.
+    Sends the tool's ``function_call_output`` and nothing else: when the model
+    answers is decided by ``_ToolCalls``. Returns whether the tool asked for the
+    call to end.
     """
     log.info("handling_function_call", tool_call_id=event.call_id, name=event.name)
     started_at = time.monotonic()
     if state is None:
-        result = await realtime_session.handle_function_call_event(event)
+        result = await realtime_session.execute_function_call(event)
     else:
         async with state.tool_call(event.name):
-            result = await realtime_session.handle_function_call_event(event)
+            result = await realtime_session.execute_function_call(event)
     _record_tool_call(turns, event, result, started_at=started_at)
 
     if result.get("action") == "end_call":
         log.info("end_call_action_received", reason=result.get("reason"))
         return True
     return False
+
+
+class _ToolCalls:
+    """Runs a call's tools beside the event loop and sequences the model's answer.
+
+    A tool can take 15 s. Run inline it stops the loop that reads the model's
+    events, so the caller's audio, a barge-in and the provider's errors all wait
+    behind a CRM request. Here each call is a task and the loop keeps reading.
+
+    Realtime holds one active response. A response can carry several function
+    calls; answering each as it finishes (``response.create`` per call) has the
+    second rejected with "conversation already has an active response", so the
+    model replies without that result. The pattern the API documents is: let the
+    response finish, send every call's ``function_call_output``, then send one
+    ``response.create``. So the model is asked to speak only when no call is
+    outstanding AND no response is active; the outputs themselves go out as
+    each tool finishes.
+
+    ``end_call`` is held to the same moment, which is where the loop used to act
+    on it (the ``response.done`` of the response that called the tool).
+    """
+
+    def __init__(
+        self,
+        *,
+        realtime_session: GPTRealtimeSession,
+        state: _BridgeState,
+        log: Any,
+        run_tool: Callable[[Any], Awaitable[bool]],
+        on_end: Callable[[], None],
+    ) -> None:
+        self._session = realtime_session
+        self._state = state
+        self._log = log
+        self._run_tool = run_tool
+        self._on_end = on_end
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._outstanding = 0
+        self._response_active = False
+        self._answer_due = False
+        self._end_requested = False
+
+    def response_created(self) -> None:
+        self._response_active = True
+
+    async def response_done(self) -> None:
+        self._response_active = False
+        await self._settle()
+
+    def start(self, event: Any) -> None:
+        """Begin a tool without waiting for it."""
+        name = str(getattr(event, "name", "") or "")
+        # Counted now, not when the task first runs: a hang-up in between must
+        # still find a tool in flight and give it its grace.
+        self._outstanding += 1
+        self._state.begin_tool(name)
+        task = asyncio.create_task(self._run(event, name), name="tool_call")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _run(self, event: Any, name: str) -> None:
+        try:
+            if await self._run_tool(event):
+                self._end_requested = True
+            self._answer_due = True
+        except Exception as err:
+            # The session turns a failing tool into an output; this is what is
+            # left (the output could not be sent). The call carries on, and the
+            # model is not asked to answer for a result it was never given.
+            log_exception(self._log, "tool_call_task_failed", err, tool_call_id=event.call_id)
+        finally:
+            self._outstanding -= 1
+            self._state.end_tool(name)
+        await self._settle()
+
+    async def _settle(self) -> None:
+        if self._outstanding or self._response_active:
+            return
+        if self._answer_due:
+            self._answer_due = False
+            try:
+                await self._session.request_response()
+            except Exception as err:
+                log_exception(self._log, "tool_response_request_failed", err)
+        if self._end_requested:
+            self._end_requested = False
+            self._log.info("ending_call_after_response_complete")
+            self._on_end()
+            self._state.end(TerminationReason.AGENT_ENDED)
+
+    async def cancel(self) -> None:
+        """Cancel what is still running and wait for it: nothing outlives the call."""
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _record_tool_call(
@@ -1433,9 +1543,28 @@ async def _handle_twilio_stream(  # noqa: PLR0915
             log_exception(log, "twilio_to_realtime_error", e)
             state.end(TerminationReason.PIPELINE_ERROR)
 
+    def agent_ends_call() -> None:
+        nonlocal should_end_call
+        should_end_call = True
+
+    async def run_tool(event: Any) -> bool:
+        log.info("handling_function_call", tool_call_id=event.call_id, name=event.name)
+        result = await realtime_session.execute_function_call(event)
+        if result.get("action") == "end_call":
+            log.info("end_call_action_received", reason=result.get("reason"))
+            return True
+        return False
+
+    tools = _ToolCalls(
+        realtime_session=realtime_session,
+        state=state,
+        log=log,
+        run_tool=run_tool,
+        on_end=agent_ends_call,
+    )
+
     async def realtime_to_twilio() -> None:  # noqa: PLR0912, PLR0915
         """Forward audio from GPT Realtime to Twilio."""
-        nonlocal should_end_call
 
         try:
             if not realtime_session.connection:
@@ -1444,7 +1573,6 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
             log.info("realtime_to_twilio_started", waiting_for_events=True)
             event_count = 0
-            pending_end_call = False  # True when end_call requested but waiting for AI to finish
             greeting_triggered = False  # Track if we've triggered the greeting
             playback = _Playback()
 
@@ -1538,17 +1666,10 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
                 # Handle tool calls
                 elif event_type == "response.function_call_arguments.done":
-                    log.info(
-                        "handling_function_call",
-                        tool_call_id=event.call_id,
-                        name=event.name,
-                    )
-                    async with state.tool_call(event.name):
-                        result = await realtime_session.handle_function_call_event(event)
-                    # Check if this is an end_call action
-                    if result.get("action") == "end_call":
-                        log.info("end_call_action_received", reason=result.get("reason"))
-                        pending_end_call = True
+                    tools.start(event)
+
+                elif event_type == "response.created":
+                    tools.response_created()
 
                 # Capture transcript events
                 elif (
@@ -1587,11 +1708,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                         )
                     else:
                         log.debug("realtime_event", event_type=event_type)
-                    if pending_end_call:
-                        log.info("ending_call_after_response_complete")
-                        should_end_call = True
-                        state.end(TerminationReason.AGENT_ENDED)
-                        break
+                    await tools.response_done()
 
                 # Log other events
                 elif event_type in [
@@ -1603,6 +1720,8 @@ async def _handle_twilio_stream(  # noqa: PLR0915
         except Exception as e:
             log_exception(log, "realtime_to_twilio_error", e)
             state.end(TerminationReason.PIPELINE_ERROR)
+        finally:
+            await tools.cancel()
 
     # Run both directions until either ends; the other is then ended with it
     # and the carrier socket closed (which is what hangs up a Twilio call).
@@ -1993,9 +2112,23 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
             log_exception(log, "telnyx_to_realtime_error", e)
             state.end(TerminationReason.PIPELINE_ERROR)
 
+    def agent_ends_call() -> None:
+        nonlocal should_end_call
+        should_end_call = True
+
+    async def run_tool(event: Any) -> bool:
+        return await _run_tool_call(event, realtime_session=realtime_session, turns=turns, log=log)
+
+    tools = _ToolCalls(
+        realtime_session=realtime_session,
+        state=state,
+        log=log,
+        run_tool=run_tool,
+        on_end=agent_ends_call,
+    )
+
     async def realtime_to_telnyx() -> None:  # noqa: PLR0912, PLR0915
         """Forward audio from GPT Realtime to Telnyx."""
-        nonlocal should_end_call
 
         try:
             if not realtime_session.connection:
@@ -2003,7 +2136,6 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                 state.end(TerminationReason.PIPELINE_ERROR)
                 return
 
-            pending_end_call = False  # True when end_call requested but waiting for AI to finish
             greeting_triggered = False  # Track if we've triggered the greeting
             playback = _Playback()
 
@@ -2057,18 +2189,12 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                             len(audio_bytes),
                         )
 
-                # Handle tool calls
+                # Handle tool calls: started here, finished beside this loop
                 elif event_type == "response.function_call_arguments.done":
-                    pending_end_call = (
-                        await _run_tool_call(
-                            event,
-                            realtime_session=realtime_session,
-                            turns=turns,
-                            log=log,
-                            state=state,
-                        )
-                        or pending_end_call
-                    )
+                    tools.start(event)
+
+                elif event_type == "response.created":
+                    tools.response_created()
 
                 # Capture transcript events. The recorder is fed regardless of
                 # whether transcripts are stored: it needs the text to attribute
@@ -2088,11 +2214,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                     playback.response_done()
                     log.debug("realtime_event", event_type=event_type)
                     turns.agent_turn_ended(interrupted=_response_was_cancelled(event))
-                    if pending_end_call:
-                        log.info("ending_call_after_response_complete")
-                        should_end_call = True
-                        state.end(TerminationReason.AGENT_ENDED)
-                        break
+                    await tools.response_done()
 
                 elif event_type == "input_audio_buffer.speech_started":
                     log.debug("realtime_event", event_type=event_type)
@@ -2120,6 +2242,8 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
         except Exception as e:
             log_exception(log, "realtime_to_telnyx_error", e)
             state.end(TerminationReason.PIPELINE_ERROR)
+        finally:
+            await tools.cancel()
 
     # Run both directions until either ends; the other is then ended with it
     # and the carrier socket closed with 1000, which is the code Telnyx does not

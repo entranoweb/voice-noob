@@ -143,9 +143,12 @@ class _FakeRealtimeSession:
     async def trigger_initial_greeting(self) -> bool:
         return True
 
-    async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
+    async def execute_function_call(self, event: Any) -> dict[str, Any]:
         self.tools_called.append(str(getattr(event, "name", "")))
         return {"result": "booked"}
+
+    async def request_response(self) -> None:
+        return None
 
     def add_user_transcript(self, text: str) -> None:
         self._transcript.append(f"User: {text}")
