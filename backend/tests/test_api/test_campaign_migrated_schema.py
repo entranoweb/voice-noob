@@ -16,13 +16,15 @@ import os
 import subprocess
 import sys
 import uuid
+from datetime import datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
+import pytz
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -31,8 +33,15 @@ from app.db.redis import get_redis
 from app.db.session import get_db
 from app.main import app
 from app.models.agent import Agent
+from app.models.campaign import Campaign, CampaignContact
+from app.models.contact import Contact
 from app.models.user import User
+from app.models.user_settings import UserSettings
 from app.models.workspace import AgentWorkspace, Workspace
+from app.services import call_admission
+from app.services.campaign_worker import CampaignWorker
+from app.services.telephony.base import CallInfo, CallStatus
+from app.services.telephony.telnyx_service import TelnyxService
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -60,16 +69,29 @@ def _alembic_upgrade_head(url: str) -> None:
 
 
 @pytest_asyncio.fixture
-async def migrated_world(test_redis: Any) -> AsyncGenerator[tuple[AsyncClient, Any, Any], None]:
+async def migrated_sessions() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+    """A session factory on a database built by ``alembic upgrade head``."""
     name = f"campaign_schema_{uuid.uuid4().hex[:10]}"
     admin = create_async_engine(SERVER, isolation_level="AUTOCOMMIT")
     async with admin.connect() as connection:
         await connection.execute(text(f'CREATE DATABASE "{name}"'))
     url = make_url(SERVER).set(database=name).render_as_string(hide_password=False)
     _alembic_upgrade_head(url)
-
     engine = create_async_engine(url)
-    sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    finally:
+        await engine.dispose()
+        async with admin.connect() as connection:
+            await connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        await admin.dispose()
+
+
+@pytest_asyncio.fixture
+async def migrated_world(
+    test_redis: Any, migrated_sessions: async_sessionmaker[AsyncSession]
+) -> AsyncGenerator[tuple[AsyncClient, Any, Any], None]:
+    sessions = migrated_sessions
 
     async with sessions() as session:
         user = User(
@@ -116,10 +138,6 @@ async def migrated_world(test_redis: Any) -> AsyncGenerator[tuple[AsyncClient, A
             yield client, headers, (agent.id, workspace.id)
     finally:
         app.dependency_overrides.clear()
-        await engine.dispose()
-        async with admin.connect() as connection:
-            await connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
-        await admin.dispose()
 
 
 @pytest.mark.asyncio
@@ -163,3 +181,101 @@ async def test_campaign_without_calling_days_means_every_day(
     )
     assert created.status_code == 200, created.text
     assert created.json()["calling_days"] is None
+
+
+# The worker's "may I call now" decision reads calling_days from a real integer[].
+
+DUMMY_KEY = "dummy-key-not-a-real-credential"
+
+
+async def _seed_due_campaign(
+    sessions: async_sessionmaker[AsyncSession], calling_days: list[int] | None
+) -> uuid.UUID:
+    async with sessions() as db:
+        user = User(
+            email="worker-days@example.test",
+            hashed_password="not-a-real-hash",  # noqa: S106
+            is_active=True,
+        )
+        db.add(user)
+        await db.flush()
+        workspace = Workspace(user_id=user.id, name="Worker workspace", settings={})
+        agent = Agent(
+            user_id=user.id, name="Worker agent", system_prompt="p", pricing_tier="balanced"
+        )
+        db.add_all([workspace, agent])
+        await db.flush()
+        owner = uuid.uuid4()
+        db.add(UserSettings(user_id=owner, workspace_id=workspace.id, telnyx_api_key=DUMMY_KEY))
+        campaign = Campaign(
+            user_id=owner,
+            workspace_id=workspace.id,
+            agent_id=agent.id,
+            name="Due now",
+            status="running",
+            from_phone_number="+447700900002",
+            calling_hours_start=time(0, 0),
+            calling_hours_end=time(23, 59, 59),
+            calling_days=calling_days,
+            timezone="UTC",
+            calls_per_minute=600,
+        )
+        db.add(campaign)
+        contact = Contact(user_id=user.id, first_name="n", phone_number="+447700900100")
+        db.add(contact)
+        await db.flush()
+        db.add(CampaignContact(campaign_id=campaign.id, contact_id=contact.id, priority=0))
+        await db.commit()
+        return campaign.id
+
+
+async def _worker_pass(
+    sessions: async_sessionmaker[AsyncSession],
+    campaign_id: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, Any]], list[int] | None]:
+    """One real worker pass; only the carrier request is replaced (no network)."""
+    dials: list[dict[str, Any]] = []
+
+    async def fake_initiate_call(self: TelnyxService, **kwargs: Any) -> CallInfo:
+        assert self.api_key == DUMMY_KEY
+        dials.append(kwargs)
+        return CallInfo(call_id="carrier-1", status=CallStatus.INITIATED)
+
+    monkeypatch.setattr(TelnyxService, "initiate_call", fake_initiate_call)
+    monkeypatch.setattr(call_admission.settings, "MAX_ACTIVE_CALLS_PER_WORKER", 0)
+    worker = CampaignWorker("https://example.test")
+    async with sessions() as db:
+        campaign = (
+            await db.execute(select(Campaign).where(Campaign.id == campaign_id))
+        ).scalar_one()
+        read_back = campaign.calling_days
+        await worker._process_campaign(campaign, db)
+    return dials, read_back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days_offset", [None, 0], ids=["every-day-list", "today-only"])
+async def test_worker_dials_when_today_is_in_calling_days(
+    migrated_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    days_offset: int | None,
+) -> None:
+    today = datetime.now(pytz.UTC).weekday()
+    days = list(range(7)) if days_offset is None else [today]
+    campaign_id = await _seed_due_campaign(migrated_sessions, days)
+    dials, read_back = await _worker_pass(migrated_sessions, campaign_id, monkeypatch)
+    assert read_back == days
+    assert all(isinstance(day, int) for day in read_back)
+    assert len(dials) == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_does_not_dial_when_today_is_not_in_calling_days(
+    migrated_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other_day = (datetime.now(pytz.UTC).weekday() + 3) % 7
+    campaign_id = await _seed_due_campaign(migrated_sessions, [other_day])
+    dials, read_back = await _worker_pass(migrated_sessions, campaign_id, monkeypatch)
+    assert read_back == [other_day]
+    assert dials == []
