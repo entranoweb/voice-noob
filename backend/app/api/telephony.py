@@ -61,6 +61,7 @@ from app.models.phone_number import PhoneNumberStatus
 from app.models.privacy_settings import PrivacySettings
 from app.models.workspace import AgentWorkspace
 from app.monitoring.metrics import record_call_refused, record_redis_refusal
+from app.services import outbound_limits
 from app.services.call_admission import BUSY_DOCUMENT, webhook_at_capacity
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
@@ -1012,6 +1013,30 @@ async def release_phone_number(
 # =============================================================================
 
 
+async def _fail_record(db: AsyncSession, record: CallRecord) -> None:
+    record.status = CallStatus.FAILED.value
+    record.ended_at = datetime.now(UTC)
+    await db.commit()
+
+
+async def _reserve_workspace_line(db: AsyncSession, workspace_id: uuid.UUID) -> None:
+    """Refuse (429) when the workspace has no outbound line free.
+
+    Takes the workspace row lock, held until the caller commits the call record it
+    is about to write, so concurrent dials (any worker, and the campaign dialer)
+    cannot each see the same free line.
+    """
+    workspace = await outbound_limits.lock_workspace(db, workspace_id)
+    free_lines = await outbound_limits.workspace_free_lines(db, workspace, workspace_id)
+    if free_lines is not None and free_lines <= 0:
+        await db.rollback()
+        raise HTTPException(
+            status_code=429,
+            detail="This workspace has reached its limit of concurrent outbound calls. "
+            "Try again when a call ends.",
+        )
+
+
 @router.post("/calls", response_model=CallResponse)
 @limiter.limit("30/minute")  # Rate limit outbound call initiation (costs money!)
 async def initiate_call(
@@ -1075,6 +1100,8 @@ async def initiate_call(
         )
 
     agent_uuid = parse_uuid(call_request.agent_id, "Agent")
+
+    await _reserve_workspace_line(db, workspace_uuid)
     call_record = CallRecord(
         user_id=user_id_to_uuid(current_user.id),
         workspace_id=workspace_uuid,
@@ -1108,9 +1135,7 @@ async def initiate_call(
         except Exception as e:
             # The row exists from the first commit: whatever went wrong, it must
             # not stay as a call in progress.
-            call_record.status = CallStatus.FAILED.value
-            call_record.ended_at = datetime.now(UTC)
-            await db.commit()
+            await _fail_record(db, call_record)
             log.exception("outbound_dial_failed", error_type=type(e).__name__)
             if isinstance(e, TelnyxConfigError):
                 raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1121,14 +1146,20 @@ async def initiate_call(
             raise
     elif twilio_service:
         provider = "twilio"
-        call_info = await twilio_service.initiate_call(
-            to_number=call_request.to_number,
-            from_number=call_request.from_number,
-            webhook_url=build_answer_webhook_url(request, "twilio", call_request.agent_id),
-            agent_id=call_request.agent_id,
-        )
-        call_record.provider_call_id = call_info.call_id
+        # Reserved before dialling (as for Telnyx) so the cap counts this call.
         db.add(call_record)
+        await db.commit()
+        try:
+            call_info = await twilio_service.initiate_call(
+                to_number=call_request.to_number,
+                from_number=call_request.from_number,
+                webhook_url=build_answer_webhook_url(request, "twilio", call_request.agent_id),
+                agent_id=call_request.agent_id,
+            )
+        except Exception:
+            await _fail_record(db, call_record)
+            raise
+        call_record.provider_call_id = call_info.call_id
         await db.commit()
     else:
         raise HTTPException(status_code=500, detail="Failed to initialize telephony service")
