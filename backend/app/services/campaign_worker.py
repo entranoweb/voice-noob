@@ -31,6 +31,7 @@ from app.models.campaign import (
     CampaignContactStatus,
     CampaignStatus,
 )
+from app.monitoring.metrics import record_campaign_terminal_status_missing
 from app.services import call_admission, call_registry
 from app.services.telephony.telnyx_service import TelnyxService
 from app.services.telephony.twilio_service import TwilioService, is_ambiguous_send_failure
@@ -43,6 +44,9 @@ MAX_CALLS_PER_TICK = 10  # Maximum calls to initiate per poll cycle
 # A contact CALLING this long with no live call record is stuck, not talking.
 STALE_CALLING_AFTER = timedelta(minutes=60)
 # A call record still initiated/ringing this long after it was made is not on a line.
+# A call the carrier has reported on that still has no terminal status this long
+# after the bridge's own duration cap (CALL_MAX_DURATION_S) lost its callback.
+LOST_CALLBACK_MARGIN = timedelta(minutes=10)
 RINGING_WINDOW = timedelta(minutes=10)
 
 
@@ -189,10 +193,60 @@ class CampaignWorker:
                 )
             await self._close_unbound_records(db, cc.id)
             swept += 1
+        lost = await self._close_lost_callbacks(db, now)
         await db.commit()
         if swept:
             self.logger.warning("Released stale calling contacts", count=swept)
-        return swept
+        return swept + lost
+
+    async def _close_lost_callbacks(self, db: AsyncSession, now: datetime) -> int:
+        """End contacts whose call the carrier reported on but never finished.
+
+        A call that has outlived the duration cap plus a margin cannot still be
+        running, yet no terminal status moved its contact out of CALLING, so it
+        would hold a concurrency slot for good. It may have been a whole
+        conversation, so it is never retried: the contact is FAILED with
+        ``terminal_status_missing`` and the record is closed with an explicit
+        unknown termination reason.
+        """
+        limit = timedelta(seconds=settings.CALL_MAX_DURATION_S) + LOST_CALLBACK_MARGIN
+        result = await db.execute(
+            select(CampaignContact, CallRecord)
+            .join(CallRecord, CallRecord.campaign_contact_id == CampaignContact.id)
+            .where(
+                CampaignContact.status == CampaignContactStatus.CALLING.value,
+                CampaignContact.last_attempt_at < now - limit,
+                CallRecord.provider_call_id.is_not(None),
+                CallRecord.created_at >= CampaignContact.last_attempt_at,
+                CallRecord.ended_at.is_(None),
+            )
+            .with_for_update(of=CampaignContact, skip_locked=True)
+        )
+        closed: dict[uuid.UUID, tuple[CampaignContact, CallRecord]] = {}
+        for cc, record in result.all():
+            record.status = CallStatus.FAILED.value
+            record.ended_at = now
+            if record.termination_reason is None:
+                record.termination_reason = "unknown"
+            if cc.id not in closed:
+                cc.status = CampaignContactStatus.FAILED.value
+                cc.last_call_outcome = "terminal_status_missing"
+                cc.last_call_id = record.id
+                closed[cc.id] = (cc, record)
+                await db.execute(
+                    update(Campaign)
+                    .where(Campaign.id == cc.campaign_id)
+                    .values(contacts_failed=Campaign.contacts_failed + 1)
+                )
+        for cc, record in closed.values():
+            self.logger.warning(
+                "terminal_status_missing",
+                campaign_id=str(cc.campaign_id),
+                campaign_contact_id=str(cc.id),
+                provider_call_id=record.provider_call_id,
+            )
+            record_campaign_terminal_status_missing()
+        return len(closed)
 
     @staticmethod
     async def _close_unbound_records(db: AsyncSession, campaign_contact_id: uuid.UUID) -> None:

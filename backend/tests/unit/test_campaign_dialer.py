@@ -594,8 +594,8 @@ async def test_an_answered_and_completed_campaign_call_is_never_redialled(
 
     answered = await _post(carrier, hooks, f"/webhooks/{carrier}/answer", query, {"CallSid": sid})
     assert answered.status_code == 200, answered.text
-    # An hour and more later the call is still going (no terminal callback yet).
-    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(hours=3))
+    # Past the 30 minute sweep-free window of an unheard call, still inside the duration cap the call is still going (no terminal callback yet).
+    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(minutes=35))
     assert await _sweep(factory) == 0
     (contact,) = await _contacts(factory, campaign_id)
     assert contact.status == CALLING
@@ -616,7 +616,7 @@ async def test_an_answered_and_completed_campaign_call_is_never_redialled(
     assert (await _campaign(factory, campaign_id)).contacts_completed == 1
 
     # Nothing is left to sweep or to dial again.
-    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(hours=3))
+    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(minutes=35))
     assert await _sweep(factory) == 0
     await _pass(factory, campaign_id, dialler)
     assert service.dials == 1
@@ -644,3 +644,45 @@ async def test_a_first_webhook_that_is_a_no_answer_callback_finishes_the_attempt
     # An attempt remains: back to PENDING with the retry delay, not stuck CALLING.
     assert contact.status == PENDING
     assert contact.next_attempt_at is not None
+
+
+@pytest.mark.parametrize("carrier", ["twilio", "telnyx"])
+async def test_an_answered_call_whose_terminal_callback_is_lost_is_closed_not_retried(
+    factory: async_sessionmaker[AsyncSession],
+    hooks: dict[str, Any],
+    carrier: str,
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    service = FakeTelephony(call_id="")
+    await _pass(factory, campaign_id, as_telnyx(service) if carrier == "telnyx" else service)
+    query = await _query(factory, campaign_id)
+    sid = "CA7" if carrier == "twilio" else "v3:carrier-call-7"
+    answered = await _post(carrier, hooks, f"/webhooks/{carrier}/answer", query, {"CallSid": sid})
+    assert answered.status_code == 200, answered.text
+
+    cap = timedelta(seconds=settings.CALL_MAX_DURATION_S)
+    # Still inside the duration cap plus its margin: the call may be live.
+    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - cap)
+    assert await _sweep(factory) == 0
+    (contact,) = await _contacts(factory, campaign_id)
+    assert contact.status == CALLING
+
+    # Past it, with no terminal status ever received.
+    await _age(
+        factory, campaign_id, last_attempt_at=datetime.now(UTC) - cap - timedelta(minutes=11)
+    )
+    assert await _sweep(factory) == 1
+    (contact,) = await _contacts(factory, campaign_id)
+    (record,) = await _records(factory)
+    assert contact.status == CampaignContactStatus.FAILED.value  # never PENDING
+    assert contact.last_call_outcome == "terminal_status_missing"
+    assert record.provider_call_id == sid
+    assert record.ended_at is not None
+    assert record.status == "failed"
+    assert record.termination_reason == "unknown"
+    assert (await _campaign(factory, campaign_id)).contacts_failed == 1
+
+    # The slot is free and the person is not dialled again.
+    assert await _sweep(factory) == 0
+    await _pass(factory, campaign_id, service)
+    assert service.dials == 1
