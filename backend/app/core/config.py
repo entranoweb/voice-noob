@@ -319,6 +319,11 @@ class Settings(BaseSettings):
     # Telephony
     TELNYX_API_KEY: str | None = None
     TELNYX_PUBLIC_KEY: str | None = None
+    # Outbound dialling only: POST /texml/Accounts/{account_sid}/Calls needs the
+    # UUID of the account that owns the API key and the TeXML application the
+    # call runs under. No default: an unset value fails the dial with its name.
+    TELNYX_ACCOUNT_SID: str | None = None
+    TELNYX_TEXML_APPLICATION_ID: str | None = None
     TWILIO_ACCOUNT_SID: str | None = None
     TWILIO_AUTH_TOKEN: str | None = None
 

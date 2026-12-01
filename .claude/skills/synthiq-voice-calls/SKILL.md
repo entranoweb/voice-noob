@@ -182,6 +182,20 @@ never arrives, so the greeting that waits on it never fires.
 against the model's fields, because the model allows extras and validation
 alone would pass every beta field. Keep new session code going through it.
 
+## 7. Outbound: Telnyx returns no call id
+
+`TelnyxService.initiate_call` POSTs `/texml/Accounts/{account_sid}/Calls` with
+`To`, `From`, `ApplicationSid`, `Url`, `StatusCallback`. The documented response
+is `from`, `to`, `status` only, so there is no id to store. The row is written
+first with `provider_call_id=""` and the first webhook carrying the signed
+`call_ref` query parameter (`app/core/call_ref.py`) writes the real `CallSid`
+(`_bind_provider_call_id`, only after the Telnyx signature has verified). Never
+store an id Telnyx did not send, and never let an empty `CallSid` match a row:
+unbound rows hold `""`. `TELNYX_ACCOUNT_SID` and `TELNYX_TEXML_APPLICATION_ID`
+have no default; missing, the dial is refused naming the setting. Assigning a
+number to a TeXML application sends the application id as `connection_id`
+(update-a-phone-number has no TeXML field); not verified against the carrier.
+
 ## Before saying a deployment can take a call
 
 ```bash

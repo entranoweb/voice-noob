@@ -106,6 +106,14 @@ TELNYX_PUBLIC_KEY=
 # Only needed for outbound calls and buying numbers. Inbound does not use it.
 TELNYX_API_KEY=your_telnyx_api_key
 
+# Outbound calls only. They POST /texml/Accounts/{account_sid}/Calls, so Telnyx
+# needs the UUID of the account that owns the API key (a different account is a
+# 404) and the numeric id of the TeXML application the call runs under (the one
+# the purchase flow creates, "voice-noob-inbound", or any TeXML application).
+# Unset, an outbound dial is refused with the name of the missing setting.
+TELNYX_ACCOUNT_SID=
+TELNYX_TEXML_APPLICATION_ID=
+
 # REQUIRED in production. It skips the startup checks on SECRET_KEY and
 # CREDENTIAL_ENCRYPTION_KEYS.
 DEBUG=false
@@ -398,6 +406,13 @@ For **TeXML Applications** (if using):
 2. Agent should answer and respond
 
 **Outbound Call Test:**
+
+Telnyx's dial response carries no call id, so an outbound call's `call_records`
+row starts with an empty `provider_call_id` and takes the carrier's `CallSid`
+from the first webhook (answer or status) that comes back with the row's signed
+`call_ref`. A row still empty after the call was answered means Telnyx never
+reached the webhook. Requires `TELNYX_ACCOUNT_SID` and `TELNYX_TEXML_APPLICATION_ID`.
+
 1. Dashboard → **Make Call** button
 2. Enter a phone number
 3. Select your agent
