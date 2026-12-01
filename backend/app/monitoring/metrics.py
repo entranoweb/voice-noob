@@ -72,6 +72,12 @@ CAMPAIGN_TERMINAL_STATUS_MISSING = Counter(
     registry=REGISTRY,
 )
 
+TOOL_EVENTS_DROPPED = Counter(
+    "synthiq_tool_events_dropped_total",
+    "Tool executions that could not be stored against their call record",
+    registry=REGISTRY,
+)
+
 PROVIDER_ERRORS_IGNORED = Counter(
     "synthiq_realtime_provider_errors_ignored_total",
     "Realtime provider error events that did not end the call",

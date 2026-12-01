@@ -19,6 +19,7 @@ now; the CRM tools (list, cancel and reschedule only for the contact matching
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import structlog
 from sqlalchemy import select
@@ -72,6 +73,10 @@ class CallContext:
     direction: str
     caller_number: str | None
     workspace_id: uuid.UUID | None = None
+    # The call record this call writes to, and when it started: where its tool
+    # executions are stored and what their offsets count from.
+    call_record_id: uuid.UUID | None = None
+    call_started_at: datetime | None = None
     _sms_sent: int = field(default=0, init=False, repr=False)
 
     @property
@@ -131,4 +136,6 @@ async def load_call_context(
         direction=record.direction,
         caller_number=caller_number,
         workspace_id=record.workspace_id,
+        call_record_id=record.id,
+        call_started_at=record.started_at,
     )

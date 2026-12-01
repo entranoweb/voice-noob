@@ -6,6 +6,7 @@ from app.models.audit_event import AuditEvent
 from app.models.call_evaluation import CallEvaluation
 from app.models.call_interaction import CallInteraction
 from app.models.call_record import CallRecord
+from app.models.call_tool_event import CallToolEvent
 from app.models.caller_audio import CallerAudio
 from app.models.caller_run import CallerCall, CallerRun
 from app.models.campaign import Campaign, CampaignContact
@@ -26,6 +27,7 @@ __all__ = [
     "CallEvaluation",
     "CallInteraction",
     "CallRecord",
+    "CallToolEvent",
     "CallerAudio",
     "CallerCall",
     "CallerRun",

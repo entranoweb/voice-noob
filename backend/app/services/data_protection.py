@@ -25,6 +25,7 @@ from app.models.appointment import Appointment
 from app.models.call_evaluation import CallEvaluation
 from app.models.call_interaction import CallInteraction
 from app.models.call_record import CallRecord
+from app.models.call_tool_event import CallToolEvent
 from app.models.caller_audio import CallerAudio
 from app.models.caller_run import CallerCall, CallerRun
 from app.models.campaign import Campaign, CampaignContact
@@ -275,6 +276,9 @@ async def erase_account_data(
             )
         )
     )
+    counts["call_tool_events"] = _rows(
+        await db.execute(delete(CallToolEvent).where(CallToolEvent.call_record_id.in_(owned_calls)))
+    )
     counts["call_records"] = _rows(await db.execute(delete(CallRecord).where(call_filter)))
     # Results uploaded from the caller rig: the account's own uploads, and anything
     # uploaded into a workspace it owns. Calls first; they hang off the runs.
@@ -357,7 +361,13 @@ async def cleanup_expired_data(
     not commit.
     """
     now = datetime.now(UTC)
-    counts = {"call_interactions": 0, "call_evaluations": 0, "call_records": 0, "accounts": 0}
+    counts = {
+        "call_interactions": 0,
+        "call_evaluations": 0,
+        "call_tool_events": 0,
+        "call_records": 0,
+        "accounts": 0,
+    }
 
     # Call audio is kept for its workspace's own period (30 days unless changed),
     # whether or not the account ever set a general retention period.
@@ -425,6 +435,9 @@ async def cleanup_expired_data(
         )
         counts["call_evaluations"] += await remove(
             CallEvaluation, CallEvaluation.call_id.in_(old_calls)
+        )
+        counts["call_tool_events"] += await remove(
+            CallToolEvent, CallToolEvent.call_record_id.in_(old_calls)
         )
         counts["call_records"] += await remove(
             CallRecord,

@@ -332,6 +332,7 @@ async def test_the_first_sweep_only_counts_and_the_next_one_deletes_only_expired
     assert first.counts == {
         "call_interactions": 1,
         "call_evaluations": 1,
+        "call_tool_events": 0,
         "call_records": 1,
         "accounts": 1,
         "caller_audio": 0,
@@ -357,6 +358,7 @@ async def test_the_first_sweep_only_counts_and_the_next_one_deletes_only_expired
     assert third.counts == {
         "call_interactions": 1,
         "call_evaluations": 1,
+        "call_tool_events": 0,
         "call_records": 1,
         "accounts": 1,
         "caller_audio": 0,
