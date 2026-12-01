@@ -47,13 +47,24 @@ SHIPPED_ADMIN_PASSWORDS = (
 )
 
 
-# How long gunicorn lets a worker finish on shutdown before it is killed
-# (gunicorn.conf.py reads this, and docker-compose.prod.yml's stop_grace_period
-# must exceed it). Shutdown spends it on, in order: each live call's tool grace
-# (CALL_TOOL_GRACE_S), the database writes that save the call, and the registry
-# drain (SHUTDOWN_DRAIN_TIMEOUT). Settings refuses a combination that does not
-# fit, because a worker killed mid-save loses the call record silently.
-GUNICORN_GRACEFUL_TIMEOUT_S = 40
+# What a worker needs on shutdown AFTER the call drain (CALL_DRAIN_TIMEOUT_S) is
+# over: each live call's tool grace (CALL_TOOL_GRACE_S), the database writes that
+# save the call, and the registry drain (SHUTDOWN_DRAIN_TIMEOUT). Settings
+# refuses a combination that does not fit, because a worker killed mid-save loses
+# the call record silently.
+SHUTDOWN_BUDGET_S = 40
+# The longest call drain the deployment may configure. gunicorn's graceful_timeout
+# is the drain plus the budget above (gunicorn.conf.py), and docker-compose.prod.yml's
+# stop_grace_period is a literal that must exceed the largest of those: raising
+# this constant means raising it too (a test checks).
+CALL_DRAIN_TIMEOUT_MAX_S = 640
+
+
+def gunicorn_graceful_timeout_s(drain_timeout_s: int) -> int:
+    """How long gunicorn lets a worker live after SIGTERM, drain included."""
+    return drain_timeout_s + SHUTDOWN_BUDGET_S
+
+
 _LOG_LEVELS = {
     "DEBUG": logging.DEBUG,
     "INFO": logging.INFO,
@@ -433,10 +444,17 @@ class Settings(BaseSettings):
     # Production Hardening Settings
     # Seconds to wait for calls to drain. On SIGTERM uvicorn closes every call's
     # socket at once, so this only waits on registry entries that outlive their
-    # call. It runs inside the worker's gunicorn graceful_timeout (40 s) after
+    # call. It runs inside the worker's post-drain budget (SHUTDOWN_BUDGET_S) after
     # the bridges' tool grace and database writes, so it must stay well below:
     # a longer drain is cut off by the SIGKILL that follows.
     SHUTDOWN_DRAIN_TIMEOUT: int = 15
+    # Deploy drain. On SIGTERM the worker stops taking new calls (the answering
+    # webhook says so and hangs up, /health/ready turns 503) and keeps every live
+    # call's media socket open for up to this many seconds before the shutdown
+    # above begins. 0 turns the drain off: SIGTERM closes live calls at once.
+    # gunicorn's graceful_timeout is this plus SHUTDOWN_BUDGET_S, and the
+    # container's stop_grace_period outlasts that.
+    CALL_DRAIN_TIMEOUT_S: int = 600
     # A registry entry lives this long without a heartbeat. The bridge that owns
     # the call refreshes it every CALL_REGISTRY_HEARTBEAT_S, so a live call never
     # expires and a crashed worker's entries clear within this many seconds
@@ -519,13 +537,24 @@ class Settings(BaseSettings):
     def shutdown_fits_in_graceful_timeout(self) -> "Settings":
         """Tool grace + saves + drain must finish before gunicorn kills the worker."""
         needed = self.CALL_TOOL_GRACE_S + SHUTDOWN_SAVE_MARGIN_S + self.SHUTDOWN_DRAIN_TIMEOUT
-        if needed > GUNICORN_GRACEFUL_TIMEOUT_S:
+        if needed > SHUTDOWN_BUDGET_S:
             raise ValueError(
                 f"CALL_TOOL_GRACE_S ({self.CALL_TOOL_GRACE_S:g}) + SHUTDOWN_DRAIN_TIMEOUT "
                 f"({self.SHUTDOWN_DRAIN_TIMEOUT}) + {SHUTDOWN_SAVE_MARGIN_S} s for saving "
-                f"is {needed:g} s, more than gunicorn's graceful timeout of "
-                f"{GUNICORN_GRACEFUL_TIMEOUT_S} s: the worker would be killed mid-save. "
+                f"is {needed:g} s, more than the {SHUTDOWN_BUDGET_S} s a worker has "
+                "after the call drain: it would be killed mid-save. "
                 "Lower one of them."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def call_drain_fits_in_stop_grace_period(self) -> "Settings":
+        """The drain must fit the budget the compose file's stop_grace_period allows."""
+        if not 0 <= self.CALL_DRAIN_TIMEOUT_S <= CALL_DRAIN_TIMEOUT_MAX_S:
+            raise ValueError(
+                f"CALL_DRAIN_TIMEOUT_S must be between 0 and {CALL_DRAIN_TIMEOUT_MAX_S} "
+                f"(got {self.CALL_DRAIN_TIMEOUT_S}): the container's stop_grace_period "
+                "would kill the worker before a longer drain ended."
             )
         return self
 

@@ -264,10 +264,11 @@ class TestProductionComposeFile:
     def test_the_stop_grace_period_outlasts_gunicorns_graceful_timeout(
         self, compose: dict[str, Any]
     ) -> None:
-        from app.core.config import GUNICORN_GRACEFUL_TIMEOUT_S
+        from app.core.config import CALL_DRAIN_TIMEOUT_MAX_S, gunicorn_graceful_timeout_s
 
         grace = int(str(compose["services"]["backend"]["stop_grace_period"]).removesuffix("s"))
-        assert grace > GUNICORN_GRACEFUL_TIMEOUT_S
+        # Against the largest drain Settings accepts, not just the default.
+        assert grace > gunicorn_graceful_timeout_s(CALL_DRAIN_TIMEOUT_MAX_S)
 
     def test_the_backend_image_does_not_run_as_root(self) -> None:
         lines = (REPO / "backend" / "Dockerfile").read_text(encoding="utf-8").splitlines()
@@ -606,12 +607,12 @@ class TestShutdownBudget:
     """Tool grace + saves + drain must fit in gunicorn's graceful timeout."""
 
     def test_the_defaults_fit(self) -> None:
-        from app.core.config import GUNICORN_GRACEFUL_TIMEOUT_S, SHUTDOWN_SAVE_MARGIN_S
+        from app.core.config import SHUTDOWN_BUDGET_S, SHUTDOWN_SAVE_MARGIN_S
 
         s = Settings()
         assert (
             s.CALL_TOOL_GRACE_S + SHUTDOWN_SAVE_MARGIN_S + s.SHUTDOWN_DRAIN_TIMEOUT
-            <= GUNICORN_GRACEFUL_TIMEOUT_S
+            <= SHUTDOWN_BUDGET_S
         )
 
     def test_a_grace_that_would_get_the_worker_killed_is_refused_by_name(self) -> None:
@@ -626,8 +627,19 @@ class TestShutdownBudget:
         Settings(CALL_TOOL_GRACE_S=20.0, SHUTDOWN_DRAIN_TIMEOUT=15)
 
     def test_gunicorn_takes_its_graceful_timeout_from_the_same_constant(self) -> None:
-        from app.core.config import GUNICORN_GRACEFUL_TIMEOUT_S
+        from app.core.config import SHUTDOWN_BUDGET_S
 
         text = (REPO / "backend" / "gunicorn.conf.py").read_text(encoding="utf-8")
-        assert "graceful_timeout = GUNICORN_GRACEFUL_TIMEOUT_S" in text
-        assert GUNICORN_GRACEFUL_TIMEOUT_S == 40
+        assert (
+            "graceful_timeout = gunicorn_graceful_timeout_s(settings.CALL_DRAIN_TIMEOUT_S)" in text
+        )
+        assert SHUTDOWN_BUDGET_S == 40
+
+    def test_a_call_drain_longer_than_the_stop_grace_period_allows_is_refused(self) -> None:
+        from app.core.config import CALL_DRAIN_TIMEOUT_MAX_S
+
+        Settings(CALL_DRAIN_TIMEOUT_S=CALL_DRAIN_TIMEOUT_MAX_S)
+        with pytest.raises(ValueError, match="CALL_DRAIN_TIMEOUT_S"):
+            Settings(CALL_DRAIN_TIMEOUT_S=CALL_DRAIN_TIMEOUT_MAX_S + 1)
+        with pytest.raises(ValueError, match="CALL_DRAIN_TIMEOUT_S"):
+            Settings(CALL_DRAIN_TIMEOUT_S=-1)

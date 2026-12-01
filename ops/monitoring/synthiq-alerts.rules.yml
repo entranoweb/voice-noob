@@ -1,0 +1,140 @@
+# Prometheus alert rules for the Synthiq Voice backend.
+#
+# Every series named here is exported by backend/app/monitoring/metrics.py; a
+# test (backend/tests/unit/test_alert_rules.py) fails when a rule names a series
+# the backend does not export. Check it with promtool, then run the unit tests:
+#
+#   promtool check rules ops/monitoring/synthiq-alerts.rules.yml
+#   promtool test rules  ops/monitoring/synthiq-alerts.test.yml
+#
+# The scrape job must be called "synthiq-voice-api" (the SynthiqMetricsDown rule
+# keys on it) and present METRICS_TOKEN as a bearer token: see DEPLOYMENT.md,
+# "Monitoring and alerts". Alertmanager routing is yours; "severity" is the label
+# to route on (page = someone should look now, warn = look today).
+#
+# NOT covered, because the backend exports nothing to alert on: 5xx rate,
+# webhook signature failures, tool timeouts, and "webhooks arrive but no call is
+# answered" (no webhook counter exists). 5xx belongs on the reverse proxy's own
+# metrics. Say so rather than invent a series.
+
+groups:
+  - name: synthiq-availability
+    rules:
+      - alert: SynthiqMetricsDown
+        expr: up{job="synthiq-voice-api"} == 0
+        for: 3m
+        labels: {severity: page}
+        annotations:
+          summary: "The backend's /metrics cannot be scraped"
+          description: "Prometheus has not reached {{ $labels.instance }} for 3 minutes. The app may be down, or METRICS_TOKEN no longer matches the scrape config. Every other alert is blind until this clears."
+
+  - name: synthiq-calls
+    rules:
+      - alert: SynthiqRedisFailClosedRefusals
+        # Redis could not back a security control, so the request was refused.
+        # guard=webhook_replay or stream_token means callers are being turned away.
+        expr: sum by (guard) (increase(synthiq_redis_fail_closed_refusals_total[5m])) > 0
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: "Requests refused because Redis is unavailable (guard {{ $labels.guard }})"
+          description: "{{ $value | humanize }} refusals in 5 minutes for guard {{ $labels.guard }}. For webhook_replay and stream_token that is inbound calls failing. Check the redis container and REDIS_PASSWORD first."
+
+      - alert: SynthiqCallFailureRatioHigh
+        # Calls that ended in error against all calls that ended, over 15 minutes.
+        # Needs at least 5 ended calls so one failed test call does not page.
+        expr: |
+          (
+            sum(increase(synthiq_calls_failed_total[15m]))
+            /
+            (sum(increase(synthiq_calls_failed_total[15m])) + sum(increase(synthiq_calls_completed_total[15m])))
+          ) > 0.25
+          and
+          (sum(increase(synthiq_calls_failed_total[15m])) + sum(increase(synthiq_calls_completed_total[15m]))) >= 5
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "More than a quarter of calls are ending in error"
+          description: "{{ $value | humanizePercentage }} of calls ended in error over 15 minutes. See synthiq_calls_failed_total by error_type and the provider-error alerts."
+
+      - alert: SynthiqRealtimeFatalProviderErrors
+        # Calls ended by the Realtime provider. Account-level codes will fail
+        # every call until a person acts.
+        expr: sum by (error_code) (increase(synthiq_realtime_provider_errors_fatal_total{error_code=~"insufficient_quota|billing_hard_limit_reached|billing_not_active|invalid_api_key|model_not_found|handshake_4xx"}[10m])) > 0
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "Realtime provider refuses calls: {{ $labels.error_code }}"
+          description: "An account-level provider error ({{ $labels.error_code }}) ended calls in the last 10 minutes. This is a quota, billing, key or model-name problem, not a blip."
+
+      - alert: SynthiqRealtimeProviderErrorsRising
+        expr: sum(increase(synthiq_realtime_provider_errors_fatal_total[10m])) >= 5
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "Realtime provider errors are ending calls"
+          description: "{{ $value | humanize }} calls ended by a provider error in 10 minutes (rate limits, server errors or handshake failures)."
+
+      - alert: SynthiqRealtimeConnectFailing
+        # The bridge could not open the OpenAI connection even after retries.
+        expr: |
+          sum(increase(synthiq_realtime_connect_seconds_count{outcome="failed"}[10m])) >= 3
+        for: 3m
+        labels: {severity: page}
+        annotations:
+          summary: "Calls cannot reach the Realtime model"
+          description: "{{ $value | humanize }} Realtime connections failed after retries in 10 minutes. Callers hear silence or a hang-up."
+
+      - alert: SynthiqFirstAudioSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(synthiq_realtime_first_audio_seconds_bucket[15m]))) > 5
+          and
+          sum(rate(synthiq_realtime_first_audio_seconds_count[15m])) > 0
+        for: 10m
+        labels: {severity: warn}
+        annotations:
+          summary: "Callers wait over 5 s for the first words"
+          description: "p95 time from stream start to first assistant audio is {{ $value | humanizeDuration }}."
+
+      - alert: SynthiqCallsRefusedAtCapacity
+        # The admission cap turned callers away ("all lines are busy"). Refusals
+        # during a deploy drain are stage="draining" and deliberately excluded.
+        expr: sum by (provider, stage) (increase(synthiq_calls_refused_total{stage=~"webhook|socket"}[10m])) > 0
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "Callers are hearing 'all lines are busy'"
+          description: "{{ $value | humanize }} calls refused at the {{ $labels.stage }} ({{ $labels.provider }}) in 10 minutes. Raise MAX_ACTIVE_CALLS_PER_WORKER or workers, or find what is holding lines."
+
+      - alert: SynthiqToolEventsDropped
+        expr: increase(synthiq_tool_events_dropped_total[30m]) > 0
+        labels: {severity: warn}
+        annotations:
+          summary: "Tool executions could not be stored against their call"
+          description: "{{ $value | humanize }} tool executions were not recorded in 30 minutes (call-record write failing)."
+
+      - alert: SynthiqCampaignTerminalStatusMissing
+        expr: increase(synthiq_campaign_terminal_status_missing_total[1h]) >= 3
+        labels: {severity: warn}
+        annotations:
+          summary: "Campaign calls end without a carrier status callback"
+          description: "The sweeper closed {{ $value | humanize }} campaign calls in an hour because no terminal status arrived. Check the carrier's status callback URL and signature."
+
+  - name: synthiq-deploy-drain
+    rules:
+      - alert: SynthiqDrainCutCalls
+        expr: increase(synthiq_drain_calls_cut_total[1h]) > 0
+        labels: {severity: warn}
+        annotations:
+          summary: "A deploy ended live calls"
+          description: "{{ $value | humanize }} calls were still running when CALL_DRAIN_TIMEOUT_S ran out and shutdown closed them."
+
+      - alert: SynthiqDrainStuck
+        # Longer than the drain (600 s) plus the post-drain budget (40 s) plus
+        # margin: the worker should have exited by now.
+        expr: max(synthiq_draining) == 1
+        for: 12m
+        labels: {severity: warn}
+        annotations:
+          summary: "A worker has been draining for over 12 minutes"
+          description: "synthiq_draining has been 1 for 12 minutes and new calls are being refused. The worker should have exited; check the container and gunicorn logs."

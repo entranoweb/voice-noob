@@ -198,6 +198,10 @@ services:
       # the worker's shutdown budget: CALL_TOOL_GRACE_S + SHUTDOWN_DRAIN_TIMEOUT
       # + 5 s must be at most 40 s or the app refuses to start.
       SHUTDOWN_DRAIN_TIMEOUT: ${SHUTDOWN_DRAIN_TIMEOUT:-15}
+      # Deploy drain: on SIGTERM, seconds live calls may keep going while new
+      # calls are refused. At most 640 (stop_grace_period below). 0: no drain,
+      # SIGTERM closes live calls at once.
+      CALL_DRAIN_TIMEOUT_S: ${CALL_DRAIN_TIMEOUT_S:-600}
       # The Realtime models a pricing tier opens, and the model that transcribes
       # the caller (empty: no caller transcript). Names are the OpenAI model ids.
       OPENAI_REALTIME_MODEL_PREMIUM: ${OPENAI_REALTIME_MODEL_PREMIUM:-gpt-realtime-2.1}
@@ -239,10 +243,14 @@ services:
     # over plain HTTP beside the proxy, to anyone who can reach the server.
     expose:
       - "8000"
-    # Docker kills the container after 10 s by default, which is less than the
-    # worker needs to close live calls and save them. Must exceed gunicorn's
-    # graceful_timeout (40 s) so gunicorn, not Docker, decides when to give up.
-    stop_grace_period: 50s
+    # Docker kills the container after 10 s by default, which is less than a live
+    # call needs. On SIGTERM the worker first drains calls (CALL_DRAIN_TIMEOUT_S,
+    # default 600 s: new calls refused, live ones left to finish), then needs 40 s
+    # to close and save what is left, so gunicorn's graceful_timeout is the drain
+    # + 40 (640 s at most, backend/app/core/config.py). This must exceed that, so
+    # gunicorn, not Docker, decides when to give up. Raising the drain ceiling
+    # means raising this too; a test checks.
+    stop_grace_period: 700s
     depends_on:
       postgres:
         condition: service_healthy
