@@ -1672,7 +1672,9 @@ async def twilio_voice_webhook(
 
     agent_id = str(agent.id) if agent else None
 
-    if not agent:
+    # An inactive agent is answered like no agent: its stream would only be
+    # closed 4003, leaving the caller in silence and a row stuck in ringing.
+    if not agent or not agent.is_active:
         log.warning("no_agent_for_number", to_number=redact_phone(to_number))
         # Return TwiML that says no agent is available
         return Response(
@@ -1935,7 +1937,8 @@ async def telnyx_voice_webhook(
 
     agent_id = str(agent.id) if agent else None
 
-    if not agent:
+    # An inactive agent is answered like no agent (see twilio_voice_webhook).
+    if not agent or not agent.is_active:
         log.warning("no_agent_for_number", to_number=redact_phone(event.to_number))
         return Response(
             content="""<?xml version="1.0" encoding="UTF-8"?>
