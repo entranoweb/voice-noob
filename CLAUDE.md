@@ -72,18 +72,47 @@ cd frontend && npm run dev                            # Check compilation warnin
 
 ## Agent Skills
 
-`.claude/skills/` holds five Telnyx reference skills, pinned by content hash in
-`skills-lock.json`:
+`.claude/skills/` holds vendor-published reference skills, pinned by content hash
+and source commit in `skills-lock.json`. Each was vetted before it was kept
+(every SKILL.md, script and bundled config read; large rule sets such as the
+Vercel, Supabase and Sentry references pattern-scanned); vendor files are never edited, so repo-specific caveats live here.
 
-| Skill | Covers |
-| --- | --- |
-| `telnyx-texml-python` | TeXML applications, calls, conferences, streams |
-| `telnyx-voice-python` | Call Control — the outbound path (`telnyx.Call.create`) |
-| `telnyx-voice-streaming-python` | Media streaming, including the bidirectional stream parameters |
-| `telnyx-numbers-python` | Number search and orders (`/number_orders`) |
-| `telnyx-numbers-config-python` | Per-number configuration and webhooks |
+| Skill (source) | Covers | Caveat for this repo |
+| --- | --- | --- |
+| `telnyx-texml-python` (team-telnyx/ai) | TeXML applications, calls, conferences, streams | |
+| `telnyx-voice-python` (team-telnyx/ai) | Call Control — the outbound path (`telnyx.Call.create`) | |
+| `telnyx-voice-streaming-python` (team-telnyx/ai) | Media streaming, including the bidirectional stream parameters | |
+| `telnyx-numbers-python` (team-telnyx/ai) | Number search and orders (`/number_orders`) | |
+| `telnyx-numbers-config-python` (team-telnyx/ai) | Per-number configuration and webhooks | |
+| `openai-docs` (openai/skills) | Current OpenAI API docs, model selection, upgrades | Codex-centric. Do not run `codex mcp add` or the `fetch-codex-manual` helper. Its bundled model table is stale and names `gpt-realtime-1.5`; ours live only in `OPENAI_REALTIME_MODEL_*` |
+| `sentry-python-sdk` (getsentry/sentry-agent-skills) | `sentry_sdk` setup, tracing, logging, crons | Its quick-start sets `send_default_pii=True` and `traces_sample_rate=1.0`, and the AI-monitoring reference says to capture prompts. Our policy scrubs PII: keep `send_default_pii=False` and do not capture prompts or transcripts. Config is in `app/core/sentry.py` |
+| `promql` (grafana/skills) | PromQL queries, `rate`, `histogram_quantile` | Grafana Cloud oriented; our metrics are `prometheus_client` in `app/monitoring/` |
+| `prometheus-label-strategy` (grafana/skills) | Label design, cardinality | Same |
+| `fastapi` (fastapi/fastapi) | FastAPI conventions, dependencies, SSE | It prefers SQLModel over SQLAlchemy, Asyncer, and FastAPI Cloud (`fastapi deploy`). We use SQLAlchemy 2.0 and deploy via our own compose; ignore those parts |
+| `pydantic` (pydantic/skills) | Pydantic v2 modelling | |
+| `supabase-postgres-best-practices` (supabase/agent-skills) | Postgres schema, indexes, RLS, locking | Plain Postgres 17 here, no Supabase. Skip the `auth.uid()` and `authenticated` role examples |
+| `redis-core`, `redis-connections` (redis/agent-skills) | Data structures, key naming, pooling, pipelining, timeouts | |
+| `vercel-react-best-practices` (vercel-labs/agent-skills) | React and Next.js performance rules | Largest skill (75 files, about 420 KB); `AGENTS.md` inside duplicates `rules/` |
+| `twilio-voice-twiml` (twilio/ai) | TwiML verbs and webhooks | Twilio is optional here and the primary path is Telnyx TeXML. It says nothing about `X-Twilio-Signature` validation; always validate |
+| `docker-compose-patterns` (docker/skills) | Compose service wiring, health checks | It insists on `compose.yaml` and tells you to `docker compose up`; our files are `docker-compose*.yml` and on this box we never run compose up. Its `verify-compose.sh` only runs `docker compose config --quiet` |
+| `github-actions-hardening` (github/awesome-copilot) | Review-only checklist for workflow security | Its examples use bare `runs-on: ubuntu-latest`; copy what our existing workflows use |
 
-Update with `npx skills add team-telnyx/skills --skill <name> --agent claude-code`.
+Two vendor skills were vetted and removed, not installed: `shadcn` (shadcn-ui/ui),
+because it runs `npx shadcn@latest` on load and pre-approves `npx shadcn@latest *`
+including `add` from arbitrary registries; and `opentelemetry` (grafana/skills),
+because it tells the agent to download and run a JVM agent jar and to
+`sudo apt-get`/`brew` install tools, and is Grafana Cloud and Kubernetes oriented.
+
+Install or update from the repo root, project level only, never `-g`:
+
+```bash
+DISABLE_TELEMETRY=1 npx skills add <owner/repo> --skill <name> --agent claude-code --copy -y
+DISABLE_TELEMETRY=1 npx skills update -p -y      # refresh; re-run with --copy if it makes symlinks
+```
+
+`--copy` keeps real directories under `.claude/skills/` (no `.agents/` tree).
+Vet every file a skill installs before committing it, then record what
+changed in the PR.
 
 Alongside them, `synthiq-voice-calls` is this project's own — the six silent
 failures on the inbound call path, and how to reproduce a call locally without a
@@ -92,13 +121,13 @@ and `.claude/skills/synthiq-voice-calls/scripts/signed_webhook.py`. Read it befo
 changing anything between the webhook and the audio, and before calling a
 deployment ready.
 
-Two things they are not. They document the **REST APIs**, not the TeXML markup
-verbs: the `<Stream bidirectionalMode="rtp">` attribute that silences a call
-when it defaults to `mp3` is not in any of them, though the equivalent Call
-Control enum is. And no skill covers OpenAI Realtime, which is where the session
-shape that silenced the bridge came from — the registry has nothing for it,
-FastAPI, SQLAlchemy or Next.js either. Skills shorten writing integration code;
-they do not check that this codebase's own pieces agree with each other.
+Two things they are not. The Telnyx skills document the **REST APIs**, not the
+TeXML markup verbs: the `<Stream bidirectionalMode="rtp">` attribute that
+silences a call when it defaults to `mp3` is not in any of them, though the
+equivalent Call Control enum is. And no vendor skill covers OpenAI Realtime
+specifically (`openai-docs` is general API docs), which is where the session
+shape that silenced the bridge came from. Skills shorten writing integration
+code; they do not check that this codebase's own pieces agree with each other.
 
 SMS is Twilio here, not Telnyx, so no messaging skill is installed.
 
