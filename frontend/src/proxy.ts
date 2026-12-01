@@ -1,6 +1,12 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { buildContentSecurityPolicy, isEmbedPage, newNonce } from "@/lib/content-security-policy";
+import {
+  buildContentSecurityPolicy,
+  cspModeFrom,
+  cspResponseHeaders,
+  isEmbedPage,
+  newNonce,
+} from "@/lib/content-security-policy";
 import { frameAncestorsFor } from "@/lib/embed-frame-policy";
 
 /**
@@ -38,7 +44,13 @@ function withCsp(request: NextRequest, frameAncestors: string): NextResponse {
   requestHeaders.set("Content-Security-Policy", policy);
 
   const response = NextResponse.next({ request: { headers: requestHeaders } });
-  response.headers.set("Content-Security-Policy", policy);
+  // CSP_MODE is read here, per request, so the owner can switch to report-only
+  // with an env change and a restart, no rebuild. The request header above
+  // always carries the policy: that is where Next finds the nonce.
+  const mode = cspModeFrom(process.env.CSP_MODE);
+  for (const [name, value] of cspResponseHeaders(mode, policy, frameAncestors)) {
+    response.headers.set(name, value);
+  }
   return response;
 }
 

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildContentSecurityPolicy,
+  cspModeFrom,
+  cspResponseHeaders,
   isEmbedPage,
   newNonce,
   originOf,
@@ -76,5 +78,32 @@ describe("nonce and routes", () => {
     expect(isEmbedPage("/embed/abc123/preview")).toBe(false);
     expect(isEmbedPage("/dashboard")).toBe(false);
     expect(isEmbedPage("/embedding")).toBe(false);
+  });
+});
+
+describe("CSP_MODE", () => {
+  it("defaults to enforce and only report-only switches it", () => {
+    expect(cspModeFrom(undefined)).toBe("enforce");
+    expect(cspModeFrom("")).toBe("enforce");
+    expect(cspModeFrom("enforce")).toBe("enforce");
+    expect(cspModeFrom("bogus")).toBe("enforce");
+    expect(cspModeFrom(" Report-Only ")).toBe("report-only");
+  });
+
+  it("enforce sends one Content-Security-Policy with the full policy", () => {
+    const policy = build();
+    expect(cspResponseHeaders("enforce", policy, "'none'")).toEqual([
+      ["Content-Security-Policy", policy],
+    ]);
+  });
+
+  it("report-only sends the same policy under the report-only name, framing still enforced", () => {
+    const policy = build({ frameAncestors: "https://customer.example.test" });
+    const headers = cspResponseHeaders("report-only", policy, "https://customer.example.test");
+    expect(headers[0]).toEqual(["Content-Security-Policy-Report-Only", policy]);
+    expect(headers[1]).toEqual([
+      "Content-Security-Policy",
+      "frame-ancestors https://customer.example.test",
+    ]);
   });
 });

@@ -97,3 +97,31 @@ export function buildContentSecurityPolicy(input: CspInput): string {
     `frame-ancestors ${frameAncestors}`,
   ].join("; ");
 }
+
+export type CspMode = "enforce" | "report-only";
+
+/**
+ * `CSP_MODE` (server-side, read per request, so no rebuild): `report-only`
+ * sends the same policy as `Content-Security-Policy-Report-Only`. Anything
+ * else, including unset, enforces.
+ */
+export function cspModeFrom(value: string | undefined): CspMode {
+  return value?.trim().toLowerCase() === "report-only" ? "report-only" : "enforce";
+}
+
+/**
+ * Response headers for a built policy. In report-only mode the browser ignores
+ * `frame-ancestors` inside a report-only policy, so that one directive is also
+ * sent enforced; framing rules never relax when the owner drops to report-only.
+ */
+export function cspResponseHeaders(
+  mode: CspMode,
+  policy: string,
+  frameAncestors: string
+): [string, string][] {
+  if (mode === "enforce") return [["Content-Security-Policy", policy]];
+  return [
+    ["Content-Security-Policy-Report-Only", policy],
+    ["Content-Security-Policy", `frame-ancestors ${frameAncestors}`],
+  ];
+}
