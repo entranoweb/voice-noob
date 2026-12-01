@@ -660,3 +660,32 @@ class TestFirstAdministratorRace:
         assert [e for e in logs if e["log_level"] in ("error", "critical")] == []
         assert any(e["event"] == "admin already created by another worker" for e in logs)
         assert sum(e["event"] == "Created default admin user" for e in logs) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_hung_lock_holder_makes_the_bootstrap_fail_instead_of_hang(
+        self, test_engine: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if test_engine.dialect.name != "postgresql":
+            pytest.skip("advisory locks are Postgres behaviour; set TEST_DATABASE_URL")
+        from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
+
+        from app.core import first_admin
+
+        monkeypatch.setattr(settings, "ADMIN_EMAIL", "owner@example.com")
+        monkeypatch.setattr(settings, "ADMIN_PASSWORD", "a-long-password-of-our-own")
+        monkeypatch.setattr(first_admin, "_BOOTSTRAP_LOCK_TIMEOUT", "300ms")
+        factory = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+
+        async with factory() as holder:
+            await holder.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": first_admin._BOOTSTRAP_LOCK_KEY},
+            )
+            async with factory() as db:
+                with pytest.raises(DBAPIError, match="lock timeout"):
+                    await asyncio.wait_for(ensure_first_admin(db), timeout=15)
+            await holder.rollback()
+
+        async with factory() as db:
+            assert (await db.execute(select(User.email))).scalars().all() == []
