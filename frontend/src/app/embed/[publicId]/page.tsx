@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { Mic, MicOff, X, Phone } from "lucide-react";
 import { useParams, useSearchParams } from "next/navigation";
-import { embedTokenHeaders } from "@/lib/embed-token-request";
+import { embedTokenHeaders, endEmbedLease } from "@/lib/embed-token-request";
 
 interface AgentConfig {
   public_id: string;
@@ -287,6 +287,7 @@ export default function EmbedPage() {
     // refused as one that already holds a key.
     const sessionToken = sessionTokenRef.current;
     sessionTokenRef.current = "";
+    endEmbedLease(publicId, sessionToken, embedParentHeaders());
 
     // Flush any remaining assistant text
     if (currentAssistantTextRef.current.trim()) {
@@ -339,6 +340,9 @@ export default function EmbedPage() {
 
   // Cleanup function
   const cleanup = useCallback(() => {
+    // A session that ends without going through saveTranscript (connection lost,
+    // start failed) still frees its slot; the server treats a repeat as a no-op.
+    endEmbedLease(publicId, sessionTokenRef.current, embedParentHeaders());
     const { peerConnection, dataChannel, audioStream, audioElement } = webrtcRef.current;
 
     cleanupAudioAnalysis();
@@ -385,7 +389,14 @@ export default function EmbedPage() {
     };
 
     setAgentState("idle");
-  }, [cleanupAudioAnalysis]);
+  }, [cleanupAudioAnalysis, publicId]);
+
+  // The page going away ends the session whether or not React cleans up.
+  useEffect(() => {
+    const onHide = () => endEmbedLease(publicId, sessionTokenRef.current, embedParentHeaders());
+    window.addEventListener("pagehide", onHide);
+    return () => window.removeEventListener("pagehide", onHide);
+  }, [publicId]);
 
   // Cleanup on unmount
   useEffect(() => {

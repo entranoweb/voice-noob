@@ -135,13 +135,13 @@ async def test_a_slot_comes_back_when_the_session_expires(
     from app.core.config import settings
     from app.core.embed_session import EMBED_SESSION_EXPIRED
 
-    monkeypatch.setattr(settings, "EMBED_SESSION_MAX_SECONDS", 1)
+    monkeypatch.setattr(settings, "EMBED_SESSION_MAX_SECONDS", 3)
     from contextlib import AsyncExitStack
 
     async with AsyncExitStack() as stack:
         live = await _open_n(env, PER_IP, stack)
         for ws in live:
-            await ws.drain(deadline_s=4.0)
+            await ws.drain(deadline_s=6.0)
             assert ws.close_code == EMBED_SESSION_EXPIRED
         again = await stack.enter_async_context(_connect(env))
         assert again.accepted
