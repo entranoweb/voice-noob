@@ -33,7 +33,10 @@ from app.models.campaign import (
     CampaignContactStatus,
     CampaignStatus,
 )
-from app.monitoring.metrics import record_campaign_terminal_status_missing
+from app.monitoring.metrics import (
+    record_campaign_terminal_status_missing,
+    record_redis_refusal,
+)
 from app.services import call_admission, call_registry, outbound_limits
 from app.services.telephony.telnyx_service import TelnyxService
 from app.services.telephony.twilio_service import TwilioService, is_ambiguous_send_failure
@@ -318,6 +321,8 @@ class CampaignWorker:
     async def _free_capacity(self, db: AsyncSession) -> int | None:
         """Lines free for new calls, or ``None`` when admission is off.
 
+        Fails closed (returns 0) when the registry cannot be read.
+
         Counts what the inbound webhook counts (streams in the registry) plus
         what it cannot see: calls dialled or ringing that have no stream yet
         (call records still initiated/ringing inside ``RINGING_WINDOW``).
@@ -327,10 +332,15 @@ class CampaignWorker:
             return None
         try:
             live = await asyncio.wait_for(
-                call_registry.get_call_count(), timeout=settings.CALL_ADMISSION_COUNT_TIMEOUT_S
+                call_registry.get_call_count_strict(),
+                timeout=settings.CALL_ADMISSION_COUNT_TIMEOUT_S,
             )
-        except TimeoutError:
-            live = 0
+        except Exception:
+            # An unknown count is not zero: dial nothing this tick rather than
+            # over-dial past the line cap (fails closed, as #143 does for Redis).
+            record_redis_refusal("campaign_admission")
+            log_exception(self.logger, "campaign_admission_registry_unavailable", None)
+            return 0
         ringing = (
             await db.execute(
                 select(func.count(CallRecord.id)).where(

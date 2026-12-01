@@ -211,3 +211,41 @@ async def test_manual_dial_refused_at_workspace_cap_and_races_do_not_overshoot(
         rows = (await db.execute(select(CallRecord))).scalars().all()
     assert all(r.direction == CallDirection.OUTBOUND.value for r in rows)
     assert len(rows) == 2
+
+
+class _Registry:
+    """A stand-in Redis for the call registry: empty, hung, or broken."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+
+    async def scan_iter(self, **_: Any) -> Any:
+        if self.mode == "hang":
+            await asyncio.sleep(30)
+        if self.mode == "error":
+            raise ConnectionError("redis down")
+        return
+        yield  # pragma: no cover - makes this an (empty) async generator
+
+
+@pytest.mark.parametrize(("mode", "dials"), [("up", 1), ("hang", 0), ("error", 0)])
+async def test_campaign_dials_nothing_when_the_registry_cannot_be_read(
+    factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    dials: int,
+) -> None:
+    from app.services import call_registry, campaign_worker
+
+    monkeypatch.setattr(call_admission.settings, "MAX_ACTIVE_CALLS_PER_WORKER", 5)
+    monkeypatch.setattr(campaign_worker.settings, "CALL_ADMISSION_COUNT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(call_registry.settings, "ENABLE_CALL_REGISTRY", True)
+    monkeypatch.setattr(call_registry, "get_redis", AsyncMock(return_value=_Registry(mode)))
+    refusals: list[str] = []
+    monkeypatch.setattr(campaign_worker, "record_redis_refusal", refusals.append)
+    campaign_id = await _seed(factory, contacts=3, max_concurrent=3)
+    await _set_campaign(factory, campaign_id, calls_per_minute=1)
+    service = FakeTelephony()
+    await _pass(factory, campaign_id, service)
+    assert service.dials == dials  # on main an unreadable registry counts as 0 live: dials
+    assert refusals == ([] if mode == "up" else ["campaign_admission"])

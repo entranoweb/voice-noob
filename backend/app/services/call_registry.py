@@ -203,25 +203,31 @@ async def get_active_calls() -> list[CallInfo]:
         return []
 
 
+async def get_call_count_strict() -> int:
+    """Count of active calls; raises when Redis cannot say.
+
+    For callers that must not act on a guess (the campaign dialer refuses to dial
+    on an unknown count). ``0`` is returned only when the registry is switched off.
+    """
+    if not settings.ENABLE_CALL_REGISTRY:
+        return 0
+    redis: Redis[str] = await get_redis()
+    pattern = f"{CALL_REGISTRY_PREFIX}*"
+    count = 0
+    async for _ in redis.scan_iter(match=pattern, count=SCAN_COUNT):
+        count += 1
+    return count
+
+
 async def get_call_count() -> int:
     """Get count of active calls.
 
     Returns:
-        Number of active calls.
+        Number of active calls; 0 when Redis fails (the inbound webhook then
+        admits the call, deliberately: see ``call_admission``).
     """
-    if not settings.ENABLE_CALL_REGISTRY:
-        return 0
-
     try:
-        redis: Redis[str] = await get_redis()
-        pattern = f"{CALL_REGISTRY_PREFIX}*"
-
-        count = 0
-        async for _ in redis.scan_iter(match=pattern, count=SCAN_COUNT):
-            count += 1
-
-        return count
-
+        return await get_call_count_strict()
     except Exception:
         log_exception(logger, "get_call_count_failed")
         return 0
