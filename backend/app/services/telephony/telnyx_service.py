@@ -1,9 +1,11 @@
 """Telnyx telephony service implementation."""
 
+from urllib.parse import quote
+
 import httpx
 import structlog
-import telnyx
 
+from app.core.config import settings
 from app.core.log_redaction import log_exception, redact_phone
 from app.services.telephony.base import (
     CallDirection,
@@ -16,19 +18,37 @@ from app.services.telephony.base import (
 logger = structlog.get_logger()
 
 
+class TelnyxConfigError(RuntimeError):
+    """A setting the Telnyx API needs is missing. The message names it."""
+
+
+TEXML_APP_NAME = "voice-noob-inbound"
+
+
 class TelnyxService(TelephonyProvider):
     """Telnyx telephony service for voice calls and phone number management."""
 
-    def __init__(self, api_key: str, public_key: str | None = None):
+    def __init__(
+        self,
+        api_key: str,
+        public_key: str | None = None,
+        account_sid: str | None = None,
+        texml_application_id: str | None = None,
+    ):
         """Initialize Telnyx client.
 
         Args:
             api_key: Telnyx API Key
             public_key: Telnyx Public Key (for webhook verification)
+            account_sid: Telnyx account UUID that owns the API key (outbound
+                dialling only). Defaults to ``TELNYX_ACCOUNT_SID``.
+            texml_application_id: TeXML application outbound calls run under
+                (outbound dialling only). Defaults to ``TELNYX_TEXML_APPLICATION_ID``.
         """
         self.api_key = api_key
         self.public_key = public_key
-        telnyx.api_key = api_key  # type: ignore[attr-defined]
+        self.account_sid = account_sid
+        self.texml_application_id = texml_application_id
         self.logger = logger.bind(provider="telnyx")
         self._http_client: httpx.AsyncClient | None = None
 
@@ -45,24 +65,54 @@ class TelnyxService(TelephonyProvider):
             )
         return self._http_client
 
+    def _outbound_identity(self) -> tuple[str, str]:
+        """The account and TeXML application an outbound dial needs, or raise."""
+        account_sid = self.account_sid or settings.TELNYX_ACCOUNT_SID
+        application_id = self.texml_application_id or settings.TELNYX_TEXML_APPLICATION_ID
+        if not account_sid:
+            raise TelnyxConfigError(
+                "TELNYX_ACCOUNT_SID is not set: outbound Telnyx calls need the UUID of "
+                "the Telnyx account that owns the API key."
+            )
+        if not application_id:
+            raise TelnyxConfigError(
+                "TELNYX_TEXML_APPLICATION_ID is not set: outbound Telnyx calls need the "
+                "id of the TeXML application to run under."
+            )
+        return account_sid, application_id
+
     async def initiate_call(
         self,
         to_number: str,
         from_number: str,
         webhook_url: str,
         agent_id: str | None = None,
+        status_callback_url: str | None = None,
     ) -> CallInfo:
-        """Initiate an outbound call via Telnyx TeXML.
+        """Initiate an outbound call via the Telnyx TeXML REST API.
+
+        ``POST /texml/Accounts/{account_sid}/Calls`` with ``To``, ``From`` and
+        ``ApplicationSid`` required. The response (``InitiateCallResult``) holds
+        only ``from``, ``to`` and ``status``: Telnyx returns no call id here, so
+        the returned ``CallInfo`` carries none. The id arrives later as ``CallSid``
+        on the first request Telnyx makes to ``webhook_url`` or the status callback.
+        (https://developers.telnyx.com/api-reference/texml-rest-commands/initiate-an-outbound-call)
 
         Args:
             to_number: Destination phone number (E.164 format)
             from_number: Source phone number (E.164 format)
-            webhook_url: URL for TeXML instructions when call connects
+            webhook_url: URL Telnyx fetches TeXML from when the call is answered
             agent_id: Optional agent ID for context
+            status_callback_url: Optional URL for call status events
 
         Returns:
-            CallInfo with call details
+            CallInfo with an empty ``call_id`` and no ``call_control_id``
+
+        Raises:
+            TelnyxConfigError: account or application id not configured
+            httpx.HTTPStatusError: Telnyx refused the request
         """
+        account_sid, application_id = self._outbound_identity()
         self.logger.info(
             "initiating_call",
             to=redact_phone(to_number),
@@ -73,73 +123,27 @@ class TelnyxService(TelephonyProvider):
 
         client = await self._get_http_client()
 
-        # Use Telnyx TeXML API for call initiation
-        payload = {
-            "to": to_number,
-            "from": from_number,
-            "connection_id": await self._get_connection_id(),
-            "texml_url": webhook_url,
+        payload: dict[str, str] = {
+            "To": to_number,
+            "From": from_number,
+            "ApplicationSid": application_id,
+            "Url": webhook_url,
+            "UrlMethod": "POST",
         }
+        if status_callback_url:
+            payload["StatusCallback"] = status_callback_url
+            payload["StatusCallbackMethod"] = "POST"
 
-        response = await client.post("/texml/calls", json=payload)
+        response = await client.post(
+            f"/texml/Accounts/{quote(account_sid, safe='')}/Calls", json=payload
+        )
         response.raise_for_status()
-        data = response.json()
 
-        call_data = data.get("data", {})
-        call_control_id = call_data.get("call_control_id", "")
-        call_sid = call_data.get("sid", call_control_id)
-
-        self.logger.info("call_initiated", call_control_id=call_control_id)
+        self.logger.info("call_initiated", carrier_status=response.json().get("status"))
 
         return CallInfo(
-            call_id=call_sid,
-            call_control_id=call_control_id,
-            from_number=from_number,
-            to_number=to_number,
-            direction=CallDirection.OUTBOUND,
-            status=CallStatus.INITIATED,
-            agent_id=agent_id,
-        )
-
-    async def initiate_call_via_call_control(
-        self,
-        to_number: str,
-        from_number: str,
-        connection_id: str,
-        webhook_url: str,
-        agent_id: str | None = None,
-    ) -> CallInfo:
-        """Initiate an outbound call via Telnyx Call Control API.
-
-        Args:
-            to_number: Destination phone number (E.164 format)
-            from_number: Source phone number (E.164 format)
-            connection_id: Telnyx connection ID
-            webhook_url: URL for call event webhooks
-            agent_id: Optional agent ID for context
-
-        Returns:
-            CallInfo with call details
-        """
-        self.logger.info(
-            "initiating_call_via_call_control",
-            to=redact_phone(to_number),
-            from_=redact_phone(from_number),
-            connection_id=connection_id,
-        )
-
-        call = telnyx.Call.create(  # type: ignore[attr-defined]
-            connection_id=connection_id,
-            to=to_number,
-            from_=from_number,
-            webhook_url=webhook_url,
-        )
-
-        self.logger.info("call_initiated", call_control_id=call.call_control_id)
-
-        return CallInfo(
-            call_id=call.call_control_id,
-            call_control_id=call.call_control_id,
+            call_id="",
+            call_control_id=None,
             from_number=from_number,
             to_number=to_number,
             direction=CallDirection.OUTBOUND,
@@ -336,7 +340,10 @@ class TelnyxService(TelephonyProvider):
 
         client = await self._get_http_client()
 
-        # First, create a number order
+        # Number orders are asynchronous. The ``id`` on the order's phone_numbers
+        # entry identifies that line of the order, not the phone number resource
+        # that /phone_numbers/{id} addresses, so it is looked up by number once
+        # the order has produced one.
         response = await client.post(
             "/number_orders",
             json={
@@ -344,20 +351,31 @@ class TelnyxService(TelephonyProvider):
             },
         )
         response.raise_for_status()
-        order_data = response.json()
+        order = response.json().get("data", {})
 
-        # Get the phone number ID from the order
-        phone_numbers = order_data.get("data", {}).get("phone_numbers", [])
-        if not phone_numbers:
+        if order.get("status") == "failure":
+            raise ValueError(f"Number order failed (status {order.get('status')})")
+        if not order.get("phone_numbers"):
             raise ValueError("No phone number returned from order")
 
-        number_data = phone_numbers[0]
+        lookup = await client.get("/phone_numbers", params={"filter[phone_number]": phone_number})
+        lookup.raise_for_status()
+        resource_id = ""
+        for row in lookup.json().get("data", []):
+            if row.get("phone_number") == phone_number:
+                resource_id = str(row.get("id", ""))
+                break
 
-        self.logger.info("phone_number_purchased", id=number_data.get("id"))
+        self.logger.info(
+            "phone_number_purchased",
+            id=resource_id,
+            order_status=order.get("status"),
+            resource_ready=bool(resource_id),
+        )
 
         return PhoneNumber(
-            id=number_data.get("id", ""),
-            phone_number=number_data.get("phone_number", phone_number),
+            id=resource_id,
+            phone_number=phone_number,
             friendly_name=None,
             provider="telnyx",
             capabilities={"voice": True, "sms": True},
@@ -389,16 +407,25 @@ class TelnyxService(TelephonyProvider):
         connection_id: str | None = None,
         texml_application_id: str | None = None,
     ) -> bool:
-        """Configure a phone number with connection or TeXML application.
+        """Assign a phone number to a connection or TeXML application.
 
-        Args:
-            phone_number_id: Phone number ID
-            connection_id: Telnyx connection ID for Call Control
-            texml_application_id: Telnyx TeXML Application ID
+        The update-a-phone-number schema has no ``texml_application_id``; its only
+        routing field is ``connection_id``, so a TeXML application id is sent
+        there. That a TeXML application id is accepted as ``connection_id`` is
+        NOT verified against the carrier (no doc or SDK says so either way).
 
         Returns:
-            True if successful
+            True only if Telnyx accepted the update. False on any failure, and
+            without a request when neither id is given. Callers must not report
+            success on False.
         """
+        if connection_id and texml_application_id and connection_id != texml_application_id:
+            raise ValueError("Pass connection_id or texml_application_id, not two different ids")
+        target = connection_id or texml_application_id
+        if not target:
+            self.logger.error("configure_phone_number_without_target", id=phone_number_id)
+            return False
+
         self.logger.info(
             "configuring_phone_number",
             id=phone_number_id,
@@ -408,16 +435,9 @@ class TelnyxService(TelephonyProvider):
 
         try:
             client = await self._get_http_client()
-            payload: dict[str, str] = {}
-
-            if connection_id:
-                payload["connection_id"] = connection_id
-            if texml_application_id:
-                payload["texml_application_id"] = texml_application_id
-
             response = await client.patch(
                 f"/phone_numbers/{phone_number_id}",
-                json=payload,
+                json={"connection_id": target},
             )
             response.raise_for_status()
             return True
@@ -484,7 +504,7 @@ class TelnyxService(TelephonyProvider):
             TeXML application ID or None if failed
         """
         client = await self._get_http_client()
-        app_name = "voice-noob-inbound"
+        app_name = TEXML_APP_NAME
 
         try:
             # List existing TeXML applications
@@ -497,11 +517,17 @@ class TelnyxService(TelephonyProvider):
                 if app.get("friendly_name") == app_name:
                     app_id = app.get("id")
                     # Update the webhook URL in case it changed
-                    update_payload: dict[str, str] = {"voice_url": voice_url}
+                    update_payload: dict[str, str] = {
+                        "friendly_name": app_name,
+                        "voice_url": voice_url,
+                    }
                     if status_callback_url:
-                        update_payload["status_callback_url"] = status_callback_url
+                        update_payload["status_callback"] = status_callback_url
 
-                    await client.patch(f"/texml_applications/{app_id}", json=update_payload)
+                    patched = await client.patch(
+                        f"/texml_applications/{app_id}", json=update_payload
+                    )
+                    patched.raise_for_status()
                     self.logger.info("updated_texml_app", id=app_id)
                     return str(app_id)
 
@@ -509,11 +535,11 @@ class TelnyxService(TelephonyProvider):
             create_payload: dict[str, str] = {
                 "friendly_name": app_name,
                 "voice_url": voice_url,
-                "voice_method": "POST",
+                "voice_method": "post",
             }
             if status_callback_url:
-                create_payload["status_callback_url"] = status_callback_url
-                create_payload["status_callback_method"] = "POST"
+                create_payload["status_callback"] = status_callback_url
+                create_payload["status_callback_method"] = "post"
 
             response = await client.post("/texml_applications", json=create_payload)
             response.raise_for_status()
@@ -525,34 +551,6 @@ class TelnyxService(TelephonyProvider):
         except Exception as e:
             log_exception(self.logger, "texml_app_error", e)
             return None
-
-    async def _get_connection_id(self) -> str:
-        """Get or create a Telnyx connection for outbound calls.
-
-        Returns:
-            Connection ID string
-        """
-        # List existing connections
-        client = await self._get_http_client()
-        response = await client.get("/credential_connections")
-        response.raise_for_status()
-        data = response.json()
-
-        connections = data.get("data", [])
-        if connections:
-            return str(connections[0].get("id", ""))
-
-        # Create a new connection if none exists
-        response = await client.post(
-            "/credential_connections",
-            json={
-                "connection_name": "voice-agent-connection",
-                "active": True,
-            },
-        )
-        response.raise_for_status()
-        new_data = response.json()
-        return str(new_data.get("data", {}).get("id", ""))
 
     def generate_answer_response(self, websocket_url: str, agent_id: str | None = None) -> str:  # noqa: ARG002
         """Generate TeXML response to answer a call and stream to WebSocket.

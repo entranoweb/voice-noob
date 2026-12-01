@@ -81,6 +81,14 @@ def check_credentials() -> list[Result]:
     else:
         results.append(warn("TELNYX_API_KEY", "unset — inbound works, outbound does not"))
 
+    # Outbound dials POST /texml/Accounts/{account_sid}/Calls with an
+    # ApplicationSid; with either missing the dial is refused naming the setting.
+    for name in ("TELNYX_ACCOUNT_SID", "TELNYX_TEXML_APPLICATION_ID"):
+        if getattr(settings, name):
+            results.append(ok(name, "set"))
+        else:
+            results.append(warn(name, "unset — outbound Telnyx calls are refused until it is set"))
+
     if settings.TELNYX_PUBLIC_KEY:
         results.append(ok("TELNYX_PUBLIC_KEY", "set"))
     else:

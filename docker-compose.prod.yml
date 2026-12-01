@@ -169,6 +169,8 @@ services:
       ALLOW_UNSIGNED_WEBHOOKS: ${ALLOW_UNSIGNED_WEBHOOKS:-false}
       # Outbound calls and buying numbers only; inbound never reads it.
       TELNYX_API_KEY: ${TELNYX_API_KEY:-}
+      TELNYX_ACCOUNT_SID: ${TELNYX_ACCOUNT_SID:-}
+      TELNYX_TEXML_APPLICATION_ID: ${TELNYX_TEXML_APPLICATION_ID:-}
       # Embeddable widget. An agent with no allowed sites can be embedded by no
       # other site unless the first of these is true; a session is cut off after
       # the second; tools run for embedded sessions only when the agent's owner
