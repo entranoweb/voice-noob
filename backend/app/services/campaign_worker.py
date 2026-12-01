@@ -9,24 +9,28 @@ This background worker:
 
 import asyncio
 import contextlib
+import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytz  # type: ignore[import-untyped]
 import structlog
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.settings import get_user_api_keys
 from app.core.log_redaction import log_exception, redact_phone
 from app.db.session import AsyncSessionLocal
+from app.models.call_record import CallRecord
 from app.models.campaign import (
     Campaign,
     CampaignContact,
     CampaignContactStatus,
     CampaignStatus,
 )
-from app.models.contact import Contact
+from app.services.call_admission import webhook_at_capacity
 from app.services.telephony.telnyx_service import TelnyxService
 from app.services.telephony.twilio_service import TwilioService, is_ambiguous_send_failure
 
@@ -35,6 +39,18 @@ logger = structlog.get_logger()
 # Worker configuration
 POLL_INTERVAL_SECONDS = 5  # How often to check for work
 MAX_CALLS_PER_TICK = 10  # Maximum calls to initiate per poll cycle
+# A contact CALLING this long with no live call record is stuck, not talking.
+STALE_CALLING_AFTER = timedelta(minutes=60)
+
+
+@dataclass(frozen=True)
+class _Claim:
+    """A contact committed as CALLING, as plain values (safe across a rollback)."""
+
+    campaign_contact_id: uuid.UUID
+    contact_id: int
+    phone_number: str
+    attempts: int  # including this one
 
 
 class CampaignWorker:
@@ -82,37 +98,196 @@ class CampaignWorker:
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
     async def _process_campaigns(self) -> None:
-        """Process all running campaigns."""
+        """Sweep stale contacts, then process every running campaign."""
+        try:
+            async with AsyncSessionLocal() as db:
+                await self._sweep_stale_calling(db)
+        except Exception:
+            log_exception(self.logger, "Error sweeping stale calling contacts", None)
+
         async with AsyncSessionLocal() as db:
-            # Find all running campaigns
             result = await db.execute(
-                select(Campaign)
-                .options(selectinload(Campaign.agent))
-                .where(Campaign.status == CampaignStatus.RUNNING.value)
+                select(Campaign.id).where(Campaign.status == CampaignStatus.RUNNING.value)
             )
-            campaigns = result.scalars().all()
+            campaign_ids = list(result.scalars().all())
 
-            if not campaigns:
-                return
+        if not campaign_ids:
+            return
 
-            self.logger.debug("Processing campaigns", count=len(campaigns))
+        self.logger.debug("Processing campaigns", count=len(campaign_ids))
 
-            for campaign in campaigns:
-                try:
-                    await self._process_campaign(campaign, db)
-                except Exception:
-                    log_exception(
-                        self.logger,
-                        "Error processing campaign",
-                        None,
-                        campaign_id=str(campaign.id),
-                        campaign_name=campaign.name,
+        # One session per campaign: a rollback after one campaign's failure must
+        # not expire the objects of the next.
+        for campaign_id in campaign_ids:
+            try:
+                async with AsyncSessionLocal() as db:
+                    loaded = await db.execute(
+                        select(Campaign)
+                        .options(selectinload(Campaign.agent))
+                        .where(Campaign.id == campaign_id)
                     )
+                    campaign = loaded.scalar_one_or_none()
+                    if campaign is not None and campaign.status == CampaignStatus.RUNNING.value:
+                        await self._process_campaign(campaign, db)
+            except Exception:
+                log_exception(
+                    self.logger,
+                    "Error processing campaign",
+                    None,
+                    campaign_id=str(campaign_id),
+                )
 
-    async def _process_campaign(  # noqa: PLR0912, PLR0915
-        self, campaign: Campaign, db: AsyncSession
-    ) -> None:
-        """Process a single campaign.
+    async def _sweep_stale_calling(self, db: AsyncSession) -> int:
+        """Release contacts stuck in CALLING (a crash, a lost status webhook).
+
+        A contact is stale when it has been CALLING for ``STALE_CALLING_AFTER``
+        and no live call record carries its carrier call id. It goes back to
+        PENDING with the retry delay while attempts remain; at the limit it is
+        FAILED. Every claim spends an attempt, so this cannot loop forever.
+        """
+        now = datetime.now(UTC)
+        live_call = (
+            select(CallRecord.id)
+            .where(
+                CallRecord.provider_call_id == CampaignContact.provider_call_id,
+                CallRecord.ended_at.is_(None),
+            )
+            .exists()
+        )
+        result = await db.execute(
+            select(CampaignContact, Campaign)
+            .join(Campaign, Campaign.id == CampaignContact.campaign_id)
+            .where(
+                CampaignContact.status == CampaignContactStatus.CALLING.value,
+                func.coalesce(CampaignContact.last_attempt_at, CampaignContact.updated_at)
+                < now - STALE_CALLING_AFTER,
+                ~live_call,
+            )
+            .with_for_update(of=CampaignContact, skip_locked=True)
+        )
+        swept = 0
+        for cc, campaign in result.all():
+            if cc.attempts < campaign.max_attempts_per_contact:
+                cc.status = CampaignContactStatus.PENDING.value
+                cc.next_attempt_at = now + timedelta(minutes=campaign.retry_delay_minutes)
+                cc.last_call_outcome = "stale_calling_reset"
+            else:
+                cc.status = CampaignContactStatus.FAILED.value
+                cc.last_call_outcome = "stale_calling_exhausted"
+                await db.execute(
+                    update(Campaign)
+                    .where(Campaign.id == campaign.id)
+                    .values(contacts_failed=Campaign.contacts_failed + 1)
+                )
+            swept += 1
+        await db.commit()
+        if swept:
+            self.logger.warning("Released stale calling contacts", count=swept)
+        return swept
+
+    async def _claim_contacts(
+        self, campaign: Campaign, db: AsyncSession, log: structlog.stdlib.BoundLogger
+    ) -> list[_Claim]:
+        """Pick contacts to dial and mark them CALLING, committed before any dial.
+
+        The campaign row is locked (``FOR UPDATE SKIP LOCKED``) for the length of
+        this transaction, so the concurrent-call count and the claim are one
+        step even with a dialer loop in every gunicorn worker: a second worker
+        skips the campaign for this tick instead of reading the same count.
+        """
+        locked = (
+            await db.execute(
+                select(Campaign)
+                .where(Campaign.id == campaign.id)
+                .with_for_update(skip_locked=True)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if locked is None or locked.status != CampaignStatus.RUNNING.value:
+            await db.rollback()
+            return []
+
+        active_result = await db.execute(
+            select(func.count(CampaignContact.id)).where(
+                CampaignContact.campaign_id == campaign.id,
+                CampaignContact.status == CampaignContactStatus.CALLING.value,
+            )
+        )
+        active_calls = active_result.scalar() or 0
+
+        available_slots = campaign.max_concurrent_calls - active_calls
+        if available_slots <= 0:
+            log.debug("Max concurrent calls reached", active=active_calls)
+            await db.rollback()
+            return []
+
+        # Rate limiting: respect calls_per_minute
+        calls_per_tick = min(
+            campaign.calls_per_minute * POLL_INTERVAL_SECONDS / 60,
+            MAX_CALLS_PER_TICK,
+            available_slots,
+        )
+        calls_to_make = int(max(1, calls_per_tick))
+
+        now = datetime.now(UTC)
+        pending_result = await db.execute(
+            select(CampaignContact)
+            .options(selectinload(CampaignContact.contact))
+            .where(
+                CampaignContact.campaign_id == campaign.id,
+                CampaignContact.status == CampaignContactStatus.PENDING.value,
+                CampaignContact.attempts < campaign.max_attempts_per_contact,
+                or_(
+                    CampaignContact.next_attempt_at.is_(None),
+                    CampaignContact.next_attempt_at <= now,
+                ),
+            )
+            .order_by(CampaignContact.priority.desc(), CampaignContact.created_at)
+            .limit(calls_to_make)
+            .with_for_update(skip_locked=True)
+        )
+        pending_contacts = pending_result.scalars().all()
+
+        if not pending_contacts:
+            remaining_result = await db.execute(
+                select(func.count(CampaignContact.id)).where(
+                    CampaignContact.campaign_id == campaign.id,
+                    CampaignContact.status.in_(
+                        [
+                            CampaignContactStatus.PENDING.value,
+                            CampaignContactStatus.CALLING.value,
+                        ]
+                    ),
+                )
+            )
+            if (remaining_result.scalar() or 0) == 0:
+                log.info("All contacts processed, completing campaign")
+                campaign.status = CampaignStatus.COMPLETED.value
+                campaign.completed_at = datetime.now(UTC)
+                await db.commit()
+            else:
+                await db.rollback()
+            return []
+
+        claims: list[_Claim] = []
+        for cc in pending_contacts:
+            contact = cc.contact
+            if not contact or not contact.phone_number:
+                log.warning("Contact missing phone number", contact_id=cc.contact_id)
+                cc.status = CampaignContactStatus.SKIPPED.value
+                cc.last_call_outcome = "missing_phone"
+                continue
+            cc.status = CampaignContactStatus.CALLING.value
+            cc.attempts += 1
+            cc.last_attempt_at = now
+            cc.last_call_outcome = "dialing"
+            cc.provider_call_id = None
+            claims.append(_Claim(cc.id, contact.id, contact.phone_number, cc.attempts))
+        await db.commit()
+        return claims
+
+    async def _process_campaign(self, campaign: Campaign, db: AsyncSession) -> None:
+        """Process a single campaign: claim contacts, commit, then dial them.
 
         Args:
             campaign: Campaign to process
@@ -136,140 +311,39 @@ class CampaignWorker:
             await db.commit()
             return
 
-        # Count active calls for this campaign
-        active_result = await db.execute(
-            select(func.count(CampaignContact.id)).where(
-                CampaignContact.campaign_id == campaign.id,
-                CampaignContact.status == CampaignContactStatus.CALLING.value,
-            )
-        )
-        active_calls = active_result.scalar() or 0
-
-        # Calculate how many more calls we can make
-        available_slots = campaign.max_concurrent_calls - active_calls
-        if available_slots <= 0:
-            log.debug("Max concurrent calls reached", active=active_calls)
+        # Reserve admission before dialling. The answer webhook of an outbound
+        # call is not admission-checked, so a call placed while every line is
+        # taken is answered and then closed at the socket, with its attempt
+        # spent. Deferring here touches no contact.
+        if await webhook_at_capacity():
+            log.info("Deferring dial: all lines in use")
             return
 
-        # Rate limiting: respect calls_per_minute
-        # Calculate how many calls we can make this tick based on rate
-        calls_per_tick = min(
-            campaign.calls_per_minute * POLL_INTERVAL_SECONDS / 60,
-            MAX_CALLS_PER_TICK,
-            available_slots,
-        )
-        calls_to_make = int(max(1, calls_per_tick))
-
-        # Get pending contacts ready for calling with row-level locking
-        # to prevent race conditions when multiple campaigns process simultaneously
-        now = datetime.now(UTC)
-        pending_result = await db.execute(
-            select(CampaignContact)
-            .options(selectinload(CampaignContact.contact))
-            .where(
-                CampaignContact.campaign_id == campaign.id,
-                CampaignContact.status == CampaignContactStatus.PENDING.value,
-                CampaignContact.attempts < campaign.max_attempts_per_contact,
-                or_(
-                    CampaignContact.next_attempt_at.is_(None),
-                    CampaignContact.next_attempt_at <= now,
-                ),
-            )
-            .order_by(
-                CampaignContact.priority.desc(),
-                CampaignContact.created_at,
-            )
-            .limit(calls_to_make)
-            .with_for_update(skip_locked=True)  # Prevent duplicate calls across workers
-        )
-        pending_contacts = pending_result.scalars().all()
-
-        if not pending_contacts:
-            # Check if all contacts are done
-            remaining_result = await db.execute(
-                select(func.count(CampaignContact.id)).where(
-                    CampaignContact.campaign_id == campaign.id,
-                    CampaignContact.status.in_(
-                        [
-                            CampaignContactStatus.PENDING.value,
-                            CampaignContactStatus.CALLING.value,
-                        ]
-                    ),
-                )
-            )
-            remaining = remaining_result.scalar() or 0
-
-            if remaining == 0:
-                log.info("All contacts processed, completing campaign")
-                campaign.status = CampaignStatus.COMPLETED.value
-                campaign.completed_at = datetime.now(UTC)
-                await db.commit()
-
-            return
-
-        # Get telephony service for this campaign's user
         telephony_service = await self._get_telephony_service(campaign, db)
         if not telephony_service:
             log.warning("No telephony service configured for campaign")
+            await db.rollback()
             return
 
-        # Initiate calls for each pending contact
-        for campaign_contact in pending_contacts:
-            contact = campaign_contact.contact
-            if not contact or not contact.phone_number:
-                log.warning(
-                    "Contact missing phone number",
-                    contact_id=campaign_contact.contact_id,
-                )
-                campaign_contact.status = CampaignContactStatus.SKIPPED.value
-                campaign_contact.last_call_outcome = "missing_phone"
-                continue
-
-            try:
-                await self._initiate_call(
-                    campaign=campaign,
-                    campaign_contact=campaign_contact,
-                    contact=contact,
-                    telephony_service=telephony_service,
-                )
-            except Exception as e:
-                log_exception(
-                    log,
-                    "Failed to initiate call",
-                    None,
-                    contact_id=contact.id,
-                    phone=redact_phone(contact.phone_number),
-                )
-                campaign_contact.attempts += 1
-                if is_ambiguous_send_failure(e):
-                    # The call may have been placed. Retrying could ring the contact
-                    # twice, so do not: mark it for a person to check.
-                    campaign_contact.last_call_outcome = "initiation_unconfirmed"
-                    campaign_contact.status = CampaignContactStatus.FAILED.value
-                    campaign.contacts_failed += 1
-                    continue
-                campaign_contact.last_call_outcome = "initiation_failed"
-
-                # Check if we should retry
-                if campaign_contact.attempts < campaign.max_attempts_per_contact:
-                    # Schedule retry
-                    campaign_contact.status = CampaignContactStatus.PENDING.value
-                    campaign_contact.next_attempt_at = datetime.now(UTC) + timedelta(
-                        minutes=campaign.retry_delay_minutes
+        try:
+            claims = await self._claim_contacts(campaign, db, log)
+            for claim in claims:
+                try:
+                    await self._dial(campaign, claim, telephony_service, db)
+                except Exception:
+                    # Only reached if recording the outcome failed. The contact
+                    # stays CALLING; the sweeper owns it from here.
+                    log_exception(
+                        log,
+                        "Failed to record call outcome",
+                        None,
+                        contact_id=claim.contact_id,
+                        phone=redact_phone(claim.phone_number),
                     )
-                    log.info(
-                        "Scheduling retry after initiation failure",
-                        next_attempt=campaign_contact.next_attempt_at.isoformat(),
-                    )
-                else:
-                    campaign_contact.status = CampaignContactStatus.FAILED.value
-                    campaign.contacts_failed += 1
-
-        await db.commit()
-
-        # Close telephony service
-        if hasattr(telephony_service, "close"):
-            await telephony_service.close()
+                    await db.rollback()
+        finally:
+            if hasattr(telephony_service, "close"):
+                await telephony_service.close()
 
     def _is_within_calling_hours(self, campaign: Campaign) -> bool:
         """Check if current time is within campaign calling hours.
@@ -333,59 +407,94 @@ class CampaignWorker:
 
         return None
 
-    async def _initiate_call(
+    async def _dial(
         self,
         campaign: Campaign,
-        campaign_contact: CampaignContact,
-        contact: Contact,
+        claim: _Claim,
         telephony_service: TelnyxService | TwilioService,
+        db: AsyncSession,
     ) -> None:
-        """Initiate an outbound call for a campaign contact.
+        """Place the carrier call for a contact already committed as CALLING.
 
-        Args:
-            campaign: Campaign
-            campaign_contact: Campaign contact record
-            contact: Contact to call
-            telephony_service: Telephony service
+        The carrier request runs with no transaction open. Afterwards the carrier
+        call id is recorded; a failure moves the contact to a retryable state.
+        Whatever happens here, the contact is never left PENDING while a call may
+        have been placed, so a crash cannot cause a silent re-dial.
         """
         log = self.logger.bind(
             campaign_id=str(campaign.id),
-            contact_id=contact.id,
-            phone=redact_phone(contact.phone_number),
+            contact_id=claim.contact_id,
+            phone=redact_phone(claim.phone_number),
         )
-
-        # Build webhook URL for when call is answered
         provider = "telnyx" if isinstance(telephony_service, TelnyxService) else "twilio"
         webhook_url = (
             f"{self.base_url}/webhooks/{provider}/answer"
             f"?agent_id={campaign.agent_id}"
             f"&campaign_id={campaign.id}"
-            f"&campaign_contact_id={campaign_contact.id}"
+            f"&campaign_contact_id={claim.campaign_contact_id}"
         )
-
         log.info("Initiating campaign call", webhook_url=webhook_url)
 
-        # Initiate the call
-        call_info = await telephony_service.initiate_call(
-            to_number=contact.phone_number,
-            from_number=campaign.from_phone_number,
-            webhook_url=webhook_url,
-            agent_id=str(campaign.agent_id),
+        still_calling = and_(
+            CampaignContact.id == claim.campaign_contact_id,
+            CampaignContact.status == CampaignContactStatus.CALLING.value,
         )
+        try:
+            call_info = await telephony_service.initiate_call(
+                to_number=claim.phone_number,
+                from_number=campaign.from_phone_number,
+                webhook_url=webhook_url,
+                agent_id=str(campaign.agent_id),
+            )
+        except Exception as e:
+            log_exception(log, "Failed to initiate call", None)
+            values: dict[str, Any]
+            failed = False
+            if is_ambiguous_send_failure(e):
+                # The call may have been placed. Retrying could ring the contact
+                # twice, so do not: mark it for a person to check.
+                values = {
+                    "status": CampaignContactStatus.FAILED.value,
+                    "last_call_outcome": "initiation_unconfirmed",
+                }
+                failed = True
+            elif claim.attempts < campaign.max_attempts_per_contact:
+                values = {
+                    "status": CampaignContactStatus.PENDING.value,
+                    "last_call_outcome": "initiation_failed",
+                    "next_attempt_at": datetime.now(UTC)
+                    + timedelta(minutes=campaign.retry_delay_minutes),
+                }
+                log.info("Scheduling retry after initiation failure")
+            else:
+                values = {
+                    "status": CampaignContactStatus.FAILED.value,
+                    "last_call_outcome": "initiation_failed",
+                }
+                failed = True
+            await db.execute(update(CampaignContact).where(still_calling).values(**values))
+            if failed:
+                await db.execute(
+                    update(Campaign)
+                    .where(Campaign.id == campaign.id)
+                    .values(contacts_failed=Campaign.contacts_failed + 1)
+                )
+            await db.commit()
+            return
 
-        # Update campaign contact status
-        campaign_contact.status = CampaignContactStatus.CALLING.value
-        campaign_contact.attempts += 1
-        campaign_contact.last_attempt_at = datetime.now(UTC)
-        campaign_contact.last_call_outcome = call_info.status.value
-
-        # Update campaign stats
-        campaign.contacts_called += 1
-
+        await db.execute(
+            update(CampaignContact)
+            .where(still_calling)
+            .values(provider_call_id=call_info.call_id, last_call_outcome=call_info.status.value)
+        )
+        await db.execute(
+            update(Campaign)
+            .where(Campaign.id == campaign.id)
+            .values(contacts_called=Campaign.contacts_called + 1)
+        )
+        await db.commit()
         log.info(
-            "Campaign call initiated",
-            call_id=call_info.call_id,
-            status=call_info.status.value,
+            "Campaign call initiated", call_id=call_info.call_id, status=call_info.status.value
         )
 
 
