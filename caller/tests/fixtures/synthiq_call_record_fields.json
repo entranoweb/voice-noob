@@ -1,0 +1,21 @@
+[
+  "agent_id",
+  "agent_name",
+  "answered_at",
+  "contact_id",
+  "contact_name",
+  "direction",
+  "duration_seconds",
+  "ended_at",
+  "from_number",
+  "id",
+  "provider",
+  "provider_call_id",
+  "recording_url",
+  "started_at",
+  "status",
+  "to_number",
+  "transcript",
+  "workspace_id",
+  "workspace_name"
+]

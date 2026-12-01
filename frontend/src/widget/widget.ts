@@ -222,17 +222,61 @@ const styles = `
   }
 `;
 
+const POSITIONS = ["bottom-right", "bottom-left", "top-right", "top-left"] as const;
+const THEMES = ["light", "dark", "auto"] as const;
+const AGENT_STATES: readonly string[] = ["idle", "listening", "thinking", "speaking"];
+const DEFAULT_COLOR = "#6366f1";
+const DEFAULT_BUTTON_TEXT = "Voice Chat";
+const MAX_BUTTON_TEXT = 60;
+
+function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T | null {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : null;
+}
+
+/** A 3 or 6 digit hex colour, or null. Anything else would be CSS injection. */
+function safeColor(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const v = value.trim();
+  return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(v) ? v : null;
+}
+
+function safeButtonText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const v = value.trim().slice(0, MAX_BUTTON_TEXT);
+  return v === "" ? null : v;
+}
+
+/** Public ids are url-safe tokens; anything else is not an agent id. */
+function safeAgentId(value: unknown): string | null {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value) ? value : null;
+}
+
+/** The origin of an http(s) URL, or null. Paths, credentials and queries are dropped. */
+function safeOrigin(value: string): string | null {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 class VoiceAgentElement extends HTMLElement {
   private shadow: ShadowRoot;
   private isOpen = false;
   private agentId: string | null = null;
-  private position: string = "bottom-right";
-  private theme: string = "auto";
-  private buttonText: string = "Voice Chat";
+  // An explicit attribute on the tag wins; the saved embed settings (sent by the
+  // widget page once it has loaded them) fill in everything the tag leaves out.
+  private attr: { position?: string; theme?: string; buttonText?: string; color?: string } = {};
+  private saved: { position?: string; theme?: string; buttonText?: string; color?: string } = {};
   private baseUrl: string = "";
-  private primaryColor: string = "#6366f1";
   private currentState: AgentState = "idle";
   private messageHandler: ((event: MessageEvent) => void) | null = null;
+  private iframe: HTMLIFrameElement | null = null;
+  private styleEl: HTMLStyleElement | null = null;
+  private containerEl: HTMLElement | null = null;
 
   constructor() {
     super();
@@ -243,50 +287,44 @@ class VoiceAgentElement extends HTMLElement {
     return ["agent-id", "position", "theme", "button-text", "base-url", "primary-color"];
   }
 
-  attributeChangedCallback(name: string, _oldValue: string, newValue: string) {
-    switch (name) {
-      case "agent-id":
-        this.agentId = newValue;
-        break;
-      case "position":
-        this.position = newValue || "bottom-right";
-        break;
-      case "theme":
-        this.theme = newValue || "auto";
-        break;
-      case "button-text":
-        this.buttonText = newValue || "Voice Chat";
-        break;
-      case "base-url":
-        this.baseUrl = newValue || "";
-        break;
-      case "primary-color":
-        this.primaryColor = newValue || "#6366f1";
-        break;
-    }
+  private get position(): string {
+    return this.attr.position ?? this.saved.position ?? "bottom-right";
+  }
+  private get buttonText(): string {
+    return this.attr.buttonText ?? this.saved.buttonText ?? DEFAULT_BUTTON_TEXT;
+  }
+  private get primaryColor(): string {
+    return this.attr.color ?? this.saved.color ?? DEFAULT_COLOR;
+  }
+
+  private readAttributes() {
+    this.agentId = safeAgentId(this.getAttribute("agent-id"));
+    this.attr = {
+      position: oneOf(this.getAttribute("position"), POSITIONS) ?? undefined,
+      theme: oneOf(this.getAttribute("theme"), THEMES) ?? undefined,
+      buttonText: safeButtonText(this.getAttribute("button-text")) ?? undefined,
+      color: safeColor(this.getAttribute("primary-color")) ?? undefined,
+    };
+    const base = this.getAttribute("base-url");
+    this.baseUrl = (base ? safeOrigin(base) : null) ?? this.detectBaseUrl();
+  }
+
+  attributeChangedCallback() {
     if (this.isConnected) {
+      this.readAttributes();
       this.render();
     }
   }
 
   connectedCallback() {
-    // Read attributes
-    this.agentId = this.getAttribute("agent-id");
-    this.position = this.getAttribute("position") ?? "bottom-right";
-    this.theme = this.getAttribute("theme") ?? "auto";
-    this.buttonText = this.getAttribute("button-text") ?? "Voice Chat";
-    this.baseUrl = this.getAttribute("base-url") ?? this.detectBaseUrl();
-    this.primaryColor = this.getAttribute("primary-color") ?? "#6366f1";
-
+    this.readAttributes();
     this.render();
 
-    // Set up message handler
     this.messageHandler = (event: MessageEvent) => this.handleMessage(event);
     window.addEventListener("message", this.messageHandler);
   }
 
   disconnectedCallback() {
-    // Clean up message handler
     if (this.messageHandler) {
       window.removeEventListener("message", this.messageHandler);
       this.messageHandler = null;
@@ -298,12 +336,8 @@ class VoiceAgentElement extends HTMLElement {
     const scripts = document.getElementsByTagName("script");
     for (const script of scripts) {
       if (script.src?.includes("widget")) {
-        try {
-          const url = new URL(script.src);
-          return `${url.protocol}//${url.host}`;
-        } catch {
-          // Ignore
-        }
+        const origin = safeOrigin(script.src);
+        if (origin) return origin;
       }
     }
     // Fallback to current origin
@@ -311,7 +345,8 @@ class VoiceAgentElement extends HTMLElement {
   }
 
   private hexToHSL(hex: string): { h: number; s: number; l: number } {
-    const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+    const full = hex.length === 4 ? `#${[...hex.slice(1)].map((c) => c + c).join("")}` : hex;
+    const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(full);
     if (!result?.[1] || !result[2] || !result[3]) return { h: 0, s: 0, l: 50 };
 
     const r = parseInt(result[1], 16) / 255;
@@ -343,58 +378,104 @@ class VoiceAgentElement extends HTMLElement {
     return { h: Math.round(h * 360), s: Math.round(s * 100), l: Math.round(l * 100) };
   }
 
+  private buildCss(): string {
+    const color = this.primaryColor;
+    const hsl = this.hexToHSL(color);
+    const primary60 = `hsla(${hsl.h}, ${hsl.s}%, ${hsl.l}%, 0.53)`;
+    const primary30 = `hsla(${hsl.h}, ${hsl.s}%, ${hsl.l}%, 0.27)`;
+    const customStyles = styles
+      .replace(/var\(--va-primary, #6366f1\)/g, color)
+      .replace(/var\(--va-primary-60, #6366f188\)/g, primary60)
+      .replace(/var\(--va-primary-30, #6366f144\)/g, primary30);
+    return `:host { --va-primary: ${color}; --va-primary-60: ${primary60}; --va-primary-30: ${primary30}; }\n${customStyles}`;
+  }
+
+  private el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    id?: string
+  ): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (id) node.id = id;
+    return node;
+  }
+
+  /**
+   * Built with createElement and textContent, never innerHTML: every value that
+   * reaches the page is either a fixed string, a member of an allow-list, or
+   * set as a property, so a hostile attribute on the host page cannot add markup.
+   */
   private render() {
     if (!this.agentId) {
-      console.error("VoiceAgent: agent-id attribute is required");
+      console.error("VoiceAgent: a valid agent-id attribute is required");
       return;
     }
 
-    // Generate CSS color variations
-    const hsl = this.hexToHSL(this.primaryColor);
-    const primary60 = `hsla(${hsl.h}, ${hsl.s}%, ${hsl.l}%, 0.53)`;
-    const primary30 = `hsla(${hsl.h}, ${hsl.s}%, ${hsl.l}%, 0.27)`;
+    this.shadow.replaceChildren();
 
-    // Apply custom primary color to styles
-    const customStyles = styles
-      .replace(/var\(--va-primary, #6366f1\)/g, this.primaryColor)
-      .replace(/var\(--va-primary-60, #6366f188\)/g, primary60)
-      .replace(/var\(--va-primary-30, #6366f144\)/g, primary30);
+    this.styleEl = this.el("style");
+    this.styleEl.textContent = this.buildCss();
 
-    this.shadow.innerHTML = `
-      <style>
-        :host {
-          --va-primary: ${this.primaryColor};
-          --va-primary-60: ${primary60};
-          --va-primary-30: ${primary30};
-        }
-        ${customStyles}
-      </style>
-      <div class="va-widget-container ${this.position}">
-        <div class="va-widget-popup" id="popup">
-          <iframe
-            src="${this.baseUrl}/embed/${this.agentId}?theme=${this.theme}&autostart=true"
-            allow="microphone"
-            title="Voice Agent"
-          ></iframe>
-        </div>
-        <div class="va-widget-button-wrapper">
-          <button class="va-widget-button" id="toggle">
-            <div class="va-widget-orb" id="orb">
-              <div class="va-widget-orb-gradient" id="orb-gradient"></div>
-              <div class="va-widget-orb-inner"></div>
-              <div class="va-widget-orb-dot" id="orb-dot"></div>
-            </div>
-            <span id="button-text">${this.buttonText}</span>
-          </button>
-          <div class="va-widget-branding">
-            Powered by <a href="https://synthiq.io" target="_blank" rel="noopener noreferrer">Synthiq Voice</a>
-          </div>
-        </div>
-      </div>
-    `;
+    const container = this.el("div", `va-widget-container ${this.position}`);
+    this.containerEl = container;
 
-    // Add event listeners
-    this.shadow.getElementById("toggle")?.addEventListener("click", () => this.toggle());
+    const popup = this.el("div", "va-widget-popup", "popup");
+    const iframe = this.el("iframe");
+    const src = new URL(`/embed/${encodeURIComponent(this.agentId)}`, this.baseUrl);
+    if (this.attr.theme) src.searchParams.set("theme", this.attr.theme);
+    src.searchParams.set("autostart", "true");
+    iframe.src = src.toString();
+    iframe.allow = "microphone";
+    iframe.title = "Voice Agent";
+    this.iframe = iframe;
+    popup.append(iframe);
+
+    const wrapper = this.el("div", "va-widget-button-wrapper");
+    const button = this.el("button", "va-widget-button", "toggle");
+    const orb = this.el("div", "va-widget-orb", "orb");
+    orb.append(
+      this.el("div", "va-widget-orb-gradient", "orb-gradient"),
+      this.el("div", "va-widget-orb-inner"),
+      this.el("div", "va-widget-orb-dot", "orb-dot")
+    );
+    const label = this.el("span", undefined, "button-text");
+    label.textContent = this.buttonText;
+    button.append(orb, label);
+
+    const branding = this.el("div", "va-widget-branding");
+    const link = this.el("a");
+    link.href = "https://synthiq.io";
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "Synthiq Voice";
+    branding.append("Powered by ", link);
+
+    wrapper.append(button, branding);
+    container.append(popup, wrapper);
+    this.shadow.append(this.styleEl, container);
+
+    button.addEventListener("click", () => this.toggle());
+  }
+
+  /** Apply settings the widget page loaded from the saved embed config. */
+  private applySavedConfig(data: Record<string, unknown>) {
+    this.saved = {
+      position: oneOf(data.position, POSITIONS) ?? undefined,
+      theme: oneOf(data.theme, THEMES) ?? undefined,
+      buttonText: safeButtonText(data.button_text) ?? undefined,
+      color: safeColor(data.primary_color) ?? undefined,
+    };
+    // Update in place: re-rendering would reload the iframe and drop the call.
+    if (this.styleEl) this.styleEl.textContent = this.buildCss();
+    if (this.containerEl) this.containerEl.className = `va-widget-container ${this.position}`;
+    const label = this.shadow.getElementById("button-text");
+    if (label) label.textContent = this.isOpen ? "Close" : this.buttonText;
+  }
+
+  /** The window and origin the widget page is served from; messages must match both. */
+  private frameWindow(): Window | null {
+    return this.iframe?.contentWindow ?? null;
   }
 
   private toggle() {
@@ -403,7 +484,6 @@ class VoiceAgentElement extends HTMLElement {
     const buttonText = this.shadow.getElementById("button-text");
     const orbGradient = this.shadow.getElementById("orb-gradient");
     const orbDot = this.shadow.getElementById("orb-dot");
-    const iframe = popup?.querySelector("iframe");
 
     if (popup) {
       popup.classList.toggle("open", this.isOpen);
@@ -421,9 +501,11 @@ class VoiceAgentElement extends HTMLElement {
       orbDot.classList.toggle("active", this.isOpen);
     }
 
-    // Send message to iframe to restart session when opening
-    if (this.isOpen && iframe?.contentWindow) {
-      iframe.contentWindow.postMessage({ type: "voice-agent:start" }, "*");
+    // Send message to iframe to restart session when opening. Addressed to the
+    // widget page's own origin, so no other page can receive it.
+    const target = this.frameWindow();
+    if (this.isOpen && target) {
+      target.postMessage({ type: "voice-agent:start" }, this.baseUrl);
     }
 
     // Reset state when closing
@@ -447,32 +529,40 @@ class VoiceAgentElement extends HTMLElement {
   }
 
   private handleMessage(event: MessageEvent) {
-    // Handle messages from the iframe
-    const data = event.data;
+    // Only the widget's own iframe, served from the widget's own origin, may
+    // drive it. Any other frame or page on the host site can post a message.
+    const source = this.frameWindow();
+    if (!source || event.source !== source || event.origin !== this.baseUrl) return;
 
+    const data: unknown = event.data;
     if (!data || typeof data !== "object") return;
+    const message = data as Record<string, unknown>;
 
     // Handle close request
-    if (data.type === "voice-agent:close") {
+    if (message.type === "voice-agent:close") {
       if (this.isOpen) {
         this.toggle();
       }
       return;
     }
 
+    // Saved embed settings
+    if (message.type === "voice-agent:config") {
+      this.applySavedConfig(message);
+      return;
+    }
+
     // Handle state updates from embed
-    if (data.type === "voice-agent:state") {
-      const state = data.state as AgentState;
-      if (["idle", "listening", "thinking", "speaking"].includes(state)) {
-        this.updateState(state);
+    if (message.type === "voice-agent:state") {
+      if (typeof message.state === "string" && AGENT_STATES.includes(message.state)) {
+        this.updateState(message.state as AgentState);
       }
       return;
     }
 
     // Handle audio level updates for dynamic effects
-    if (data.type === "voice-agent:audio-level") {
-      const level = data.level as number;
-      this.updateAudioLevel(level);
+    if (message.type === "voice-agent:audio-level" && typeof message.level === "number") {
+      this.updateAudioLevel(Math.min(1, Math.max(0, message.level)));
     }
   }
 
