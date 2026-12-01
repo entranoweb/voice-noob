@@ -1,31 +1,16 @@
-"use client";
-
 import "./globals.css";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
-import { Toaster } from "sonner";
-import { ErrorBoundary } from "@/components/error-boundary";
-import { AuthProvider } from "@/hooks/use-auth";
-import { Preloader } from "@/components/preloader";
+import { connection } from "next/server";
+import { Providers } from "@/components/providers";
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: {
-            staleTime: 60 * 1000, // 1 minute
-            gcTime: 5 * 60 * 1000, // 5 minutes (formerly cacheTime)
-            refetchOnWindowFocus: false,
-            retry: 1,
-          },
-        },
-      })
-  );
+  // The Content-Security-Policy carries a per-request nonce (src/proxy.ts), and
+  // Next can only stamp a nonce onto pages rendered per request. Waiting for
+  // the request here makes every page dynamic.
+  await connection();
 
   return (
     <html lang="en" className="dark" suppressHydrationWarning>
@@ -35,13 +20,7 @@ export default function RootLayout({
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
       </head>
       <body className="antialiased">
-        <Preloader />
-        <ErrorBoundary>
-          <QueryClientProvider client={queryClient}>
-            <AuthProvider>{children}</AuthProvider>
-          </QueryClientProvider>
-          <Toaster position="top-right" richColors />
-        </ErrorBoundary>
+        <Providers>{children}</Providers>
       </body>
     </html>
   );

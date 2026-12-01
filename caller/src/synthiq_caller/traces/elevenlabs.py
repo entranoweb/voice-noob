@@ -26,7 +26,8 @@ from typing import Any
 
 import httpx
 
-from synthiq_caller.backoff import RetryPolicy, Sleep, send_with_backoff
+from synthiq_caller.backoff import RetryPolicy, Sleep
+from synthiq_caller.eleven_http import eleven_request
 from synthiq_caller.regions import GLOBAL_API
 from synthiq_caller.traces.base import ToolCall, Trace
 from synthiq_caller.traces.meta import from_elevenlabs
@@ -256,11 +257,13 @@ class ElevenLabsTraceReader:
                 # 429 and 5xx wait (Retry-After, else backoff) and retry within bounds; when
                 # they run out the status is raised below: an unreadable trace, never an
                 # empty one that grades.
-                response = await send_with_backoff(
+                response = await eleven_request(
                     lambda: client.get(
                         f"{self._api}/convai/conversations/{call_ref}",
                         headers={"xi-api-key": self._key},
                     ),
+                    what=f"read conversation {call_ref}",
+                    accept=(404, 425),
                     policy=self._policy,
                     sleep=self._sleep,
                     jitter=self._jitter,
@@ -270,8 +273,6 @@ class ElevenLabsTraceReader:
                     if last.get("status") in ("done", "failed"):
                         stopped = True
                         break
-                elif response.status_code not in (404, 425):
-                    response.raise_for_status()
                 if asyncio.get_running_loop().time() >= deadline:
                     break
                 await self._sleep(self._poll_s)
@@ -287,9 +288,14 @@ class ElevenLabsTraceReader:
     async def fetch_audio(self, call_ref: str) -> bytes:
         """The call's recording as the platform sends it (one mixed track, format unstated)."""
         async with httpx.AsyncClient(timeout=120, transport=self._transport) as client:
-            response = await client.get(
-                f"{self._api}/convai/conversations/{call_ref}/audio",
-                headers={"xi-api-key": self._key},
+            response = await eleven_request(
+                lambda: client.get(
+                    f"{self._api}/convai/conversations/{call_ref}/audio",
+                    headers={"xi-api-key": self._key},
+                ),
+                what=f"download the recording of conversation {call_ref}",
+                policy=self._policy,
+                sleep=self._sleep,
+                jitter=self._jitter,
             )
-            response.raise_for_status()
             return response.content
