@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.allowed_domains import normalize_allowed_domain, normalize_allowed_domains
+from app.core.allowed_domains import merge_allowed_domains, normalize_allowed_domain
 from app.core.audit import AuditAction, record_audit
 from app.core.auth import CurrentUser
 from app.core.config import settings
@@ -569,11 +569,6 @@ class UpdateEmbedSettingsRequest(BaseModel):
     allowed_domains: list[str] | None = None
     embed_settings: dict[str, Any] | None = None
 
-    @field_validator("allowed_domains")
-    @classmethod
-    def _validate_allowed_domains(cls, value: list[str] | None) -> list[str] | None:
-        return None if value is None else normalize_allowed_domains(value)
-
 
 @router.get("/{agent_id}/embed", response_model=EmbedSettingsResponse)
 async def get_embed_settings(
@@ -685,7 +680,16 @@ async def update_embed_settings(
         agent.embed_enabled = update_request.embed_enabled
 
     if update_request.allowed_domains is not None:
-        agent.allowed_domains = update_request.allowed_domains
+        # Validated here, not in the request model: entries already stored are
+        # kept so a legacy list can be pruned one entry at a time.
+        try:
+            agent.allowed_domains = merge_allowed_domains(
+                update_request.allowed_domains, list(agent.allowed_domains or [])
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
 
     if update_request.embed_settings is not None:
         enforce_merge_cap_on_update(
