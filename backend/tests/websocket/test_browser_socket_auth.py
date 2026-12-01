@@ -98,9 +98,6 @@ class _FakeRealtimeSession:
     async def send_audio(self, _: bytes) -> None:
         return None
 
-    async def handle_function_call_event(self, _: Any) -> None:
-        return None
-
 
 def _access_token(user_id: int, *, expires_in: int = 600) -> str:
     return jwt.encode(

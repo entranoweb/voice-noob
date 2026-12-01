@@ -53,9 +53,6 @@ class _Model:
     async def send_audio(self, _: bytes) -> None:
         return None
 
-    async def handle_function_call_event(self, _: Any) -> None:
-        return None
-
 
 @pytest.fixture
 def model(monkeypatch: pytest.MonkeyPatch) -> Any:

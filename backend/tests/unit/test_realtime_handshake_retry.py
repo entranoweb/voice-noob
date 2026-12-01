@@ -239,7 +239,7 @@ class TestWholeToolTimeout:
         session.handle_tool_call = hang  # type: ignore[method-assign]
 
         with structlog.testing.capture_logs() as logs:
-            result = await session.handle_function_call_event(self._event())
+            result = await session.execute_function_call(self._event())
 
         assert result["success"] is False
         assert "timed out" in result["error"]
@@ -247,7 +247,7 @@ class TestWholeToolTimeout:
         sent = session.connection.conversation.item.create.await_args.kwargs["item"]
         assert sent["call_id"] == "fc-1"
         assert json.loads(sent["output"])["success"] is False
-        session.connection.response.create.assert_awaited_once()
+        session.connection.response.create.assert_not_awaited()
         timeout_logs = [e for e in logs if e["event"] == "tool_call_timeout"]
         assert timeout_logs[0]["tool_call_id"] == "fc-1"
         assert timeout_logs[0]["tool_name"] == "book_appointment"
@@ -259,7 +259,7 @@ class TestWholeToolTimeout:
 
         session.handle_tool_call = quick  # type: ignore[method-assign]
 
-        assert (await session.handle_function_call_event(self._event()))["success"] is True
+        assert (await session.execute_function_call(self._event()))["success"] is True
 
     @pytest.mark.asyncio
     async def test_executing_a_call_sends_its_output_and_never_asks_for_a_response(

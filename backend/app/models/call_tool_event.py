@@ -15,7 +15,7 @@ class CallToolEvent(Base):
     """What a tool was asked, what it answered, and whether it worked.
 
     Written from the single place tools are dispatched
-    (``GPTRealtimeSession.handle_function_call_event``), once the tool has
+    (``GPTRealtimeSession.execute_function_call``), once the tool has
     finished, timed out or raised. ``ok`` is true only when the tool itself
     reported success; a timeout, an exception, a refusal and a tool that
     returned an error are all ``ok = false``.
