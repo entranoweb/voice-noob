@@ -883,6 +883,72 @@ async def purchase_phone_number(
     )
 
 
+WEBHOOK_RETRY_WARNING = (
+    "The webhook could not be configured. The carrier did not accept the change, "
+    "or the server has no public URL. Try again, or set it in the carrier console."
+)
+
+
+@router.post("/phone-numbers/{phone_number_id}/webhook", response_model=PhoneNumberResponse)
+@limiter.limit("10/minute")
+async def reconfigure_phone_number_webhook(
+    phone_number_id: str,
+    request: Request,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+    provider: str = Query(..., description="Provider: twilio or telnyx"),
+    workspace_id: str = Query(..., description="Workspace ID for API key isolation"),
+) -> PhoneNumberResponse:
+    """Point an owned number's voice webhook at this server again.
+
+    Runs the same configuration the purchase runs, so a number whose webhook
+    failed at purchase can be repaired without buying it again. Idempotent: the
+    carrier is told the same URL every time. ``webhook_configured`` is true only
+    when the carrier accepted the change; a missing ``PUBLIC_URL`` is reported
+    as not configured here, unlike at purchase where there is nothing to retry.
+    """
+    log = logger.bind(user_id=current_user.id, provider=provider, workspace_id=workspace_id)
+    log.info("reconfiguring_phone_number_webhook", phone_number_id=phone_number_id)
+
+    try:
+        workspace_uuid = uuid.UUID(workspace_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail="Invalid workspace_id format") from e
+
+    service: TwilioService | TelnyxService | None
+    if provider == "twilio":
+        service = await get_twilio_service(current_user.id, db, workspace_id=workspace_uuid)
+    elif provider == "telnyx":
+        service = await get_telnyx_service(current_user.id, db, workspace_id=workspace_uuid)
+    else:
+        raise HTTPException(status_code=400, detail="Invalid provider. Use 'twilio' or 'telnyx'.")
+    if not service:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{provider.title()} credentials not configured. Please add them in Settings.",
+        )
+
+    # Owned means: listed by the carrier under this workspace's own credentials.
+    owned = {n.id: n for n in await service.list_phone_numbers()}
+    number = owned.get(phone_number_id)
+    if number is None:
+        raise HTTPException(status_code=404, detail="Phone number not found")
+
+    configured = bool(settings.PUBLIC_URL) and await _configure_webhook_for_provider(
+        service, number.id, provider, log
+    )
+    return PhoneNumberResponse(
+        id=number.id,
+        phone_number=number.phone_number,
+        friendly_name=number.friendly_name,
+        provider=number.provider,
+        capabilities=number.capabilities,
+        assigned_agent_id=number.assigned_agent_id,
+        webhook_configured=configured,
+        webhook_warning=None if configured else WEBHOOK_RETRY_WARNING,
+    )
+
+
 @router.delete("/phone-numbers/{phone_number_id}")
 async def release_phone_number(
     phone_number_id: str,
