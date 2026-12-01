@@ -76,6 +76,7 @@ from app.core.stream_token_use import claim_stream_token
 from app.db.session import DbScope, get_db, get_db_scope
 from app.models.agent import Agent
 from app.models.workspace import Workspace
+from app.services.end_call import EndCallSession, end_when_agent_hangs_up
 from app.services.gpt_realtime import GPTRealtimeSession
 from app.services.realtime_models import (
     ClientSecretError,
@@ -527,12 +528,13 @@ async def _serve_embed_socket(
         log.info("websocket_closed")
 
 
-async def _bridge_embed_streams(
+async def _bridge_embed_streams(  # noqa: PLR0915
     client_ws: WebSocket,
     realtime_session: GPTRealtimeSession,
     logger: Any,
 ) -> None:
     """Bridge audio streams between embed client and GPT Realtime."""
+    end_call = EndCallSession(realtime_session, log=logger)
 
     async def client_to_realtime() -> None:
         """Forward messages from client to GPT Realtime."""
@@ -561,7 +563,7 @@ async def _bridge_embed_streams(
 
     async def realtime_to_client() -> None:
         """Forward messages from GPT Realtime to client."""
-        tools = ToolAnswers(realtime_session=realtime_session, log=logger)
+        tools = ToolAnswers(realtime_session=end_call, log=logger)  # type: ignore[arg-type]
         try:
             if not realtime_session.connection:
                 logger.error("no_realtime_connection")
@@ -578,6 +580,7 @@ async def _bridge_embed_streams(
                     else:
                         logger.debug("audio_delta_received")
                     realtime_session.observe_event(event)
+                    end_call.observe(event)
 
                     # Handle tool calls internally
                     # Beside this loop: a slow tool must not hold the events behind it.
@@ -600,12 +603,12 @@ async def _bridge_embed_streams(
         finally:
             await tools.cancel()
 
-    # Run both directions concurrently
-    await asyncio.gather(
-        client_to_realtime(),
-        realtime_to_client(),
-        return_exceptions=True,
-    )
+    # Run both directions concurrently; the agent's end_call ends both.
+    work = [
+        asyncio.create_task(client_to_realtime(), name="client_to_realtime"),
+        asyncio.create_task(realtime_to_client(), name="realtime_to_client"),
+    ]
+    await end_when_agent_hangs_up(client_ws, end_call, work, log=logger)
 
 
 async def _take_token_lease(
