@@ -183,6 +183,55 @@ async def test_campaign_without_calling_days_means_every_day(
     assert created.json()["calling_days"] is None
 
 
+@pytest.mark.asyncio
+async def test_update_normalises_calling_days_like_create(
+    migrated_world: tuple[AsyncClient, Any, Any],
+) -> None:
+    client, headers, (agent_id, workspace_id) = migrated_world
+    created = await client.post(
+        "/api/v1/campaigns",
+        headers=headers,
+        json={
+            "name": "Update days",
+            "from_phone_number": "+447700900001",
+            "agent_id": str(agent_id),
+            "workspace_id": str(workspace_id),
+        },
+    )
+    assert created.status_code == 200, created.text
+    url = f"/api/v1/campaigns/{created.json()['id']}"
+
+    updated = await client.put(url, headers=headers, json={"calling_days": [4, 0, 2, 0]})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["calling_days"] == [0, 2, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [[9, 9], [-1], [0, 7]])
+async def test_update_rejects_calling_days_outside_0_to_6(
+    migrated_world: tuple[AsyncClient, Any, Any], bad: list[int]
+) -> None:
+    client, headers, (agent_id, workspace_id) = migrated_world
+    created = await client.post(
+        "/api/v1/campaigns",
+        headers=headers,
+        json={
+            "name": "Bad days",
+            "from_phone_number": "+447700900001",
+            "agent_id": str(agent_id),
+            "workspace_id": str(workspace_id),
+            "calling_days": [1],
+        },
+    )
+    assert created.status_code == 200, created.text
+    url = f"/api/v1/campaigns/{created.json()['id']}"
+
+    rejected = await client.put(url, headers=headers, json={"calling_days": bad})
+    assert rejected.status_code == 422, rejected.text
+    kept = await client.get(url, headers=headers)
+    assert kept.json()["calling_days"] == [1]
+
+
 # The worker's "may I call now" decision reads calling_days from a real integer[].
 
 DUMMY_KEY = "dummy-key-not-a-real-credential"

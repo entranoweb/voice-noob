@@ -110,6 +110,20 @@ class CampaignResponse(BaseModel):
     updated_at: datetime
 
 
+def _validate_calling_days(v: list[int] | None) -> list[int] | None:
+    """Days must be 0-6 (Monday=0); returned sorted and without duplicates.
+
+    Shared by create and update: a day outside 0-6 never matches a weekday, so a
+    campaign holding one would silently never dial.
+    """
+    if v is None:
+        return v
+    for day in v:
+        if not (MIN_CALLING_DAY <= day <= MAX_CALLING_DAY):
+            raise ValueError("Calling days must be 0-6 (Monday=0, Sunday=6)")
+    return sorted(set(v))
+
+
 class CampaignCreate(BaseModel):
     """Campaign creation schema."""
 
@@ -199,12 +213,7 @@ class CampaignCreate(BaseModel):
     @classmethod
     def validate_calling_days(cls, v: list[int] | None) -> list[int] | None:
         """Validate calling days (0-6 for Mon-Sun)."""
-        if v is None:
-            return v
-        for day in v:
-            if not (MIN_CALLING_DAY <= day <= MAX_CALLING_DAY):
-                raise ValueError("Calling days must be 0-6 (Monday=0, Sunday=6)")
-        return sorted(set(v))  # Remove duplicates and sort
+        return _validate_calling_days(v)
 
 
 class CampaignUpdate(BaseModel):
@@ -225,6 +234,12 @@ class CampaignUpdate(BaseModel):
     max_concurrent_calls: int | None = None
     max_attempts_per_contact: int | None = None
     retry_delay_minutes: int | None = None
+
+    @field_validator("calling_days")
+    @classmethod
+    def validate_calling_days(cls, v: list[int] | None) -> list[int] | None:
+        """Validate calling days (0-6 for Mon-Sun), as on create."""
+        return _validate_calling_days(v)
 
 
 class AddContactsRequest(BaseModel):
