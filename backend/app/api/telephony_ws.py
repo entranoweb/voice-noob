@@ -880,10 +880,15 @@ class _ToolCalls:
         self._log = log
         self._run_tool = run_tool
         self._on_end = on_end
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: dict[asyncio.Task[None], str] = {}
         self._outstanding = 0
+        # A response is active from the moment we ask for one, not from the
+        # provider's ``response.created``: a second tool finishing inside that
+        # window must not send a second create.
         self._response_active = False
         self._answer_due = False
+        self._answered_calls: list[str] = []
+        self._user_speaking = False
         self._end_requested = False
 
     def response_created(self) -> None:
@@ -893,6 +898,30 @@ class _ToolCalls:
         self._response_active = False
         await self._settle()
 
+    async def speech_started(self) -> None:
+        """The caller began a turn.
+
+        Decision: a tool answer that has not been asked for yet is dropped, not
+        held. The caller's turn will be answered by the server's own response
+        (server VAD creates one when they stop), and by then the tool outputs
+        are in the conversation, so it sees them. Sending ours as well either
+        talks over the caller or is rejected as a second active response.
+        ``end_call`` is the exception: its answer is the goodbye and the call
+        must still end, so it is held until the caller stops.
+        """
+        self._user_speaking = True
+        if self._answer_due and not self._end_requested:
+            self._drop_answer("caller_spoke_before_answer")
+
+    async def speech_stopped(self) -> None:
+        self._user_speaking = False
+        await self._settle()
+
+    def _drop_answer(self, why: str) -> None:
+        self._answer_due = False
+        self._log.info("tool_answer_dropped", why=why, tool_call_ids=self._answered_calls)
+        self._answered_calls = []
+
     def start(self, event: Any) -> None:
         """Begin a tool without waiting for it."""
         name = str(getattr(event, "name", "") or "")
@@ -900,34 +929,59 @@ class _ToolCalls:
         # still find a tool in flight and give it its grace.
         self._outstanding += 1
         self._state.begin_tool(name)
-        task = asyncio.create_task(self._run(event, name), name="tool_call")
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task = asyncio.create_task(self._run(event), name="tool_call")
+        self._tasks[task] = name
+        # Whatever way the task ends, including cancelled before it ever ran,
+        # the count comes back down exactly once.
+        task.add_done_callback(self._release)
 
-    async def _run(self, event: Any, name: str) -> None:
+    def _release(self, task: asyncio.Task[None]) -> None:
+        name = self._tasks.pop(task, None)
+        if name is None:
+            return
+        self._outstanding -= 1
+        self._state.end_tool(name)
+
+    async def _run(self, event: Any) -> None:
+        call_id = str(getattr(event, "call_id", ""))
         try:
             if await self._run_tool(event):
                 self._end_requested = True
             self._answer_due = True
+            self._answered_calls.append(call_id)
         except Exception as err:
             # The session turns a failing tool into an output; this is what is
             # left (the output could not be sent). The call carries on, and the
             # model is not asked to answer for a result it was never given.
-            log_exception(self._log, "tool_call_task_failed", err, tool_call_id=event.call_id)
+            log_exception(self._log, "tool_call_task_failed", err, tool_call_id=call_id)
         finally:
-            self._outstanding -= 1
-            self._state.end_tool(name)
+            self._release(asyncio.current_task())  # type: ignore[arg-type]
         await self._settle()
 
     async def _settle(self) -> None:
+        try:
+            await self._settle_unsafe()
+        except Exception as err:
+            log_exception(self._log, "tool_settle_failed", err)
+
+    async def _settle_unsafe(self) -> None:
         if self._outstanding or self._response_active:
             return
+        if self._user_speaking:
+            if self._answer_due and not self._end_requested:
+                self._drop_answer("caller_speaking")
+            return  # end_call waits for the caller to stop
         if self._answer_due:
             self._answer_due = False
+            call_ids, self._answered_calls = self._answered_calls, []
+            self._response_active = True
             try:
                 await self._session.request_response()
             except Exception as err:
-                log_exception(self._log, "tool_response_request_failed", err)
+                self._response_active = False
+                log_exception(
+                    self._log, "tool_response_request_failed", err, tool_call_ids=call_ids
+                )
         if self._end_requested:
             self._end_requested = False
             self._log.info("ending_call_after_response_complete")
@@ -1654,6 +1708,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
                 elif event_type == "input_audio_buffer.speech_started":
                     log.debug("realtime_event", event_type=event_type)
+                    await tools.speech_started()
                     if playback.active:
                         # The model cancels its response, but Twilio has buffered
                         # what it was sent and keeps playing it over the caller
@@ -1711,10 +1766,11 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                     await tools.response_done()
 
                 # Log other events
-                elif event_type in [
-                    "response.output_audio.done",
-                    "input_audio_buffer.speech_stopped",
-                ]:
+                elif event_type == "input_audio_buffer.speech_stopped":
+                    log.debug("realtime_event", event_type=event_type)
+                    await tools.speech_stopped()
+
+                elif event_type == "response.output_audio.done":
                     log.debug("realtime_event", event_type=event_type)
 
         except Exception as e:
@@ -2218,6 +2274,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
                 elif event_type == "input_audio_buffer.speech_started":
                     log.debug("realtime_event", event_type=event_type)
+                    await tools.speech_started()
                     # Order matters: ask before recording, because recording the
                     # caller's turn closes the agent's.
                     talked_over = turns.agent_is_speaking
@@ -2235,6 +2292,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                 elif event_type == "input_audio_buffer.speech_stopped":
                     log.debug("realtime_event", event_type=event_type)
                     turns.caller_speech_stopped()
+                    await tools.speech_stopped()
 
                 elif event_type == "response.output_audio.done":
                     log.debug("realtime_event", event_type=event_type)
