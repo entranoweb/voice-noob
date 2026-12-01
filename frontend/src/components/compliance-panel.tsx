@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
   fetchComplianceStatus,
@@ -38,6 +39,7 @@ import {
   withdrawConsent,
   deleteUserData,
   type ComplianceCheckItem,
+  type DataDeletionResponse,
   type ComplianceStatus,
 } from "@/lib/api/compliance";
 
@@ -216,13 +218,25 @@ export function CompliancePanel({ open, onOpenChange, initialTab = "gdpr" }: Com
 
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState("");
+  const [deleteResult, setDeleteResult] = useState<DataDeletionResponse | null>(null);
 
   const handleDeleteData = async () => {
     if (deleteConfirm !== "DELETE") return;
     setIsDeleting(true);
+    setDeleteResult(null);
     try {
-      await deleteDataMutation.mutateAsync();
+      const result = await deleteDataMutation.mutateAsync();
       setDeleteConfirm("");
+      setDeleteResult(result);
+      if (result.complete === false) {
+        toast.warning("Your data was deleted here, but some of it is still held elsewhere.");
+      } else {
+        toast.success("All your data was deleted.");
+      }
+    } catch (error) {
+      toast.error(
+        `Could not delete your data: ${error instanceof Error ? error.message : "unknown error"}. Nothing may have been removed; check and try again.`
+      );
     } finally {
       setIsDeleting(false);
     }
@@ -494,6 +508,26 @@ export function CompliancePanel({ open, onOpenChange, initialTab = "gdpr" }: Com
                   {isDeleting ? "Deleting..." : "Delete All Data"}
                 </Button>
               </div>
+              {deleteResult?.complete === false && (
+                <div role="alert" className="space-y-1 rounded-md border border-destructive/50 p-3">
+                  <p className="text-xs font-medium text-destructive">
+                    Not everything could be erased from here. These are still held elsewhere and
+                    must be deleted there:
+                  </p>
+                  <ul className="list-disc pl-5 text-xs text-muted-foreground">
+                    {(deleteResult.not_erased_here ?? []).map((item) => (
+                      <li key={`${item.provider}:${item.provider_call_id}`}>
+                        {item.provider}: call {item.provider_call_id}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {deleteResult && deleteResult.complete !== false && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  Deleted. Nothing is held elsewhere.
+                </p>
+              )}
             </div>
           </TabsContent>
 

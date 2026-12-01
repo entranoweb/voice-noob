@@ -84,8 +84,7 @@ const API_KEY_PROVIDERS: ApiKeyProvider[] = [
   {
     id: "openai",
     name: "OpenAI",
-    description:
-      "Powers the AI brain of your voice agents with GPT-4o for language understanding and responses.",
+    description: "Powers your voice agents. Calls run on OpenAI Realtime, speech to speech.",
     category: "voice-ai",
     icon: Brain,
     documentationUrl: "https://platform.openai.com/api-keys",
@@ -131,7 +130,8 @@ const API_KEY_PROVIDERS: ApiKeyProvider[] = [
   {
     id: "deepgram",
     name: "Deepgram",
-    description: "Fast and accurate speech-to-text transcription for real-time voice recognition.",
+    description:
+      "Not used yet: agents run on OpenAI Realtime and no speech-to-text pipeline exists. A key saved here has no effect.",
     category: "voice-ai",
     icon: Mic,
     documentationUrl: "https://console.deepgram.com/",
@@ -147,7 +147,8 @@ const API_KEY_PROVIDERS: ApiKeyProvider[] = [
   {
     id: "elevenlabs",
     name: "ElevenLabs",
-    description: "Premium text-to-speech synthesis for natural-sounding voice output.",
+    description:
+      "Not used yet: agents run on OpenAI Realtime and no text-to-speech pipeline exists. A key saved here has no effect.",
     category: "voice-ai",
     icon: Volume2,
     documentationUrl: "https://elevenlabs.io/app/settings/api-keys",

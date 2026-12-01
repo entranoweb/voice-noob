@@ -1,4 +1,5 @@
 import axios from "axios";
+import { handleUnauthorized } from "@/lib/auth-session";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -63,14 +64,7 @@ api.interceptors.response.use(
         endpoint: error.config?.url,
         status: error.response.status,
       });
-      safeRemoveItem("access_token");
-      // Safely navigate to login
-      try {
-        // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- a full page load is the point: it drops every piece of client state along with the token. router.push() would keep a logged-out SPA alive.
-        window.location.href = "/login";
-      } catch (navError) {
-        console.error("Failed to redirect to login:", navError);
-      }
+      handleUnauthorized();
     } else if (error.response) {
       // Log API errors with details
       console.error("API error:", {

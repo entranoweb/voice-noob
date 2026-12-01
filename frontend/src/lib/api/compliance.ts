@@ -141,9 +141,20 @@ export async function withdrawConsent(consentType: string): Promise<{ message: s
   return response.data;
 }
 
+/** Something of the account's that is still held where the erasure cannot reach it. */
+export interface NotErasedItem {
+  /** Where it is held: a carrier, or "audio_store". */
+  provider: string;
+  /** The holder's own id for the call. */
+  provider_call_id: string;
+}
+
 export interface DataDeletionResponse {
   deleted_counts: Record<string, number>;
   deleted_at: string;
+  /** False while something is still held where this erasure cannot reach it. */
+  complete: boolean;
+  not_erased_here: NotErasedItem[];
 }
 
 /**
