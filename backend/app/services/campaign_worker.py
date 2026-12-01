@@ -584,12 +584,7 @@ class CampaignWorker:
 
         # Prefer Telnyx, fall back to Twilio
         if user_settings.telnyx_api_key:
-            return TelnyxService(
-                api_key=user_settings.telnyx_api_key,
-                public_key=user_settings.telnyx_public_key,
-                account_sid=settings.TELNYX_ACCOUNT_SID,
-                texml_application_id=settings.TELNYX_TEXML_APPLICATION_ID,
-            )
+            return TelnyxService.from_user_settings(user_settings)
 
         if user_settings.twilio_account_sid and user_settings.twilio_auth_token:
             return TwilioService(

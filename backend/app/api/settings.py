@@ -25,6 +25,8 @@ class UpdateSettingsRequest(BaseModel):
     elevenlabs_api_key: str | None = None
     telnyx_api_key: str | None = None
     telnyx_public_key: str | None = None
+    telnyx_account_sid: str | None = None
+    telnyx_texml_application_id: str | None = None
     twilio_account_sid: str | None = None
     twilio_auth_token: str | None = None
     # Azure OpenAI fields
@@ -41,6 +43,8 @@ class SettingsResponse(BaseModel):
     deepgram_api_key_set: bool
     elevenlabs_api_key_set: bool
     telnyx_api_key_set: bool
+    telnyx_account_sid_set: bool = False
+    telnyx_texml_application_id_set: bool = False
     twilio_account_sid_set: bool
     # Azure OpenAI fields
     azure_openai_endpoint_set: bool = False
@@ -122,6 +126,8 @@ async def get_settings(
         deepgram_api_key_set=bool(settings.deepgram_api_key),
         elevenlabs_api_key_set=bool(settings.elevenlabs_api_key),
         telnyx_api_key_set=bool(settings.telnyx_api_key),
+        telnyx_account_sid_set=bool(settings.telnyx_account_sid),
+        telnyx_texml_application_id_set=bool(settings.telnyx_texml_application_id),
         twilio_account_sid_set=bool(settings.twilio_account_sid),
         azure_openai_endpoint_set=bool(settings.azure_openai_endpoint),
         azure_openai_api_key_set=bool(settings.azure_openai_api_key),
@@ -132,7 +138,7 @@ async def get_settings(
 
 
 @router.post("", status_code=status.HTTP_200_OK)
-async def update_settings(  # noqa: PLR0912
+async def update_settings(  # noqa: PLR0912, PLR0915
     request: UpdateSettingsRequest,
     http_request: Request,
     current_user: CurrentUser,
@@ -189,6 +195,12 @@ async def update_settings(  # noqa: PLR0912
             settings.telnyx_api_key = request.telnyx_api_key or None
         if request.telnyx_public_key is not None:
             settings.telnyx_public_key = request.telnyx_public_key or None
+        if request.telnyx_account_sid is not None:
+            settings.telnyx_account_sid = request.telnyx_account_sid.strip() or None
+        if request.telnyx_texml_application_id is not None:
+            settings.telnyx_texml_application_id = (
+                request.telnyx_texml_application_id.strip() or None
+            )
         if request.twilio_account_sid is not None:
             settings.twilio_account_sid = request.twilio_account_sid or None
         if request.twilio_auth_token is not None:
@@ -214,6 +226,8 @@ async def update_settings(  # noqa: PLR0912
             elevenlabs_api_key=request.elevenlabs_api_key,
             telnyx_api_key=request.telnyx_api_key,
             telnyx_public_key=request.telnyx_public_key,
+            telnyx_account_sid=(request.telnyx_account_sid or "").strip() or None,
+            telnyx_texml_application_id=(request.telnyx_texml_application_id or "").strip() or None,
             twilio_account_sid=request.twilio_account_sid,
             twilio_auth_token=request.twilio_auth_token,
             azure_openai_endpoint=request.azure_openai_endpoint,

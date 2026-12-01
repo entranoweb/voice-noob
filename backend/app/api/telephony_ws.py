@@ -56,7 +56,9 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.settings import get_user_api_keys
 from app.api.telephony import finish_call_from_stream
+from app.core.auth import user_id_to_uuid
 from app.core.config import settings
 from app.core.limits import TRANSCRIPT_MAX_CHARS, truncate_with_marker
 from app.core.log_redaction import log_exception
@@ -76,6 +78,7 @@ from app.monitoring.metrics import (
     record_call_failed,
     record_call_initiated,
     record_call_refused,
+    record_carrier_hangup,
     record_fatal_provider_error,
     record_first_audio,
 )
@@ -92,6 +95,7 @@ from app.services.gpt_realtime import (
     RealtimeConnectError,
     provider_error_fields,
 )
+from app.services.telephony.telnyx_service import HangupResult, TelnyxService
 
 router = APIRouter(prefix="/ws/telephony", tags=["telephony-ws"])
 logger = structlog.get_logger()
@@ -411,6 +415,63 @@ def _our_side_failed(call_failed: bool, termination: TerminationReason) -> bool:
     restart). Those are failed calls for the metrics and for the call's row.
     """
     return call_failed or termination is TerminationReason.PIPELINE_ERROR
+
+
+# Longest a hang-up request may hold the teardown.
+CARRIER_HANGUP_TIMEOUT_S = 10.0
+
+
+def _outbound_needs_carrier_hangup(
+    direction: Direction, call_failed: bool, termination: TerminationReason
+) -> bool:
+    """Whether the carrier still has a leg up that only we can end.
+
+    Only a call we dialled (the answer document of an inbound one ends with its
+    own ``<Hangup/>``, and the carrier owns that leg), and not when the callee
+    was the one who hung up.
+    """
+    if direction is not Direction.OUTBOUND:
+        return False
+    return call_failed or termination is not TerminationReason.CALLER_HANGUP
+
+
+async def _end_outbound_telnyx_call(
+    *,
+    db_scope: DbScope,
+    user_id: int,
+    workspace_id: uuid.UUID | None,
+    call_sid: str,
+    log: Any,
+) -> None:
+    """Tell Telnyx to hang up an outbound call. Never raises, never blocks long.
+
+    Closing our media websocket ends the ``<Connect>``; it does not by itself
+    end the PSTN leg. This does, through the same API the call was dialled with.
+    Every outcome is logged and counted, a failure included.
+    """
+    result = HangupResult.FAILED
+    service: TelnyxService | None = None
+    try:
+        async with db_scope() as db:
+            user_settings = await get_user_api_keys(
+                user_id_to_uuid(user_id), db, workspace_id=workspace_id
+            )
+        if user_settings is None or not user_settings.telnyx_api_key:
+            log.error("carrier_hangup_no_telnyx_credentials")
+        else:
+            service = TelnyxService.from_user_settings(user_settings)
+            result = await asyncio.wait_for(
+                service.end_texml_call(call_sid), timeout=CARRIER_HANGUP_TIMEOUT_S
+            )
+    except Exception as err:
+        log_exception(log, "carrier_hangup_failed", err)
+    finally:
+        if service is not None:
+            with contextlib.suppress(Exception):
+                await service.close()
+    record_carrier_hangup("telnyx", result.value)
+    if result is HangupResult.FAILED:
+        log.error("carrier_hangup_not_confirmed", call_sid=call_sid)
 
 
 async def _close_call_record(
@@ -2176,6 +2237,8 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     # ended. Guessing here would put an invented reason into the trace that a
     # dashboard would then group and count.
     termination = TerminationReason.UNKNOWN
+    # Set once the agent is known: whose Telnyx credentials can end this call.
+    hangup_owner: tuple[int, uuid.UUID | None] | None = None
 
     try:
         # Load agent configuration
@@ -2185,6 +2248,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
             log.error("agent_not_found")
             await websocket.close(code=4004, reason="Agent not found")
             return
+        hangup_owner = (agent.user_id, workspace_id)
 
         if not agent.is_active:
             log.error("agent_not_active")
@@ -2309,6 +2373,21 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     finally:
         slot.release()
         await registration.stop_heartbeat()
+        # Ending our websocket is not ending the call. An outbound call that our
+        # side ended is hung up at the carrier, once, here, whichever way the
+        # handler got here (including the early refusals above).
+        if (
+            hangup_owner is not None
+            and webhook_call_id
+            and _outbound_needs_carrier_hangup(direction, call_failed, termination)
+        ):
+            await _end_outbound_telnyx_call(
+                db_scope=db_scope,
+                user_id=hangup_owner[0],
+                workspace_id=hangup_owner[1],
+                call_sid=webhook_call_id,
+                log=log,
+            )
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():

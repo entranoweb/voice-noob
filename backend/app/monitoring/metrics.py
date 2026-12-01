@@ -66,6 +66,13 @@ CALLS_REFUSED = Counter(
     registry=REGISTRY,
 )
 
+CARRIER_HANGUPS = Counter(
+    "synthiq_carrier_hangups_total",
+    "Requests to end a call at the carrier when our side ended it",
+    ["provider", "result"],
+    registry=REGISTRY,
+)
+
 REDIS_FAIL_CLOSED_REFUSALS = Counter(
     "synthiq_redis_fail_closed_refusals_total",
     "Requests refused because Redis could not back a security control",
@@ -183,6 +190,19 @@ def record_call_refused(provider: str, stage: str) -> None:
         return
 
     CALLS_REFUSED.labels(provider=provider, stage=stage).inc()
+
+
+def record_carrier_hangup(provider: str, result: str) -> None:
+    """Count an attempt to end a call at the carrier.
+
+    Args:
+        provider: ``telnyx``.
+        result: ``ended``, ``already_ended`` or ``failed``.
+    """
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+
+    CARRIER_HANGUPS.labels(provider=provider, result=result).inc()
 
 
 def record_benign_provider_error(error_code: str) -> None:

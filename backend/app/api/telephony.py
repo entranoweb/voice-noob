@@ -237,10 +237,7 @@ async def get_telnyx_service(
     if not user_settings or not user_settings.telnyx_api_key:
         return None
 
-    return TelnyxService(
-        api_key=user_settings.telnyx_api_key,
-        public_key=user_settings.telnyx_public_key,
-    )
+    return TelnyxService.from_user_settings(user_settings)
 
 
 async def get_agent_by_phone_number(phone_number: str, db: AsyncSession) -> Agent | None:
