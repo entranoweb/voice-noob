@@ -25,14 +25,6 @@
       "computedHash": "ce7df8e90622480a41ffae4a81c78dbf4de3a6965cc21a91693efdf15fb3284c",
       "installMode": "copy"
     },
-    "openai-docs": {
-      "source": "openai/skills",
-      "commit": "49f948faa9258a0c61caceaf225e179651397431",
-      "sourceType": "github",
-      "skillPath": "skills/.curated/openai-docs/SKILL.md",
-      "computedHash": "836d1fec6c7c5460feb082fd9c86725cbe10486e009e1a3e9e8ebf877a33edd5",
-      "installMode": "copy"
-    },
     "prometheus-label-strategy": {
       "source": "grafana/skills",
       "commit": "8fb72a527961f05e708f53d2a0500709e12d7970",
