@@ -51,6 +51,7 @@ import {
   listPhoneNumbers,
   searchPhoneNumbers,
   purchasePhoneNumber,
+  describePurchaseOutcome,
   releasePhoneNumber,
   type PhoneNumber as ApiPhoneNumber,
   type Provider,
@@ -281,14 +282,19 @@ export default function PhoneNumbersPage() {
 
     setIsPurchasing(true);
     try {
-      await purchasePhoneNumber(
+      const purchased = await purchasePhoneNumber(
         {
           provider: selectedProvider,
           phone_number: selectedAvailableNumber,
         },
         workspaceId
       );
-      toast.success(`Successfully purchased ${selectedAvailableNumber}`);
+      const outcome = describePurchaseOutcome(purchased, selectedAvailableNumber);
+      if (outcome.kind === "warning") {
+        toast.warning(outcome.message, { duration: Infinity, closeButton: true });
+      } else {
+        toast.success(outcome.message);
+      }
       setIsPurchaseModalOpen(false);
       // Reload data to show new number
       await loadData();
