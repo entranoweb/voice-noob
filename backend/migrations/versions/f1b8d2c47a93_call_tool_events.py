@@ -4,7 +4,7 @@ One row per tool execution during a call, so a call's tool results can be read
 back through the API instead of living only in OpenTelemetry spans.
 
 Revision ID: f1b8d2c47a93
-Revises: e3a7c9d41f68
+Revises: b4c1d7e2a9f3
 Create Date: 2026-12-01 10:00:00.000000
 
 """
@@ -17,7 +17,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'f1b8d2c47a93'
-down_revision: Union[str, Sequence[str], None] = 'e3a7c9d41f68'
+down_revision: Union[str, Sequence[str], None] = 'b4c1d7e2a9f3'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
