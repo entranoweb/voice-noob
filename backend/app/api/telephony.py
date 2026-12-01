@@ -32,6 +32,7 @@ from app.core.config import settings
 from app.core.limiter import limiter
 from app.core.log_redaction import log_exception, redact_phone
 from app.core.ownership import parse_uuid
+from app.core.phone import E164Number
 from app.core.public_url import public_base_url, public_ws_base_url
 from app.core.stream_token import mint_stream_token
 from app.core.webhook_replay import (
@@ -113,14 +114,14 @@ class PurchasePhoneNumberRequest(BaseModel):
     """Request to purchase a phone number."""
 
     provider: str  # "twilio" or "telnyx"
-    phone_number: str
+    phone_number: E164Number
 
 
 class InitiateCallRequest(BaseModel):
     """Request to initiate an outbound call."""
 
-    to_number: str
-    from_number: str
+    to_number: E164Number
+    from_number: E164Number
     agent_id: str
 
 

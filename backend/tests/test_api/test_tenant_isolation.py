@@ -321,10 +321,12 @@ class TestPhoneNumberAssignment:
         assert response.json()["assigned_agent_id"] == str(world.alice.agent.id)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("spelling", [BOB_NUMBER, BOB_NUMBER.lstrip("+")])
+    @pytest.mark.parametrize("spelling", [BOB_NUMBER])
     async def test_a_second_account_cannot_register_a_held_number(
         self, world: World, spelling: str
     ) -> None:
+        # The bare-digit spelling is no longer reachable here: it is refused as
+        # not E.164 (422) before the ownership check, so it is never registered.
         await _register_number(world, world.bob, BOB_NUMBER)
 
         response = await world.client.post(
