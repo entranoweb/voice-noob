@@ -39,7 +39,7 @@ A new engine is one leg and one trace reader. Nothing else changes.
   phone leg: built and tested against a stand-in for Twilio, no real call
   placed yet; see [docs/PHONE-LEG.md](docs/PHONE-LEG.md)), `fake` and
   `fake_twilio` (tests).
-- **Traces**: `elevenlabs` (workflow and plain agents).
+- **Traces**: `elevenlabs` (workflow and plain agents). `synthiq` reads the call record from the Synthiq backend (`SYNTHIQ_API_URL`, `SYNTHIQ_API_TOKEN`; call id is the record's UUID) but the backend stores no tool calls, so it reports the call as not gradeable and says why (`traces/synthiq.py`).
 - **Statistics** (`stats.py`): pass rate with a Wilson interval.
 - **Batch runner** (`batch.py`): a directory of scenarios, several times each,
   behind a mutation guard, a per-name budget and reset hooks.

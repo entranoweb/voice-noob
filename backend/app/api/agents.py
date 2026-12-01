@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.allowed_domains import normalize_allowed_domain, normalize_allowed_domains
 from app.core.audit import AuditAction, record_audit
 from app.core.auth import CurrentUser
 from app.core.config import settings
@@ -568,6 +569,11 @@ class UpdateEmbedSettingsRequest(BaseModel):
     allowed_domains: list[str] | None = None
     embed_settings: dict[str, Any] | None = None
 
+    @field_validator("allowed_domains")
+    @classmethod
+    def _validate_allowed_domains(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else normalize_allowed_domains(value)
+
 
 @router.get("/{agent_id}/embed", response_model=EmbedSettingsResponse)
 async def get_embed_settings(
@@ -698,7 +704,7 @@ async def update_embed_settings(
 
             with suppress(ValueError, AttributeError):
                 parsed = urlparse(production_url)
-                hostname = parsed.hostname
+                hostname = normalize_allowed_domain(parsed.hostname) if parsed.hostname else None
                 if hostname:
                     # Add domain to allowed_domains if not already present
                     current_domains = list(agent.allowed_domains or [])
