@@ -1,4 +1,7 @@
-"""Add provider_call_id to campaign_contacts
+"""Add provider_call_id to campaign_contacts, and campaign links to call_records
+
+Also makes call_records.provider_call_id nullable (a campaign call is recorded
+before the carrier names it) and adds call_records.campaign_contact_id.
 
 Revision ID: b4c1d7e2a9f3
 Revises: e3a7c9d41f68

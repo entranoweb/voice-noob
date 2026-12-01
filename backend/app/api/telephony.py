@@ -417,7 +417,7 @@ def build_answer_webhook_url(request: Request, provider: str, agent_id: str) -> 
     )
 
 
-async def update_campaign_contact_from_call(
+async def update_campaign_contact_from_call(  # noqa: PLR0912
     call_record: CallRecord,
     call_status: str,
     duration_seconds: int,
@@ -490,40 +490,58 @@ async def update_campaign_contact_from_call(
         }
 
         new_status = status_map.get(call_status, CampaignContactStatus.COMPLETED.value)
-        cc.status = new_status
-        cc.last_call_id = call_record.id
-        cc.last_call_duration_seconds = duration_seconds
-        cc.last_call_outcome = call_status
 
-        # Get the campaign to update stats
         campaign_result = await db.execute(select(Campaign).where(Campaign.id == cc.campaign_id))
         campaign = campaign_result.scalar_one_or_none()
 
+        values: dict[str, Any] = {
+            "status": new_status,
+            "last_call_id": call_record.id,
+            "last_call_duration_seconds": duration_seconds,
+            "last_call_outcome": call_status,
+        }
+        failed = False
+        if campaign and new_status in (
+            CampaignContactStatus.FAILED.value,
+            CampaignContactStatus.BUSY.value,
+            CampaignContactStatus.NO_ANSWER.value,
+        ):
+            if cc.attempts < campaign.max_attempts_per_contact:
+                from datetime import timedelta
+
+                values["status"] = CampaignContactStatus.PENDING.value
+                values["next_attempt_at"] = datetime.now(UTC) + timedelta(
+                    minutes=campaign.retry_delay_minutes
+                )
+            else:
+                failed = True
+
+        # Only the writer that moves the contact out of CALLING counts it. The
+        # sweeper may have ended it already; overwriting that, or counting it a
+        # second time, would be wrong.
+        moved = await db.execute(
+            update(CampaignContact)
+            .where(
+                CampaignContact.id == cc.id,
+                CampaignContact.status == CampaignContactStatus.CALLING.value,
+            )
+            .values(**values)
+        )
+        if not moved.rowcount:  # type: ignore[attr-defined]
+            log.info("Campaign contact already ended; callback ignored")
+            return
         if campaign:
-            campaign.total_call_duration_seconds += duration_seconds
-
+            counters: dict[str, Any] = {
+                "total_call_duration_seconds": Campaign.total_call_duration_seconds
+                + duration_seconds
+            }
             if new_status == CampaignContactStatus.COMPLETED.value:
-                campaign.contacts_completed += 1
-            elif new_status in (
-                CampaignContactStatus.FAILED.value,
-                CampaignContactStatus.BUSY.value,
-                CampaignContactStatus.NO_ANSWER.value,
-            ):
-                # Check if we should retry
-                if cc.attempts < campaign.max_attempts_per_contact:
-                    # Schedule retry
-                    from datetime import timedelta
-
-                    cc.status = CampaignContactStatus.PENDING.value
-                    cc.next_attempt_at = datetime.now(UTC) + timedelta(
-                        minutes=campaign.retry_delay_minutes
-                    )
-                    log.info(
-                        "Scheduling retry",
-                        next_attempt=cc.next_attempt_at.isoformat(),
-                    )
-                else:
-                    campaign.contacts_failed += 1
+                counters["contacts_completed"] = Campaign.contacts_completed + 1
+            elif failed:
+                counters["contacts_failed"] = Campaign.contacts_failed + 1
+            await db.execute(update(Campaign).where(Campaign.id == campaign.id).values(**counters))
+        if values["status"] == CampaignContactStatus.PENDING.value:
+            log.info("Scheduling retry", next_attempt=values["next_attempt_at"].isoformat())
 
         log.info("Campaign contact updated", new_status=new_status)
         break  # Only update one campaign contact per call
@@ -1305,7 +1323,11 @@ async def _campaign_record_for(
 
 
 async def _bind_campaign_record(
-    request: Request, provider: str, provider_call_id: str, db: AsyncSession
+    request: Request,
+    provider: str,
+    provider_call_id: str,
+    db: AsyncSession,
+    agent_id: uuid.UUID | None,
 ) -> None:
     """Give the campaign call's record its carrier call id, from a verified webhook.
 
@@ -1314,8 +1336,10 @@ async def _bind_campaign_record(
     webhook for the call is what ties the carrier's id to the record. Touches
     only the attempt's newest record that has no id yet; a call with no
     ``campaign_contact_id`` in its URL is not a campaign call and is left alone.
+    The update is scoped to the agent whose account verified the webhook, so a
+    URL naming another agent's contact binds nothing.
     """
-    if not provider_call_id:
+    if not provider_call_id or agent_id is None:
         return
     raw = request.query_params.get("campaign_contact_id", "")
     try:
@@ -1326,6 +1350,7 @@ async def _bind_campaign_record(
         select(CallRecord.id)
         .where(
             CallRecord.provider == provider,
+            CallRecord.agent_id == agent_id,
             CallRecord.campaign_contact_id == cc_id,
             CallRecord.provider_call_id.is_(None),
         )
@@ -1335,7 +1360,11 @@ async def _bind_campaign_record(
     )
     result = await db.execute(
         update(CallRecord)
-        .where(CallRecord.id == newest_unbound, CallRecord.provider_call_id.is_(None))
+        .where(
+            CallRecord.id == newest_unbound,
+            CallRecord.agent_id == agent_id,
+            CallRecord.provider_call_id.is_(None),
+        )
         .values(provider_call_id=provider_call_id)
     )
     if result.rowcount:  # type: ignore[attr-defined]
@@ -1520,7 +1549,7 @@ async def twilio_status_callback(
         return {"status": "duplicate"}
     if call_record is None and owner_record is not None:
         # A campaign call whose first webhook is this one (no answer to speak of).
-        await _bind_campaign_record(request, "twilio", call_sid, db)
+        await _bind_campaign_record(request, "twilio", call_sid, db, owner_record.agent_id)
         result = await db.execute(select(CallRecord).where(CallRecord.provider_call_id == call_sid))
         call_record = result.scalar_one_or_none()
 
@@ -1631,7 +1660,7 @@ async def twilio_answer_webhook(
     call_sid = str(form.get("CallSid", ""))
 
     log = logger.bind(webhook="twilio_answer", agent_id=agent_id, call_sid=call_sid)
-    await _bind_campaign_record(request, "twilio", call_sid, db)
+    await _bind_campaign_record(request, "twilio", call_sid, db, owner.id if owner else None)
     won, lost_age = await _claim_outbound_answer(request, "twilio", call_sid, db)
     if not won:
         log.warning("outbound_answer_already_claimed")
@@ -1774,7 +1803,7 @@ async def telnyx_answer_webhook(
         call_control_id=event.call_id,
         wire_format=event.wire_format.value,
     )
-    await _bind_campaign_record(request, "telnyx", event.call_id, db)
+    await _bind_campaign_record(request, "telnyx", event.call_id, db, owner.id if owner else None)
     won, lost_age = await _claim_outbound_answer(request, "telnyx", event.call_id, db)
     if not won:
         log.warning("outbound_answer_already_claimed")
@@ -1814,7 +1843,7 @@ async def telnyx_status_callback(  # noqa: PLR0912
     if webhook_is_duplicate(request):
         return {"status": "duplicate"}
     if call_record is None and owner_record is not None:
-        await _bind_campaign_record(request, "telnyx", event.call_id, db)
+        await _bind_campaign_record(request, "telnyx", event.call_id, db, owner_record.agent_id)
         result = await db.execute(
             select(CallRecord).where(CallRecord.provider_call_id == event.call_id)
         )

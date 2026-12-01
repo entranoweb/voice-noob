@@ -47,6 +47,10 @@ STALE_CALLING_AFTER = timedelta(minutes=60)
 # A call the carrier has reported on that still has no terminal status this long
 # after the bridge's own duration cap (CALL_MAX_DURATION_S) lost its callback.
 LOST_CALLBACK_MARGIN = timedelta(minutes=10)
+# A record that ended this long ago with its contact still CALLING lost the
+# update that follows it; the grace keeps the sweep off the normal path.
+LOST_CALLBACK_GRACE = timedelta(minutes=5)
+_OPEN_STATUSES = (CallStatus.INITIATED, CallStatus.RINGING, CallStatus.IN_PROGRESS)
 RINGING_WINDOW = timedelta(minutes=10)
 
 
@@ -200,53 +204,101 @@ class CampaignWorker:
         return swept + lost
 
     async def _close_lost_callbacks(self, db: AsyncSession, now: datetime) -> int:
-        """End contacts whose call the carrier reported on but never finished.
+        """End contacts the carrier reported on whose own callbacks never finished them.
 
-        A call that has outlived the duration cap plus a margin cannot still be
-        running, yet no terminal status moved its contact out of CALLING, so it
-        would hold a concurrency slot for good. It may have been a whole
-        conversation, so it is never retried: the contact is FAILED with
-        ``terminal_status_missing`` and the record is closed with an explicit
-        unknown termination reason.
+        A contact still CALLING with a bound call record is normally finished by
+        the call's terminal callback. When that never lands (the callback is
+        lost, or the process dies between ending the record and updating the
+        contact), the contact would hold a concurrency slot for good. Two cases,
+        both closed here and never retried (it may have been a whole
+        conversation):
+
+        - the record is already terminal and has been for ``LOST_CALLBACK_GRACE``:
+          the contact follows the record (COMPLETED if it completed, otherwise
+          FAILED ``terminal_status_missing``);
+        - the record is still open after ``CALL_MAX_DURATION_S`` plus
+          ``LOST_CALLBACK_MARGIN``: no call can still be running, so the record is
+          closed with an unknown termination reason and the contact is FAILED
+          ``terminal_status_missing``.
+
+        The contact update is conditional on it still being CALLING, so a
+        concurrent terminal callback and this sweep count it exactly once.
         """
         limit = timedelta(seconds=settings.CALL_MAX_DURATION_S) + LOST_CALLBACK_MARGIN
+        terminal = [s.value for s in CallStatus if s not in _OPEN_STATUSES]
+        record_over = and_(
+            CallRecord.ended_at.is_not(None),
+            CallRecord.ended_at < now - LOST_CALLBACK_GRACE,
+        )
         result = await db.execute(
             select(CampaignContact, CallRecord)
             .join(CallRecord, CallRecord.campaign_contact_id == CampaignContact.id)
             .where(
                 CampaignContact.status == CampaignContactStatus.CALLING.value,
-                CampaignContact.last_attempt_at < now - limit,
                 CallRecord.provider_call_id.is_not(None),
                 CallRecord.created_at >= CampaignContact.last_attempt_at,
-                CallRecord.ended_at.is_(None),
+                or_(CampaignContact.last_attempt_at < now - limit, record_over),
             )
+            .order_by(CallRecord.created_at.desc())
             .with_for_update(of=CampaignContact, skip_locked=True)
         )
-        closed: dict[uuid.UUID, tuple[CampaignContact, CallRecord]] = {}
+        newest: dict[uuid.UUID, tuple[CampaignContact, CallRecord]] = {}
         for cc, record in result.all():
-            record.status = CallStatus.FAILED.value
-            record.ended_at = now
-            if record.termination_reason is None:
-                record.termination_reason = "unknown"
-            if cc.id not in closed:
-                cc.status = CampaignContactStatus.FAILED.value
-                cc.last_call_outcome = "terminal_status_missing"
-                cc.last_call_id = record.id
-                closed[cc.id] = (cc, record)
+            newest.setdefault(cc.id, (cc, record))
+
+        closed = 0
+        for cc, record in newest.values():
+            completed = record.status == CallStatus.COMPLETED.value
+            if record.ended_at is None and record.status not in terminal:
                 await db.execute(
-                    update(Campaign)
-                    .where(Campaign.id == cc.campaign_id)
-                    .values(contacts_failed=Campaign.contacts_failed + 1)
+                    update(CallRecord)
+                    .where(CallRecord.id == record.id, CallRecord.ended_at.is_(None))
+                    .values(
+                        status=CallStatus.FAILED.value,
+                        ended_at=now,
+                        termination_reason=func.coalesce(CallRecord.termination_reason, "unknown"),
+                    )
                 )
-        for cc, record in closed.values():
+                completed = False
+            outcome = "completed" if completed else "terminal_status_missing"
+            moved = await db.execute(
+                update(CampaignContact)
+                .where(
+                    CampaignContact.id == cc.id,
+                    CampaignContact.status == CampaignContactStatus.CALLING.value,
+                )
+                .values(
+                    status=(
+                        CampaignContactStatus.COMPLETED.value
+                        if completed
+                        else CampaignContactStatus.FAILED.value
+                    ),
+                    last_call_outcome=outcome,
+                    last_call_id=record.id,
+                    last_call_duration_seconds=record.duration_seconds or 0,
+                )
+            )
+            if not moved.rowcount:  # type: ignore[attr-defined]
+                continue
+            counter = (
+                {"contacts_completed": Campaign.contacts_completed + 1}
+                if completed
+                else {"contacts_failed": Campaign.contacts_failed + 1}
+            )
+            await db.execute(
+                update(Campaign).where(Campaign.id == cc.campaign_id).values(**counter)
+            )
+            closed += 1
             self.logger.warning(
-                "terminal_status_missing",
+                "campaign_contact_closed_without_terminal_callback",
+                outcome=outcome,
                 campaign_id=str(cc.campaign_id),
                 campaign_contact_id=str(cc.id),
                 provider_call_id=record.provider_call_id,
             )
-            record_campaign_terminal_status_missing()
-        return len(closed)
+            if not completed:
+                record_campaign_terminal_status_missing()
+        return closed
 
     @staticmethod
     async def _close_unbound_records(db: AsyncSession, campaign_contact_id: uuid.UUID) -> None:

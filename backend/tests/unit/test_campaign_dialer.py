@@ -31,6 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from twilio.base.exceptions import TwilioRestException
 
+from app.api import telephony
 from app.core.config import settings
 from app.db.redis import get_redis
 from app.db.session import get_db
@@ -686,3 +687,139 @@ async def test_an_answered_call_whose_terminal_callback_is_lost_is_closed_not_re
     assert await _sweep(factory) == 0
     await _pass(factory, campaign_id, service)
     assert service.dials == 1
+
+
+async def _end_record(factory: async_sessionmaker[AsyncSession], **values: Any) -> None:
+    async with factory() as db:
+        for record in (await db.execute(select(CallRecord))).scalars():
+            for key, value in values.items():
+                setattr(record, key, value)
+        await db.commit()
+
+
+@pytest.mark.parametrize(
+    ("failed", "contact_status", "outcome"),
+    [
+        pytest.param(False, "completed", "completed", id="record-completed"),
+        pytest.param(True, "failed", "terminal_status_missing", id="record-failed"),
+    ],
+)
+async def test_a_terminal_record_whose_contact_update_failed_does_not_leak_a_slot(
+    factory: async_sessionmaker[AsyncSession],
+    hooks: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    failed: bool,
+    contact_status: str,
+    outcome: str,
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    await _pass(factory, campaign_id, FakeTelephony(call_id=""))
+    query = await _query(factory, campaign_id)
+    await _post("twilio", hooks, "/webhooks/twilio/answer", query, {"CallSid": "CA5"})
+
+    async def broken(**_: Any) -> None:
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(telephony, "update_campaign_contact_from_call", broken)
+    async with factory() as db:
+        (record,) = (await db.execute(select(CallRecord))).scalars().all()
+        assert await telephony.finish_call_from_stream(
+            db,
+            provider="twilio",
+            provider_call_id="CA5",
+            agent_id=record.agent_id,
+            failed=failed,
+            duration_seconds=30,
+        )
+    (contact,) = await _contacts(factory, campaign_id)
+    assert contact.status == CALLING  # the record ended, the contact update was lost
+
+    # Just ended: the normal path may still be about to run, so it is left alone.
+    assert await _sweep(factory) == 0
+    # Well after, with the contact still CALLING, long before the duration cap.
+    await _end_record(factory, ended_at=datetime.now(UTC) - timedelta(minutes=6))
+    assert await _sweep(factory) == 1
+    (contact,) = await _contacts(factory, campaign_id)
+    assert contact.status == contact_status
+    assert contact.last_call_outcome == outcome
+    campaign = await _campaign(factory, campaign_id)
+    assert (campaign.contacts_completed, campaign.contacts_failed) == (
+        (1, 0) if contact_status == "completed" else (0, 1)
+    )
+    assert await _sweep(factory) == 0
+
+
+async def test_a_bind_for_another_agents_contact_binds_nothing(
+    factory: async_sessionmaker[AsyncSession], hooks: dict[str, Any]
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    await _pass(factory, campaign_id, FakeTelephony(call_id=""))
+    query = await _query(factory, campaign_id)
+    async with factory() as db:
+        agent_a = (await db.execute(select(Agent))).scalars().one()
+        agent_b = Agent(
+            id=uuid.uuid4(),
+            user_id=agent_a.user_id,
+            name="b",
+            system_prompt="p",
+            pricing_tier="balanced",
+        )
+        db.add(agent_b)
+        await db.commit()
+        b_id, a_id = agent_b.id, agent_a.id
+    # Signed for agent B (a real agent, so the signature checks out) but carrying
+    # agent A's campaign contact.
+    foreign = query.replace(f"agent_id={a_id}", f"agent_id={b_id}")
+    assert foreign != query
+    response = await _post("twilio", hooks, "/webhooks/twilio/answer", foreign, {"CallSid": "CA6"})
+    assert response.status_code == 200, response.text
+    (record,) = await _records(factory)
+    assert record.provider_call_id is None
+    # The right agent still binds it.
+    await _post("twilio", hooks, "/webhooks/twilio/answer", query, {"CallSid": "CA6"})
+    (record,) = await _records(factory)
+    assert record.provider_call_id == "CA6"
+
+
+async def test_a_late_terminal_callback_cannot_overwrite_the_sweepers_close(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    await _pass(factory, campaign_id, FakeTelephony(call_id=""))
+    async with factory() as db:
+        record = (await db.execute(select(CallRecord))).scalars().one()
+        record.provider_call_id = "CA8"
+        await db.commit()
+    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(hours=3))
+
+    class SweepsAfterTheRead:
+        """Lets the callback read the contact, then the sweeper closes it, then it writes."""
+
+        def __init__(self, inner: AsyncSession) -> None:
+            self.inner = inner
+            self.swept = False
+
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            result = await self.inner.execute(*args, **kwargs)
+            if not self.swept:
+                self.swept = True
+                assert await _sweep(factory) == 1
+            return result
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async with factory() as db:
+        record = (await db.execute(select(CallRecord))).scalars().one()
+        await telephony.update_campaign_contact_from_call(
+            record,
+            "completed",
+            42,
+            SweepsAfterTheRead(db),  # type: ignore[arg-type]
+        )
+        await db.commit()
+    (contact,) = await _contacts(factory, campaign_id)
+    assert contact.status == CampaignContactStatus.FAILED.value
+    assert contact.last_call_outcome == "terminal_status_missing"
+    campaign = await _campaign(factory, campaign_id)
+    assert (campaign.contacts_failed, campaign.contacts_completed) == (1, 0)
