@@ -77,7 +77,7 @@ class TestLoginRateLimit:
 
         response = await test_client.post(
             "/api/v1/auth/register",
-            json={"email": "b@example.com", "password": "Passw0rd!long-enough", "username": "b"},
+            json={"email": "b@example.com", "password": "x7Qm-2vLp9-Rt4w", "username": "b"},
         )
 
         assert response.status_code == 503
@@ -106,6 +106,94 @@ class TestLoginRateLimit:
         )
 
         assert response.status_code == 401
+
+
+# Every @limiter.limit route outside auth, classified. "closed" routes spend money,
+# send messages or are public and unauthenticated; they refuse with 503 when the
+# store is down. "open" routes only read or edit the caller's own records behind
+# a sign-in, so the per-worker fallback is acceptable (a looser count, no spend).
+CLOSED_ROUTES = [
+    ("POST", "/api/v1/tools/execute"),  # runs tools: SMS, calendar, CRM writes
+    ("POST", "/api/v1/telephony/phone-numbers/purchase"),  # buys a number
+    ("POST", "/api/v1/telephony/calls"),  # places an outbound call
+    ("POST", "/api/v1/testing/run"),  # spends the workspace's model key
+    ("POST", "/api/v1/testing/check"),
+    ("POST", "/api/v1/testing/run-all"),
+    ("POST", "/api/v1/qa/evaluate"),  # LLM evaluation
+    ("POST", "/api/v1/qa/evaluate/batch"),
+    ("POST", "/api/v1/realtime/session/some-agent"),  # mints a model session
+    ("GET", "/api/v1/realtime/token/some-agent"),  # mints a model token
+    ("POST", "/api/public/embed/pub_x/session"),  # public, unauthenticated
+    ("POST", "/api/public/embed/pub_x/token"),  # public, mints a model token
+    ("POST", "/api/public/embed/pub_x/tool-call"),  # public, runs tools
+    ("POST", "/api/public/embed/pub_x/transcript"),  # public, stores text
+]
+OPEN_ROUTES = [
+    ("GET", "/api/public/embed/pub_x/config"),  # public read of display settings
+    ("GET", "/api/public/embed/pub_x/frame-policy"),
+    ("POST", "/api/public/embed/pub_x/end"),  # releases a slot
+    ("GET", "/api/v1/crm/contacts"),  # own records, behind sign-in
+    ("GET", "/api/v1/workspaces"),
+    ("GET", "/api/v1/qa/status"),
+    ("GET", "/api/v1/qa/metrics"),
+    ("PUT", "/api/v1/agents/00000000-0000-0000-0000-000000000001"),
+    ("POST", "/api/v1/caller/runs"),  # authenticated upload, no spend
+]
+
+
+class TestOtherLimitedRoutes:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("method", "path"), CLOSED_ROUTES)
+    async def test_cost_bearing_route_is_refused_when_the_store_is_down(
+        self,
+        test_client: AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+        production: None,
+        method: str,
+        path: str,
+    ) -> None:
+        from app.core.limiter import limiter
+
+        monkeypatch.setattr(limiter, "_storage", _BrokenLimiterStorage())
+        before = _refusals("rate_limit")
+
+        response = await test_client.request(method, path, json={})
+
+        assert response.status_code == 503, response.text
+        assert response.headers["retry-after"] == "15"
+        assert "Sign-in" not in response.json()["detail"]
+        assert _refusals("rate_limit") == before + 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("method", "path"), OPEN_ROUTES)
+    async def test_read_or_own_record_route_keeps_the_per_worker_fallback(
+        self,
+        test_client: AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+        production: None,
+        method: str,
+        path: str,
+    ) -> None:
+        from app.core.limiter import limiter
+
+        monkeypatch.setattr(limiter, "_storage", _BrokenLimiterStorage())
+
+        response = await test_client.request(method, path, json={})
+
+        assert response.status_code != 503, response.text
+
+    @pytest.mark.asyncio
+    async def test_debug_keeps_the_fallback_for_a_closed_route(
+        self, test_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.limiter import limiter
+
+        monkeypatch.setattr(settings, "DEBUG", True)
+        monkeypatch.setattr(limiter, "_storage", _BrokenLimiterStorage())
+
+        response = await test_client.post("/api/v1/testing/run", json={})
+
+        assert response.status_code != 503
 
 
 class TestEmbedGuards:

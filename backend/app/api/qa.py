@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.config import settings
-from app.core.limiter import limiter
+from app.core.limiter import limiter, require_rate_limit_store
 from app.core.limits import MAX_LIST_ITEMS, enforce_caps_on_update
 from app.db.session import get_db
 from app.models.call_evaluation import CallEvaluation
@@ -710,7 +710,11 @@ async def get_call_evaluation(
     )
 
 
-@router.post("/evaluate", response_model=EvaluateCallResponse)
+@router.post(
+    "/evaluate",
+    response_model=EvaluateCallResponse,
+    dependencies=[Depends(require_rate_limit_store)],
+)
 @limiter.limit("10/minute")
 async def evaluate_call(
     body: EvaluateCallRequest,
@@ -800,7 +804,11 @@ async def _batch_evaluate_background(
         log.exception("background_batch_evaluation_failed")
 
 
-@router.post("/evaluate/batch", response_model=BatchEvaluateResponse)
+@router.post(
+    "/evaluate/batch",
+    response_model=BatchEvaluateResponse,
+    dependencies=[Depends(require_rate_limit_store)],
+)
 @limiter.limit("5/minute")
 async def batch_evaluate_calls(
     body: BatchEvaluateRequest,

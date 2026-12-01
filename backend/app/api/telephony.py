@@ -29,7 +29,7 @@ from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.call_ref import mint_call_ref, parse_call_ref
 from app.core.config import settings
-from app.core.limiter import limiter
+from app.core.limiter import limiter, require_rate_limit_store
 from app.core.log_redaction import log_exception, redact_phone
 from app.core.ownership import parse_uuid
 from app.core.public_url import public_base_url, public_ws_base_url
@@ -807,7 +807,11 @@ async def _configure_webhook_for_provider(
     return bool(webhook_success)
 
 
-@router.post("/phone-numbers/purchase", response_model=PhoneNumberResponse)
+@router.post(
+    "/phone-numbers/purchase",
+    response_model=PhoneNumberResponse,
+    dependencies=[Depends(require_rate_limit_store)],
+)
 @limiter.limit("5/minute")  # Strict rate limit for phone number purchases (costs money!)
 async def purchase_phone_number(
     purchase_request: PurchasePhoneNumberRequest,
@@ -946,7 +950,9 @@ async def release_phone_number(
 # =============================================================================
 
 
-@router.post("/calls", response_model=CallResponse)
+@router.post(
+    "/calls", response_model=CallResponse, dependencies=[Depends(require_rate_limit_store)]
+)
 @limiter.limit("30/minute")  # Rate limit outbound call initiation (costs money!)
 async def initiate_call(
     call_request: InitiateCallRequest,

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.integrations import get_workspace_integrations
 from app.core.auth import CurrentUser, user_id_to_uuid
-from app.core.limiter import limiter
+from app.core.limiter import limiter, require_rate_limit_store
 from app.core.limits import SHORT_TEXT_MAX_CHARS, BoundedDict
 from app.core.log_redaction import log_exception, redact_arguments
 from app.core.ownership import get_owned_agent, owned_agent_workspace_id
@@ -32,7 +32,7 @@ class ToolExecuteRequest(BaseModel):
     agent_id: str = Field(max_length=SHORT_TEXT_MAX_CHARS)
 
 
-@router.post("/execute")
+@router.post("/execute", dependencies=[Depends(require_rate_limit_store)])
 @limiter.limit(TOOL_EXECUTE_LIMIT)
 async def execute_tool(
     request: Request,
