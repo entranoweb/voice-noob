@@ -2,13 +2,10 @@
  * API client for telephony management (phone numbers, calls)
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+import { authFetch, getAuthHeaders } from "@/lib/auth-session";
+import { responseErrorMessage } from "@/lib/api-errors";
 
-function getAuthHeaders(): HeadersInit {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 /**
  * Fetch with timeout to prevent hanging requests
@@ -28,7 +25,7 @@ async function fetchWithTimeout(
   };
 
   try {
-    const response = await fetch(url, {
+    const response = await authFetch(url, {
       ...options,
       headers,
       signal: controller.signal,
@@ -104,8 +101,7 @@ export async function listPhoneNumbers(
     if (response.status === 400 || response.status === 422) {
       return [];
     }
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to list phone numbers");
+    throw new Error(await responseErrorMessage(response, "Failed to list phone numbers"));
   }
 
   return response.json();
@@ -136,8 +132,7 @@ export async function searchPhoneNumbers(
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to search phone numbers");
+    throw new Error(await responseErrorMessage(response, "Failed to search phone numbers"));
   }
 
   return response.json();
@@ -162,8 +157,7 @@ export async function purchasePhoneNumber(
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to purchase phone number");
+    throw new Error(await responseErrorMessage(response, "Failed to purchase phone number"));
   }
 
   return response.json();
@@ -185,8 +179,7 @@ export async function releasePhoneNumber(
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to release phone number");
+    throw new Error(await responseErrorMessage(response, "Failed to release phone number"));
   }
 }
 
@@ -203,8 +196,7 @@ export async function initiateCall(request: InitiateCallRequest): Promise<CallRe
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to initiate call");
+    throw new Error(await responseErrorMessage(response, "Failed to initiate call"));
   }
 
   return response.json();
@@ -222,7 +214,6 @@ export async function hangupCall(callId: string, provider: Provider): Promise<vo
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to hang up call");
+    throw new Error(await responseErrorMessage(response, "Failed to hang up call"));
   }
 }

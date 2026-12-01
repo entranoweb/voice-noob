@@ -3,7 +3,7 @@
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +29,27 @@ router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
 # Pagination constants
 MAX_AGENTS_LIMIT = 100
 
+# The tiers an agent can be created or moved to. Only these have an engine: both run on
+# OpenAI Realtime (see realtime_models.realtime_model_for_tier). "budget" and "balanced"
+# were planned cascaded STT/LLM/TTS pipelines that do not exist, so an agent on either
+# would have its calls run on the premium model while the browser/embed Realtime
+# endpoints refuse it.
+SUPPORTED_PRICING_TIERS = ("premium-mini", "premium")
+_KNOWN_PRICING_TIERS = ("budget", "balanced", *SUPPORTED_PRICING_TIERS)
+
+
+def _check_pricing_tier(value: str) -> str:
+    if value in SUPPORTED_PRICING_TIERS:
+        return value
+    if value in _KNOWN_PRICING_TIERS:
+        raise ValueError(
+            f"Pricing tier '{value}' is not available: it has no voice engine. "
+            f"Use one of: {', '.join(SUPPORTED_PRICING_TIERS)}."
+        )
+    raise ValueError(
+        f"Unknown pricing tier '{value}'. Use one of: {', '.join(SUPPORTED_PRICING_TIERS)}."
+    )
+
 
 # Pydantic schemas
 class CreateAgentRequest(BaseModel):
@@ -36,7 +57,13 @@ class CreateAgentRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=DESCRIPTION_MAX_CHARS)
-    pricing_tier: str = Field(..., pattern="^(budget|balanced|premium-mini|premium)$")
+    pricing_tier: str
+
+    @field_validator("pricing_tier")
+    @classmethod
+    def _tier_has_an_engine(cls, value: str) -> str:
+        return _check_pricing_tier(value)
+
     system_prompt: str = Field(..., min_length=10, max_length=PROMPT_MAX_CHARS)
     language: str = Field(default="en-US")
     voice: str = Field(default="shimmer")
@@ -76,7 +103,13 @@ class UpdateAgentRequest(BaseModel):
 
     name: str | None = Field(None, min_length=1, max_length=200)
     description: str | None = None
-    pricing_tier: str | None = Field(None, pattern="^(budget|balanced|premium-mini|premium)$")
+    pricing_tier: str | None = None
+
+    @field_validator("pricing_tier")
+    @classmethod
+    def _tier_has_an_engine(cls, value: str | None) -> str | None:
+        return None if value is None else _check_pricing_tier(value)
+
     system_prompt: str | None = Field(None, min_length=10)
     language: str | None = None
     voice: str | None = None

@@ -2,13 +2,10 @@
  * API client for agent management
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+import { authFetch, getAuthHeaders } from "@/lib/auth-session";
+import { responseErrorMessage } from "@/lib/api-errors";
 
-function getAuthHeaders(): HeadersInit {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 /**
  * Fetch with timeout to prevent hanging requests
@@ -28,7 +25,7 @@ async function fetchWithTimeout(
   };
 
   try {
-    const response = await fetch(url, {
+    const response = await authFetch(url, {
       ...options,
       headers,
       signal: controller.signal,
@@ -104,8 +101,7 @@ export async function createAgent(request: CreateAgentRequest): Promise<Agent> {
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to create agent");
+    throw new Error(await responseErrorMessage(response, "Failed to create agent"));
   }
 
   return response.json();
@@ -169,8 +165,7 @@ export async function updateAgent(agentId: string, request: UpdateAgentRequest):
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to update agent");
+    throw new Error(await responseErrorMessage(response, "Failed to update agent"));
   }
 
   return response.json();
@@ -185,8 +180,7 @@ export async function deleteAgent(agentId: string): Promise<void> {
   });
 
   if (!response.ok && response.status !== 204) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to delete agent");
+    throw new Error(await responseErrorMessage(response, "Failed to delete agent"));
   }
 }
 
@@ -242,8 +236,7 @@ export async function updateEmbedSettings(
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to update embed settings");
+    throw new Error(await responseErrorMessage(response, "Failed to update embed settings"));
   }
 
   return response.json();
