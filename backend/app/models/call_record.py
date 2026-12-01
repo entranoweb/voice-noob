@@ -55,11 +55,22 @@ class CallRecord(Base):
     provider: Mapped[str] = mapped_column(
         String(50), nullable=False, comment="Telephony provider: twilio or telnyx"
     )
-    provider_call_id: Mapped[str] = mapped_column(
+    # Null only for a campaign call the dialer has claimed but no carrier webhook
+    # has named yet: the first webhook (answer or status) fills it in.
+    provider_call_id: Mapped[str | None] = mapped_column(
         String(255),
-        nullable=False,
+        nullable=True,
         index=True,
         comment="Provider call ID (CallSid for Twilio, call_control_id for Telnyx)",
+    )
+
+    # The campaign contact this call is an attempt for. Not a foreign key:
+    # campaign_contacts already points back here (last_call_id).
+    campaign_contact_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="Campaign contact this call is an attempt for, if it is a campaign call",
     )
 
     # Agent reference
