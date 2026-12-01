@@ -253,6 +253,12 @@ class Settings(BaseSettings):
     # which alone would let one address use an agent's whole hour for everyone
     # else.
     EMBED_KEYS_PER_IP_PER_AGENT_PER_HOUR: int = Field(default=10, ge=1)
+    # How many widget sockets may be open at once (app.core.embed_session_limit):
+    # per visitor per agent, and per agent across everyone. Each can run up to
+    # EMBED_SESSION_MAX_SECONDS on the owner's key. The session route's own limit
+    # is per minute and does not bound how many stay open together.
+    EMBED_SESSIONS_PER_IP_PER_AGENT: int = Field(default=3, ge=1)
+    EMBED_SESSIONS_PER_AGENT: int = Field(default=20, ge=1)
     # Dashboard test page keys (authenticated). The page asks for the microphone
     # after it has the key, and a first-time permission prompt can take a while.
     REALTIME_DASHBOARD_KEY_TTL_SECONDS: int = Field(default=300, ge=10, le=7200)
@@ -466,6 +472,9 @@ class Settings(BaseSettings):
     # When the call ends while a tool is running (a booking write, say), how long
     # the tool may keep running before it is cancelled.
     CALL_TOOL_GRACE_S: float = 10.0
+    # After the end_call tool: the longest the call is held open for the model's
+    # goodbye to be generated and played before the line is dropped regardless.
+    CALL_FAREWELL_TIMEOUT_S: float = Field(default=8.0, gt=0)
 
     # Data retention sweep (app.services.data_protection). Deletes call data
     # older than each account's retention period. Off unless an operator turns

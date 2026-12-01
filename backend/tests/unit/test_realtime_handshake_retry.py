@@ -262,6 +262,38 @@ class TestWholeToolTimeout:
         assert (await session.handle_function_call_event(self._event()))["success"] is True
 
     @pytest.mark.asyncio
+    async def test_executing_a_call_sends_its_output_and_never_asks_for_a_response(
+        self, session: GPTRealtimeSession
+    ) -> None:
+        async def quick(_: dict[str, Any]) -> dict[str, Any]:
+            return {"success": True}
+
+        session.handle_tool_call = quick  # type: ignore[method-assign]
+
+        await session.execute_function_call(self._event())
+
+        sent = session.connection.conversation.item.create.await_args.kwargs["item"]
+        assert sent["type"] == "function_call_output"
+        assert sent["call_id"] == "fc-1"
+        session.connection.response.create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_tool_that_raises_still_gives_the_model_an_output(
+        self, session: GPTRealtimeSession
+    ) -> None:
+        async def boom(_: dict[str, Any]) -> dict[str, Any]:
+            raise RuntimeError("crm exploded")
+
+        session.handle_tool_call = boom  # type: ignore[method-assign]
+
+        result = await session.execute_function_call(self._event())
+
+        assert result["success"] is False
+        sent = session.connection.conversation.item.create.await_args.kwargs["item"]
+        assert json.loads(sent["output"])["success"] is False
+        assert "crm exploded" not in sent["output"]
+
+    @pytest.mark.asyncio
     async def test_the_idle_clock_restarts_when_the_tool_times_out(
         self, session: GPTRealtimeSession
     ) -> None:

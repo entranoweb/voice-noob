@@ -3,10 +3,11 @@
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.allowed_domains import normalize_allowed_domain, normalize_allowed_domains
 from app.core.audit import AuditAction, record_audit
 from app.core.auth import CurrentUser
 from app.core.config import settings
@@ -29,6 +30,27 @@ router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
 # Pagination constants
 MAX_AGENTS_LIMIT = 100
 
+# The tiers an agent can be created or moved to. Only these have an engine: both run on
+# OpenAI Realtime (see realtime_models.realtime_model_for_tier). "budget" and "balanced"
+# were planned cascaded STT/LLM/TTS pipelines that do not exist, so an agent on either
+# would have its calls run on the premium model while the browser/embed Realtime
+# endpoints refuse it.
+SUPPORTED_PRICING_TIERS = ("premium-mini", "premium")
+_KNOWN_PRICING_TIERS = ("budget", "balanced", *SUPPORTED_PRICING_TIERS)
+
+
+def _check_pricing_tier(value: str) -> str:
+    if value in SUPPORTED_PRICING_TIERS:
+        return value
+    if value in _KNOWN_PRICING_TIERS:
+        raise ValueError(
+            f"Pricing tier '{value}' is not available: it has no voice engine. "
+            f"Use one of: {', '.join(SUPPORTED_PRICING_TIERS)}."
+        )
+    raise ValueError(
+        f"Unknown pricing tier '{value}'. Use one of: {', '.join(SUPPORTED_PRICING_TIERS)}."
+    )
+
 
 # Pydantic schemas
 class CreateAgentRequest(BaseModel):
@@ -36,7 +58,13 @@ class CreateAgentRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=DESCRIPTION_MAX_CHARS)
-    pricing_tier: str = Field(..., pattern="^(budget|balanced|premium-mini|premium)$")
+    pricing_tier: str
+
+    @field_validator("pricing_tier")
+    @classmethod
+    def _tier_has_an_engine(cls, value: str) -> str:
+        return _check_pricing_tier(value)
+
     system_prompt: str = Field(..., min_length=10, max_length=PROMPT_MAX_CHARS)
     language: str = Field(default="en-US")
     voice: str = Field(default="shimmer")
@@ -76,7 +104,13 @@ class UpdateAgentRequest(BaseModel):
 
     name: str | None = Field(None, min_length=1, max_length=200)
     description: str | None = None
-    pricing_tier: str | None = Field(None, pattern="^(budget|balanced|premium-mini|premium)$")
+    pricing_tier: str | None = None
+
+    @field_validator("pricing_tier")
+    @classmethod
+    def _tier_has_an_engine(cls, value: str | None) -> str | None:
+        return None if value is None else _check_pricing_tier(value)
+
     system_prompt: str | None = Field(None, min_length=10)
     language: str | None = None
     voice: str | None = None
@@ -445,55 +479,32 @@ def _apply_agent_updates(agent: Agent, request: UpdateAgentRequest) -> None:
 
 
 def _get_provider_config(tier: str) -> dict[str, Any]:
-    """Get provider configuration for pricing tier.
+    """Provider configuration for a pricing tier that has a voice engine.
 
     Args:
-        tier: Pricing tier (budget, balanced, premium)
+        tier: One of SUPPORTED_PRICING_TIERS
 
     Returns:
         Provider configuration
-    """
-    # Models as of Nov 2025 (OpenAI ones come from settings):
-    # - Deepgram: nova-3 (GA Feb 2025, 54% better accuracy than nova-2)
-    # - ElevenLabs: eleven_flash_v2_5 (~75ms latency, 32 languages)
-    # - OpenAI: the Realtime models named in settings (OPENAI_REALTIME_MODEL_*)
-    # - Google: gemini-2.5-flash with native audio (30 HD voices)
-    configs = {
-        "budget": {
-            "llm_provider": "cerebras",
-            "llm_model": "llama-3.3-70b",
-            "stt_provider": "deepgram",
-            "stt_model": "nova-3",
-            "tts_provider": "elevenlabs",
-            "tts_model": "eleven_flash_v2_5",
-        },
-        "balanced": {
-            "llm_provider": "google",
-            "llm_model": "gemini-2.5-flash",
-            "stt_provider": "google",
-            "stt_model": "built-in",
-            "tts_provider": "google",
-            "tts_model": "built-in",
-        },
-        "premium-mini": {
-            "llm_provider": "openai-realtime",
-            "llm_model": settings.OPENAI_REALTIME_MODEL_PREMIUM_MINI,
-            "stt_provider": "openai",
-            "stt_model": "built-in",
-            "tts_provider": "openai",
-            "tts_model": "built-in",
-        },
-        "premium": {
-            "llm_provider": "openai-realtime",
-            "llm_model": settings.OPENAI_REALTIME_MODEL_PREMIUM,
-            "stt_provider": "openai",
-            "stt_model": "built-in",
-            "tts_provider": "openai",
-            "tts_model": "built-in",
-        },
-    }
 
-    return configs.get(tier, configs["balanced"])
+    Raises:
+        ValueError: The tier has no engine (the request models refuse these first).
+    """
+    if tier not in SUPPORTED_PRICING_TIERS:
+        raise ValueError(f"Pricing tier '{tier}' has no voice engine")
+    model = (
+        settings.OPENAI_REALTIME_MODEL_PREMIUM_MINI
+        if tier == "premium-mini"
+        else settings.OPENAI_REALTIME_MODEL_PREMIUM
+    )
+    return {
+        "llm_provider": "openai-realtime",
+        "llm_model": model,
+        "stt_provider": "openai",
+        "stt_model": "built-in",
+        "tts_provider": "openai",
+        "tts_model": "built-in",
+    }
 
 
 def _agent_to_response(agent: Agent) -> AgentResponse:
@@ -557,6 +568,11 @@ class UpdateEmbedSettingsRequest(BaseModel):
     embed_enabled: bool | None = None
     allowed_domains: list[str] | None = None
     embed_settings: dict[str, Any] | None = None
+
+    @field_validator("allowed_domains")
+    @classmethod
+    def _validate_allowed_domains(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else normalize_allowed_domains(value)
 
 
 @router.get("/{agent_id}/embed", response_model=EmbedSettingsResponse)
@@ -688,7 +704,7 @@ async def update_embed_settings(
 
             with suppress(ValueError, AttributeError):
                 parsed = urlparse(production_url)
-                hostname = parsed.hostname
+                hostname = normalize_allowed_domain(parsed.hostname) if parsed.hostname else None
                 if hostname:
                     # Add domain to allowed_domains if not already present
                     current_domains = list(agent.allowed_domains or [])

@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, Check, Code, ExternalLink, Settings, Globe, AlertCircle } from "lucide-react";
+import { Copy, Check, Code, ExternalLink, Settings, Globe, AlertCircle, X } from "lucide-react";
 import { toast } from "sonner";
 import {
   Dialog,
@@ -27,6 +27,7 @@ import { Badge } from "@/components/ui/badge";
 import { api } from "@/lib/api";
 import type { Agent } from "@/lib/api/agents";
 import { updateEmbedSettings } from "@/lib/api/agents";
+import { addDomain, EMPTY_ALLOWED_DOMAINS_COPY, parseAllowedDomain } from "@/lib/allowed-domains";
 
 interface EmbedAgentDialogProps {
   open: boolean;
@@ -60,12 +61,16 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
   const queryClient = useQueryClient();
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedIframe, setCopiedIframe] = useState(false);
-  const [position, setPosition] = useState("bottom-right");
-  const [theme, setTheme] = useState("auto");
+  // null means "not overridden here": the saved value applies, and the script tag
+  // leaves the attribute out so the widget can use it.
+  const [positionOverride, setPositionOverride] = useState<string | null>(null);
+  const [themeOverride, setThemeOverride] = useState<string | null>(null);
   const [buttonText, setButtonText] = useState("Talk to us");
   const [isSaving, setIsSaving] = useState(false);
   const [productionUrl, setProductionUrl] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [domainInput, setDomainInput] = useState("");
+  const [domainError, setDomainError] = useState<string | null>(null);
 
   // Fetch embed settings
   const { data: embedSettings, isLoading } = useQuery<EmbedSettings>({
@@ -76,6 +81,10 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
     },
     enabled: open,
   });
+
+  const saved = (embedSettings?.embed_settings ?? {}) as { position?: string; theme?: string };
+  const position = positionOverride ?? saved.position ?? "bottom-right";
+  const theme = themeOverride ?? saved.theme ?? "auto";
 
   // Initialize settings from embed settings
   useEffect(() => {
@@ -125,6 +134,37 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
     }
   };
 
+  // Replace the agent's allowed domains. Errors from the server are shown, not swallowed.
+  const saveAllowedDomains = async (domains: string[]): Promise<boolean> => {
+    setIsSaving(true);
+    try {
+      await updateEmbedSettings(agent.id, { allowed_domains: domains });
+      await queryClient.invalidateQueries({ queryKey: ["agent-embed", agent.id] });
+      toast.success("Allowed domains saved");
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to save allowed domains";
+      setDomainError(message);
+      toast.error(message);
+      return false;
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const addAllowedDomain = async () => {
+    const parsed = parseAllowedDomain(domainInput);
+    if (!parsed.ok) {
+      setDomainError(parsed.error);
+      return;
+    }
+    const current = embedSettings?.allowed_domains ?? [];
+    if (await saveAllowedDomains(addDomain(current, parsed.domain))) {
+      setDomainInput("");
+      setDomainError(null);
+    }
+  };
+
   // Reset states when dialog closes
   useEffect(() => {
     if (!open) {
@@ -150,9 +190,7 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
 <script src="${baseUrl}/widget/v1/widget.js" defer></script>
 <voice-agent
   agent-id="${embedSettings.public_id}"
-  position="${position}"
-  theme="${theme}"
-></voice-agent>`;
+${positionOverride ? `  position="${positionOverride}"\n` : ""}${themeOverride ? `  theme="${themeOverride}"\n` : ""}></voice-agent>`;
   };
 
   const getIframeCode = () => {
@@ -204,7 +242,7 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label htmlFor="position">Position</Label>
-                <Select value={position} onValueChange={setPosition}>
+                <Select value={position} onValueChange={setPositionOverride}>
                   <SelectTrigger id="position">
                     <SelectValue placeholder="Select position" />
                   </SelectTrigger>
@@ -219,7 +257,7 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
               </div>
               <div className="space-y-2">
                 <Label htmlFor="theme">Theme</Label>
-                <Select value={theme} onValueChange={setTheme}>
+                <Select value={theme} onValueChange={setThemeOverride}>
                   <SelectTrigger id="theme">
                     <SelectValue placeholder="Select theme" />
                   </SelectTrigger>
@@ -416,26 +454,68 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
 
                 {/* Allowed Domains */}
                 <div className="space-y-2">
-                  <Label className="flex items-center gap-2">
+                  <Label htmlFor="allowedDomain" className="flex items-center gap-2">
                     <Globe className="h-3.5 w-3.5" />
                     Allowed Domains
                   </Label>
                   <p className="text-xs text-muted-foreground">
-                    These domains are allowed to embed your widget. Empty list allows all domains.
+                    Only these websites can show your widget. Use a plain domain such as{" "}
+                    <code>shop.example.com</code>, or <code>*.example.com</code> for every subdomain
+                    (not <code>example.com</code> itself). An empty list allows no other website.
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     {embedSettings.allowed_domains.length > 0 ? (
                       embedSettings.allowed_domains.map((domain) => (
-                        <Badge key={domain} variant="secondary" className="text-xs">
+                        <Badge key={domain} variant="secondary" className="gap-1 text-xs">
                           {domain}
+                          <button
+                            type="button"
+                            aria-label={`Remove ${domain}`}
+                            className="rounded-sm opacity-70 hover:opacity-100"
+                            disabled={isSaving}
+                            onClick={() =>
+                              void saveAllowedDomains(
+                                embedSettings.allowed_domains.filter((d) => d !== domain)
+                              )
+                            }
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
                         </Badge>
                       ))
                     ) : (
                       <span className="text-xs italic text-muted-foreground">
-                        All domains allowed
+                        {EMPTY_ALLOWED_DOMAINS_COPY}
                       </span>
                     )}
                   </div>
+                  <form
+                    className="flex gap-2"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void addAllowedDomain();
+                    }}
+                  >
+                    <Input
+                      id="allowedDomain"
+                      value={domainInput}
+                      onChange={(e) => {
+                        setDomainInput(e.target.value);
+                        setDomainError(null);
+                      }}
+                      placeholder="shop.example.com or *.example.com"
+                      className="flex-1"
+                      aria-invalid={domainError !== null}
+                    />
+                    <Button type="submit" size="sm" variant="secondary" disabled={isSaving}>
+                      Add
+                    </Button>
+                  </form>
+                  {domainError && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {domainError}
+                    </p>
+                  )}
                 </div>
               </CollapsibleContent>
             </Collapsible>

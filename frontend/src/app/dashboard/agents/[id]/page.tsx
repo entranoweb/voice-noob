@@ -55,7 +55,8 @@ import {
 import { api } from "@/lib/api";
 import { getLanguagesForTier } from "@/lib/languages";
 import { AVAILABLE_INTEGRATIONS } from "@/lib/integrations";
-import { REALTIME_MODEL_PREMIUM } from "@/lib/pricing-tiers";
+import { REALTIME_MODEL_PREMIUM, REALTIME_MODEL_PREMIUM_MINI } from "@/lib/pricing-tiers";
+import { isEngineTier, tierToSend } from "@/lib/agent-tiers";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 
 import {
@@ -73,6 +74,10 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Slider } from "@/components/ui/slider";
 import { cn } from "@/lib/utils";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
+
+function errorText(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : "unknown error";
+}
 
 // Best practices system prompt template based on OpenAI's 2025 GPT Realtime guidelines
 const BEST_PRACTICES_PROMPT = `# Role & Identity
@@ -156,19 +161,8 @@ const agentFormSchema = z.object({
   description: z.string().optional(),
   language: z.string().min(1, "Please select a language"),
 
-  // Voice Settings
-  ttsProvider: z.enum(["elevenlabs", "openai", "google"]),
-  elevenLabsModel: z.string().default("turbo-v2.5"),
-  elevenLabsVoiceId: z.string().optional(),
-  ttsSpeed: z.number().min(0.5).max(2).default(1),
-
-  // STT Settings
-  sttProvider: z.enum(["deepgram", "openai", "google"]),
-  deepgramModel: z.string().default("nova-3"),
-
-  // LLM Settings
-  llmProvider: z.enum(["openai", "openai-realtime", "anthropic", "google"]),
-  llmModel: z.string().default("gpt-4o"),
+  // Engine. Only OpenAI Realtime exists; the tier picks the model.
+  pricingTier: z.string().min(1),
   voice: z.string().default("marin"),
   systemPrompt: z.string().min(10, "System prompt is required"),
   initialGreeting: z.string().optional(),
@@ -207,15 +201,7 @@ type AgentFormValues = z.output<typeof agentFormSchema>;
 // Map fields to their respective tabs for error tracking
 const TAB_FIELDS: Record<string, (keyof AgentFormValues)[]> = {
   basic: ["name", "description", "language", "selectedWorkspaces", "isActive"],
-  voice: [
-    "ttsProvider",
-    "elevenLabsModel",
-    "elevenLabsVoiceId",
-    "ttsSpeed",
-    "sttProvider",
-    "deepgramModel",
-  ],
-  llm: ["llmProvider", "llmModel", "voice", "systemPrompt", "temperature", "maxTokens"],
+  llm: ["pricingTier", "voice", "systemPrompt", "temperature", "maxTokens"],
   tools: ["enabledTools", "enabledToolIds"],
   advanced: [
     "telephonyProvider",
@@ -325,14 +311,7 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
       name: "",
       description: "",
       language: "en-US",
-      ttsProvider: "elevenlabs",
-      elevenLabsModel: "turbo-v2.5",
-      elevenLabsVoiceId: undefined,
-      ttsSpeed: 1,
-      sttProvider: "deepgram",
-      deepgramModel: "nova-3",
-      llmProvider: "openai-realtime",
-      llmModel: REALTIME_MODEL_PREMIUM,
+      pricingTier: "premium",
       systemPrompt: "",
       initialGreeting: "",
       temperature: 0.7,
@@ -362,14 +341,7 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
         name: agent.name,
         description: agent.description ?? "",
         language: agent.language,
-        ttsProvider: "elevenlabs",
-        elevenLabsModel: "turbo-v2.5",
-        elevenLabsVoiceId: undefined,
-        ttsSpeed: 1,
-        sttProvider: "deepgram",
-        deepgramModel: "nova-3",
-        llmProvider: agent.pricing_tier === "premium" ? "openai-realtime" : "openai",
-        llmModel: agent.pricing_tier === "premium" ? REALTIME_MODEL_PREMIUM : "gpt-4o",
+        pricingTier: agent.pricing_tier,
         voice: agent.voice ?? "marin",
         systemPrompt: agent.system_prompt,
         initialGreeting: agent.initial_greeting ?? "",
@@ -436,59 +408,13 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
     enabled: !!selectedWorkspaces[0] && !!agent && !isDeleting,
   });
 
-  // Watch the LLM provider to conditionally show/hide Voice tab
-  const llmProvider = form.watch("llmProvider");
-  const isRealtimeProvider = llmProvider === "openai-realtime";
+  const selectedTier = form.watch("pricingTier");
+  const availableLanguages = useMemo(
+    () => getLanguagesForTier(selectedTier as "budget" | "balanced" | "premium-mini" | "premium"),
+    [selectedTier]
+  );
 
-  // Get available languages based on agent's pricing tier
-  const availableLanguages = useMemo(() => {
-    const tier = (agent?.pricing_tier ?? "balanced") as "budget" | "balanced" | "premium";
-    return getLanguagesForTier(tier);
-  }, [agent?.pricing_tier]);
-
-  // Track user-initiated provider changes vs data-loading changes
-  const previousProvider = useRef<string | null>(null);
-
-  // Auto-select appropriate model when user changes the provider
-  useEffect(() => {
-    // Skip if this is the initial data load or provider hasn't changed
-    if (previousProvider.current === null) {
-      previousProvider.current = llmProvider;
-      return;
-    }
-
-    // Skip if provider hasn't actually changed
-    if (previousProvider.current === llmProvider) {
-      return;
-    }
-
-    previousProvider.current = llmProvider;
-
-    const defaultModels: Record<string, string> = {
-      "openai-realtime": REALTIME_MODEL_PREMIUM,
-      openai: "gpt-4o",
-      anthropic: "claude-sonnet-4-5",
-      google: "gemini-2.5-flash",
-    };
-
-    const defaultModel = defaultModels[llmProvider];
-    if (defaultModel) {
-      form.setValue("llmModel", defaultModel);
-    }
-  }, [llmProvider, form]);
-
-  const updateAgentMutation = useMutation({
-    mutationFn: (data: UpdateAgentRequest) => updateAgent(agentId, data),
-    onSuccess: () => {
-      toast.success("Agent updated successfully");
-      void queryClient.invalidateQueries({ queryKey: ["agents"] });
-      void queryClient.invalidateQueries({ queryKey: ["agent", agentId] });
-      router.push("/dashboard/agents");
-    },
-    onError: (error: Error) => {
-      toast.error(error.message || "Failed to update agent");
-    },
-  });
+  const [isSaving, setIsSaving] = useState(false);
 
   // Handle delete - delete first, then navigate
   const handleDeleteAgent = async () => {
@@ -513,13 +439,19 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
     }
 
     try {
-      // Delete the agent first
       await deleteAgent(agentId);
-      // Then navigate - use replace to prevent back button issues
+      // Navigate only once the server says it is gone. Replace, so Back does not return here.
       router.replace("/dashboard/agents");
-    } catch {
-      // Even on error, navigate away - the agent page will show error or 404
-      router.replace("/dashboard/agents");
+    } catch (error) {
+      // The agent still exists: put the page and its caches back and say what happened.
+      isDeletingRef.current = false;
+      setIsDeleting(false);
+      void queryClient.invalidateQueries({ queryKey: ["agent", agentId] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-workspaces", agentId] });
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+      toast.error(
+        `Could not delete the agent: ${error instanceof Error ? error.message : "unknown error"}. It has not been deleted.`
+      );
     }
   };
 
@@ -542,10 +474,13 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
   };
 
   // Render tab trigger with optional error badge
-  const TabTriggerWithErrors = ({ value, label }: { value: string; label: string }) => {
+  // A plain function, not a component: a component declared here is a new type on every render,
+  // so React would replace the tab's DOM node mid-click.
+  const tabTrigger = (value: string, label: string) => {
     const errorCount = getTabErrorCount(value);
     return (
       <TabsTrigger
+        key={value}
         value={value}
         onClick={() => setActiveTab(value)}
         className={cn(errorCount > 0 && "text-destructive")}
@@ -561,13 +496,8 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
   };
 
   async function onSubmit(data: AgentFormValues) {
-    // Determine pricing tier based on LLM provider
-    let pricingTier: "budget" | "balanced" | "premium" = "balanced";
-    if (data.llmProvider === "openai-realtime") {
-      pricingTier = "premium";
-    } else if (data.llmModel === "gpt-4o-mini" || data.llmModel === "claude-haiku-4-5") {
-      pricingTier = "budget";
-    }
+    // The tier is sent only when the user changed it to one the API accepts.
+    const pricingTier = tierToSend(agent?.pricing_tier ?? data.pricingTier, data.pricingTier);
 
     // Derive enabled_tools (integration IDs) from enabledToolIds
     // An integration is enabled if it has at least one tool selected
@@ -578,7 +508,7 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
     const request: UpdateAgentRequest = {
       name: data.name,
       description: data.description,
-      pricing_tier: pricingTier,
+      ...(pricingTier ? { pricing_tier: pricingTier } : {}),
       system_prompt: data.systemPrompt,
       initial_greeting: data.initialGreeting?.trim() ? data.initialGreeting.trim() : null,
       language: data.language,
@@ -589,23 +519,49 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
       enable_recording: false,
       enable_transcript: data.enableTranscript,
       is_active: data.isActive,
-      temperature: data.temperature,
-      max_tokens: data.maxTokens,
+      // temperature, max_tokens and the turn-detection settings are not sent: no call
+      // reads them yet, so the page shows them read-only and leaves the stored values be.
     };
 
-    // Update agent, workspaces, and embed settings
+    // One request carries the agent; workspaces and embed settings are two more. Save the
+    // agent first and stop if it fails, so a failure there changes nothing. If a later
+    // step fails, say which one, and stay on the page instead of reporting success.
+    setIsSaving(true);
     try {
-      await Promise.all([
-        updateAgentMutation.mutateAsync(request),
-        assignWorkspacesMutation.mutateAsync(data.selectedWorkspaces),
-        updateEmbedSettings(agentId, {
-          embed_settings: {
-            button_text: data.widgetButtonText,
-          },
-        }),
-      ]);
-    } catch {
-      // Error handling is done in individual mutations
+      try {
+        await updateAgent(agentId, request);
+      } catch (error) {
+        toast.error(`Could not save the agent: ${errorText(error)}. Nothing was changed.`);
+        return;
+      }
+
+      const notSaved: string[] = [];
+      try {
+        await assignWorkspacesMutation.mutateAsync(data.selectedWorkspaces);
+      } catch (error) {
+        notSaved.push(`its workspaces (${errorText(error)})`);
+      }
+      try {
+        await updateEmbedSettings(agentId, {
+          embed_settings: { button_text: data.widgetButtonText },
+        });
+      } catch (error) {
+        notSaved.push(`the widget button text (${errorText(error)})`);
+      }
+
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent", agentId] });
+
+      if (notSaved.length > 0) {
+        toast.error(
+          `The agent was saved, but ${notSaved.join(" and ")} could not be saved. Fix that and save again.`
+        );
+        return;
+      }
+      toast.success("Agent updated successfully");
+      router.push("/dashboard/agents");
+    } finally {
+      setIsSaving(false);
     }
   }
 
@@ -740,11 +696,10 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
         >
           <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
             <TabsList>
-              <TabTriggerWithErrors value="basic" label="Basic" />
-              {!isRealtimeProvider && <TabTriggerWithErrors value="voice" label="Voice" />}
-              <TabTriggerWithErrors value="llm" label="AI Model" />
-              <TabTriggerWithErrors value="tools" label="Tools" />
-              <TabTriggerWithErrors value="advanced" label="Advanced" />
+              {tabTrigger("basic", "Basic")}
+              {tabTrigger("llm", "AI Model")}
+              {tabTrigger("tools", "Tools")}
+              {tabTrigger("advanced", "Advanced")}
             </TabsList>
 
             <TabsContent value="basic" className="mt-4 space-y-3">
@@ -900,179 +855,6 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
               </Card>
             </TabsContent>
 
-            {!isRealtimeProvider && (
-              <TabsContent value="voice" className="mt-4 space-y-3">
-                <Card>
-                  <CardHeader className="pb-3">
-                    <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                      Text-to-Speech (TTS)
-                      <InfoTooltip content="TTS converts your agent's text responses into natural-sounding speech. Different providers offer varying quality, latency, and voice options." />
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    <FormField
-                      control={form.control}
-                      name="ttsProvider"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>TTS Provider</FormLabel>
-                          <Select onValueChange={field.onChange} value={field.value}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              <SelectItem value="elevenlabs">ElevenLabs (Recommended)</SelectItem>
-                              <SelectItem value="openai">OpenAI TTS</SelectItem>
-                              <SelectItem value="google">Google Gemini TTS</SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <FormDescription>Choose your text-to-speech provider</FormDescription>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    <FormField
-                      control={form.control}
-                      name="elevenLabsModel"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>ElevenLabs Model</FormLabel>
-                          <Select onValueChange={field.onChange} value={field.value}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              <SelectItem value="eleven_turbo_v2_5">
-                                Turbo v2.5 (Recommended - Best Quality)
-                              </SelectItem>
-                              <SelectItem value="eleven_flash_v2_5">
-                                Flash v2.5 (Fastest - 75ms latency)
-                              </SelectItem>
-                              <SelectItem value="eleven_multilingual_v2">
-                                Multilingual v2 (29 languages)
-                              </SelectItem>
-                              <SelectItem value="eleven_v3">
-                                V3 Alpha (Most Expressive - 70+ languages)
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <FormDescription>
-                            Turbo v2.5: ~300ms latency, best quality | Flash v2.5: ~75ms latency
-                          </FormDescription>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    <FormField
-                      control={form.control}
-                      name="elevenLabsVoiceId"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Voice</FormLabel>
-                          <Select onValueChange={field.onChange} value={field.value}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue placeholder="Select a voice" />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              <SelectItem value="21m00Tcm4TlvDq8ikWAM">
-                                Rachel (Female, American)
-                              </SelectItem>
-                              <SelectItem value="ErXwobaYiN019PkySvjV">
-                                Antoni (Male, American)
-                              </SelectItem>
-                              <SelectItem value="MF3mGyEYCl7XYWbV9V6O">
-                                Elli (Female, American)
-                              </SelectItem>
-                              <SelectItem value="pNInz6obpgDQGcFmaJgB">
-                                Adam (Male, American)
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardHeader className="pb-3">
-                    <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                      Speech-to-Text (STT)
-                      <InfoTooltip content="STT converts caller speech into text for the AI to understand. Accuracy is measured by Word Error Rate (WER) - lower is better. Deepgram Nova-3 has 6.84% WER." />
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    <FormField
-                      control={form.control}
-                      name="sttProvider"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>STT Provider</FormLabel>
-                          <Select onValueChange={field.onChange} value={field.value}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              <SelectItem value="deepgram">Deepgram (Recommended)</SelectItem>
-                              <SelectItem value="openai">OpenAI Whisper</SelectItem>
-                              <SelectItem value="google">Google Gemini STT</SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <FormDescription>
-                            Deepgram Nova-3: 6.84% WER, multilingual, PII redaction
-                          </FormDescription>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    <FormField
-                      control={form.control}
-                      name="deepgramModel"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Deepgram Model</FormLabel>
-                          <Select onValueChange={field.onChange} value={field.value}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              <SelectItem value="nova-3">
-                                Nova-3 (Latest - 54% better WER)
-                              </SelectItem>
-                              <SelectItem value="flux">
-                                Flux (Voice Agents - end-of-turn detection)
-                              </SelectItem>
-                              <SelectItem value="nova-2">
-                                Nova-2 (Legacy - still excellent)
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <FormDescription>
-                            Nova-3: Multilingual, keyterm prompting, PII redaction
-                          </FormDescription>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                  </CardContent>
-                </Card>
-              </TabsContent>
-            )}
-
             <TabsContent value="llm" className="mt-4 space-y-3">
               <Card>
                 <CardHeader className="pb-3">
@@ -1082,13 +864,14 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <div className="grid gap-3 md:grid-cols-2">
-                    <FormField
-                      control={form.control}
-                      name="llmProvider"
-                      render={({ field }) => (
+                  <FormField
+                    control={form.control}
+                    name="pricingTier"
+                    render={({ field }) => {
+                      const hasEngine = isEngineTier(field.value);
+                      return (
                         <FormItem>
-                          <FormLabel>LLM Provider</FormLabel>
+                          <FormLabel>Realtime model</FormLabel>
                           <Select onValueChange={field.onChange} value={field.value}>
                             <FormControl>
                               <SelectTrigger>
@@ -1096,112 +879,68 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
                               </SelectTrigger>
                             </FormControl>
                             <SelectContent>
-                              <SelectItem value="openai-realtime">
-                                OpenAI Realtime (Recommended)
+                              <SelectItem value="premium">
+                                Premium: {REALTIME_MODEL_PREMIUM}
                               </SelectItem>
-                              <SelectItem value="openai">OpenAI Standard</SelectItem>
-                              <SelectItem value="anthropic">Anthropic Claude</SelectItem>
-                              <SelectItem value="google">Google Gemini</SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    <FormField
-                      control={form.control}
-                      name="llmModel"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Model</FormLabel>
-                          <Select onValueChange={field.onChange} value={field.value}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              {llmProvider === "openai-realtime" && (
-                                <SelectItem value={REALTIME_MODEL_PREMIUM}>
-                                  {REALTIME_MODEL_PREMIUM} (Latest - Best Voice)
+                              <SelectItem value="premium-mini">
+                                Premium Mini: {REALTIME_MODEL_PREMIUM_MINI}
+                              </SelectItem>
+                              {!hasEngine && (
+                                <SelectItem value={field.value} disabled>
+                                  {field.value} (not available)
                                 </SelectItem>
                               )}
-                              {llmProvider === "openai" && (
-                                <>
-                                  <SelectItem value="gpt-4o">
-                                    GPT-4o (Multimodal - 232ms latency)
-                                  </SelectItem>
-                                  <SelectItem value="gpt-4o-mini">
-                                    GPT-4o-mini (25x cheaper, fast)
-                                  </SelectItem>
-                                </>
-                              )}
-                              {llmProvider === "anthropic" && (
-                                <>
-                                  <SelectItem value="claude-sonnet-4-5">
-                                    Claude Sonnet 4.5 (Best coding/agents)
-                                  </SelectItem>
-                                  <SelectItem value="claude-opus-4-1">
-                                    Claude Opus 4.1 (Most capable)
-                                  </SelectItem>
-                                  <SelectItem value="claude-haiku-4-5">
-                                    Claude Haiku 4.5 (Fast & cheap)
-                                  </SelectItem>
-                                </>
-                              )}
-                              {llmProvider === "google" && (
-                                <>
-                                  <SelectItem value="gemini-2.5-flash">
-                                    Gemini 2.5 Flash (Multimodal)
-                                  </SelectItem>
-                                  <SelectItem value="gemini-2.5-pro">
-                                    Gemini 2.5 Pro (Most capable)
-                                  </SelectItem>
-                                </>
-                              )}
                             </SelectContent>
                           </Select>
+                          {hasEngine ? (
+                            <FormDescription>
+                              Every agent runs on OpenAI Realtime. The tier picks the model.
+                            </FormDescription>
+                          ) : (
+                            <p role="alert" className="text-sm text-destructive">
+                              This agent is on the &ldquo;{field.value}&rdquo; tier, which has no
+                              voice engine. Calls run on the Premium model and the browser test and
+                              embed widget refuse it. Choose Premium or Premium Mini and save.
+                            </p>
+                          )}
                           <FormMessage />
                         </FormItem>
-                      )}
-                    />
-                  </div>
+                      );
+                    }}
+                  />
 
-                  {isRealtimeProvider && (
-                    <FormField
-                      control={form.control}
-                      name="voice"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Voice</FormLabel>
-                          <Select onValueChange={field.onChange} value={field.value}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue placeholder="Select a voice" />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              <SelectItem value="marin">Marin (Conversational)</SelectItem>
-                              <SelectItem value="cedar">Cedar (Friendly)</SelectItem>
-                              <SelectItem value="coral">Coral (Expressive)</SelectItem>
-                              <SelectItem value="sage">Sage (Calm)</SelectItem>
-                              <SelectItem value="alloy">Alloy (Neutral)</SelectItem>
-                              <SelectItem value="ash">Ash (Professional)</SelectItem>
-                              <SelectItem value="ballad">Ballad (Warm)</SelectItem>
-                              <SelectItem value="shimmer">Shimmer (Bright)</SelectItem>
-                              <SelectItem value="echo">Echo (Clear)</SelectItem>
-                              <SelectItem value="verse">Verse (Melodic)</SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <FormDescription>
-                            The voice your agent will use for speech synthesis
-                          </FormDescription>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                  )}
+                  <FormField
+                    control={form.control}
+                    name="voice"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>Voice</FormLabel>
+                        <Select onValueChange={field.onChange} value={field.value}>
+                          <FormControl>
+                            <SelectTrigger>
+                              <SelectValue placeholder="Select a voice" />
+                            </SelectTrigger>
+                          </FormControl>
+                          <SelectContent>
+                            <SelectItem value="marin">Marin (Conversational)</SelectItem>
+                            <SelectItem value="cedar">Cedar (Friendly)</SelectItem>
+                            <SelectItem value="coral">Coral (Expressive)</SelectItem>
+                            <SelectItem value="sage">Sage (Calm)</SelectItem>
+                            <SelectItem value="alloy">Alloy (Neutral)</SelectItem>
+                            <SelectItem value="ash">Ash (Professional)</SelectItem>
+                            <SelectItem value="ballad">Ballad (Warm)</SelectItem>
+                            <SelectItem value="shimmer">Shimmer (Bright)</SelectItem>
+                            <SelectItem value="echo">Echo (Clear)</SelectItem>
+                            <SelectItem value="verse">Verse (Melodic)</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <FormDescription>
+                          The voice your agent will use for speech synthesis
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
 
                   <div className="flex items-center justify-between rounded-lg border border-dashed bg-muted/50 p-3">
                     <div>
@@ -1315,7 +1054,7 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
                                   max={2}
                                   step={0.1}
                                   value={[field.value ?? 0.7]}
-                                  onValueChange={(value) => field.onChange(value[0])}
+                                  disabled
                                   className="w-full"
                                 />
                                 <div className="flex justify-between text-xs text-muted-foreground">
@@ -1325,7 +1064,8 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
                               </div>
                             </FormControl>
                             <FormDescription>
-                              Lower values produce more focused and deterministic responses
+                              Not applied yet: calls do not use this setting. The stored value is
+                              kept.
                             </FormDescription>
                             <FormMessage />
                           </FormItem>
@@ -1354,7 +1094,7 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
                                 max={4000}
                                 step={100}
                                 value={[field.value ?? 2000]}
-                                onValueChange={(value) => field.onChange(value[0])}
+                                disabled
                                 className="w-full"
                               />
                               <div className="flex justify-between text-xs text-muted-foreground">
@@ -1363,7 +1103,10 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
                               </div>
                             </div>
                           </FormControl>
-                          <FormDescription>Maximum length of each response</FormDescription>
+                          <FormDescription>
+                            Not applied yet: calls do not use this setting. The stored value is
+                            kept.
+                          </FormDescription>
                           <FormMessage />
                         </FormItem>
                       )}
@@ -1718,7 +1461,7 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
                           Turn Detection
                           <InfoTooltip content="How the agent knows when the caller finished speaking. Server VAD (Voice Activity Detection) automatically detects pauses. Push to Talk requires explicit signals - useful for noisy environments." />
                         </FormLabel>
-                        <Select onValueChange={field.onChange} value={field.value}>
+                        <Select onValueChange={field.onChange} value={field.value} disabled>
                           <FormControl>
                             <SelectTrigger>
                               <SelectValue />
@@ -1730,7 +1473,8 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
                           </SelectContent>
                         </Select>
                         <FormDescription>
-                          How the agent detects when the user has finished speaking
+                          Not applied yet: every call uses the same fixed server VAD settings, and
+                          the stored turn-detection settings are kept as they are.
                         </FormDescription>
                         <FormMessage />
                       </FormItem>
@@ -1814,17 +1558,11 @@ export default function EditAgentPage({ params }: EditAgentPageProps) {
           </Tabs>
 
           <div className="flex justify-end gap-3">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              asChild
-              disabled={updateAgentMutation.isPending}
-            >
+            <Button type="button" variant="outline" size="sm" asChild disabled={isSaving}>
               <Link href="/dashboard/agents">Cancel</Link>
             </Button>
-            <Button type="submit" size="sm" disabled={updateAgentMutation.isPending}>
-              {updateAgentMutation.isPending ? "Saving..." : "Save Changes"}
+            <Button type="submit" size="sm" disabled={isSaving}>
+              {isSaving ? "Saving..." : "Save Changes"}
             </Button>
           </div>
         </form>

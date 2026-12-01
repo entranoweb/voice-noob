@@ -208,6 +208,21 @@ def embed_key_limit_store(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 @pytest.fixture(autouse=True)
+def embed_session_limit_store(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Own in-memory slot counts for the embed socket concurrency cap, per test.
+
+    ``app.core.embed_session_limit`` fails closed without Redis.
+    """
+    store = fakeredis.FakeAsyncRedis(decode_responses=True)
+
+    async def _store() -> Any:
+        return store
+
+    monkeypatch.setattr("app.core.embed_session_limit._store", _store)
+    return store
+
+
+@pytest.fixture(autouse=True)
 def webhook_replay_store(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Own in-memory replay memory per test, so no test needs a live Redis and
     no accepted webhook leaks into the next test."""

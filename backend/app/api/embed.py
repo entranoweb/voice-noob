@@ -29,6 +29,7 @@ from fastapi import (
     Header,
     HTTPException,
     Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
 )
@@ -42,6 +43,7 @@ from app.core.auth import user_id_to_uuid
 from app.core.config import settings
 from app.core.embed_key_limit import release_embed_key, reserve_embed_key
 from app.core.embed_session import (
+    EMBED_SESSION_BUSY,
     EMBED_SESSION_EXPIRED,
     EMBED_SESSION_REJECTED,
     EmbedSessionCheck,
@@ -52,6 +54,12 @@ from app.core.embed_session import (
     site_allowed,
     tools_allowed,
     verify_embed_session,
+)
+from app.core.embed_session_limit import (
+    SessionSlot,
+    acquire_session_slot,
+    release_session_slot,
+    release_session_slot_by_id,
 )
 from app.core.limiter import limiter
 from app.core.limits import (
@@ -338,12 +346,18 @@ async def _get_embed_agent_context(
     return agent, workspace_id, agent.user_id
 
 
+def _socket_client_ip(websocket: WebSocket) -> str:
+    """The visitor's address as the HTTP rate limiter sees it (``request.client``)."""
+    return websocket.client.host if websocket.client else "unknown"
+
+
 async def _admit_embed_socket(
     websocket: WebSocket, public_id: str, session: str | None, db: AsyncSession, log: Any
-) -> int | None:
+) -> tuple[int, SessionSlot] | None:
     """Decide, before the socket is accepted, whether this session may connect.
 
-    Returns the session's expiry (unix seconds) or None after refusing. Refusal
+    Returns the session's expiry (unix seconds) and the concurrency slot it holds,
+    which the caller must release, or None after refusing. Refusal
     happens on the handshake, so an unauthenticated client never holds an open
     socket and no model session is ever started for it.
     """
@@ -371,7 +385,30 @@ async def _admit_embed_socket(
         await websocket.close(code=EMBED_SESSION_REJECTED)
         return None
 
-    return check.expires_at
+    # The cap on sockets open at once, per visitor and per agent. Taken last, so
+    # a socket refused above never holds a slot, and held until the caller's
+    # `finally` gives it back; a slot that is never given back lapses with the
+    # session's own maximum length.
+    slot = await acquire_session_slot(
+        str(agent.id),
+        _socket_client_ip(websocket),
+        lapse_in=check.expires_at - time.time(),
+    )
+    if not slot.allowed:
+        log.warning(
+            "embed_session_cap_reached",
+            agent_id=str(agent.id),
+            scope=slot.scope or "store_unavailable",
+            limit=slot.limit,
+            client_hash=slot.client_hash,
+        )
+        await websocket.close(code=EMBED_SESSION_BUSY)
+        return None
+
+    # No await sits between here and the caller's `try`, so a cancellation cannot
+    # land in the gap; a task cancelled inside acquire_session_slot itself takes
+    # its own slot back out there.
+    return check.expires_at, slot
 
 
 @ws_router.websocket("/{public_id}")
@@ -392,10 +429,30 @@ async def embed_websocket(
     ws_session_id = str(uuid.uuid4())
     log = logger.bind(endpoint="embed_websocket", public_id=public_id, ws_session_id=ws_session_id)
 
-    expires_at = await _admit_embed_socket(websocket, public_id, session, db, log)
-    if expires_at is None:
+    admitted = await _admit_embed_socket(websocket, public_id, session, db, log)
+    if admitted is None:
         return
+    expires_at, slot = admitted
 
+    try:
+        await _serve_embed_socket(
+            websocket, public_id, expires_at, db, db_scope, log, ws_session_id
+        )
+    finally:
+        # Every exit: normal close, error, expiry, client disconnect, and a
+        # cancelled task at shutdown (the shield lets the release finish).
+        await asyncio.shield(release_session_slot(slot))
+
+
+async def _serve_embed_socket(
+    websocket: WebSocket,
+    public_id: str,
+    expires_at: int,
+    db: AsyncSession,
+    db_scope: DbScope,
+    log: Any,
+    ws_session_id: str,
+) -> None:
     await websocket.accept()
     log.info("websocket_connected")
 
@@ -547,9 +604,95 @@ async def _bridge_embed_streams(
     )
 
 
+async def _take_token_lease(
+    agent: Agent, request: Request, embed_session: Any, decision: Any, log: Any
+) -> SessionSlot:
+    """The concurrency lease for a key about to be minted, or 429/503.
+
+    The hourly count bounds how many keys are minted; this bounds how many
+    sessions run at once. It is named by the embed session id so the widget can end
+    it (``POST /{id}/end``), and lapses by itself after the longest a session may
+    run plus the key's own start window, because nothing at the provider ends a
+    WebRTC session for us. A refusal gives the hourly count back.
+    """
+    lease = await acquire_session_slot(
+        str(agent.id),
+        get_remote_address(request),
+        lapse_in=embed_session.expires_in + settings.EMBED_KEY_TTL_SECONDS,
+        slot_id=embed_session.session_id,
+    )
+    if lease.allowed:
+        return lease
+    await release_embed_key(decision)
+    if lease.store_unavailable:
+        raise HTTPException(
+            status_code=503,
+            detail="Voice sessions are temporarily unavailable. Try again shortly.",
+            headers={"Retry-After": "15"},
+        )
+    log.warning(
+        "embed_session_cap_reached",
+        agent_id=str(agent.id),
+        scope=lease.scope,
+        limit=lease.limit,
+        client_hash=lease.client_hash,
+    )
+    detail = (
+        "Too many voice conversations are open from your connection. "
+        "Close one, or try again shortly."
+        if lease.scope == "ip"
+        else "This voice assistant is busy right now. Please try again shortly."
+    )
+    raise HTTPException(
+        status_code=429, detail=detail, headers={"Retry-After": str(lease.retry_after)}
+    )
+
+
+async def _give_back(decision: Any, lease: SessionSlot) -> None:
+    """Undo both counts of a key that was not minted."""
+    await release_embed_key(decision)
+    await release_session_slot(lease)
+
+
+class EndSessionRequest(BaseModel):
+    """The widget's own session token, in the body because a beacon sets no headers."""
+
+    session_token: str = Field(max_length=SHORT_TEXT_MAX_CHARS * 4)
+    # The site around the widget iframe, which a beacon cannot send as a header.
+    parent_origin: str | None = Field(default=None, max_length=SHORT_TEXT_MAX_CHARS)
+
+
+@router.post("/{public_id}/end", status_code=204)
+@limiter.limit("60/minute")
+async def end_embed_session(
+    public_id: str,
+    end: EndSessionRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    origin: str | None = Header(None),
+    x_embed_parent_origin: str | None = Header(None),
+) -> Response:
+    """Free the concurrency lease of a widget session that has ended.
+
+    Called on hang-up and on page hide (``navigator.sendBeacon``). It only gives a
+    slot back to the visitor who holds the session token; a lease the widget never
+    ends lapses on its own. It does not stop a session at the provider.
+    """
+    log = logger.bind(endpoint="embed_end", public_id=public_id, origin=origin)
+    agent = await get_agent_by_public_id(public_id, db)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    check = _require_session(
+        end.session_token, origin, x_embed_parent_origin or end.parent_origin, agent, log
+    )
+    released = await release_session_slot_by_id(str(agent.id), check.session_id)
+    log.info("embed_session_lease_ended", found=released)
+    return Response(status_code=204)
+
+
 @router.post("/{public_id}/token")
 @limiter.limit("10/minute")
-async def get_embed_ephemeral_token(  # noqa: PLR0915
+async def get_embed_ephemeral_token(  # noqa: PLR0912, PLR0915
     public_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -714,6 +857,19 @@ async def get_embed_ephemeral_token(  # noqa: PLR0915
             headers={"Retry-After": str(decision.retry_after)},
         )
 
+    # The hourly count bounds how many keys are minted; this bounds how many
+    # sessions run at once. One lease per key, named by the embed session id so
+    # the widget can end it (`POST /{id}/end`); it lapses by itself after the
+    # longest a session is allowed to run (plus the key's own start window),
+    # because nothing at OpenAI ends a WebRTC session for us.
+    embed_session = mint_embed_session(agent_id=str(agent.id), site=site)
+    try:
+        lease = await _take_token_lease(agent, request, embed_session, decision, log)
+    except asyncio.CancelledError:
+        # The hourly count is already taken; a cancelled acquire must refund it.
+        await asyncio.shield(release_embed_key(decision))
+        raise
+
     log.info("requesting_ephemeral_token", model=realtime_model)
 
     # Request ephemeral key from OpenAI (GA endpoint: /v1/realtime/client_secrets)
@@ -723,15 +879,18 @@ async def get_embed_ephemeral_token(  # noqa: PLR0915
             session_config,
             expires_after_seconds=settings.EMBED_KEY_TTL_SECONDS,
         )
+    except asyncio.CancelledError:
+        await asyncio.shield(_give_back(decision, lease))
+        raise
     except httpx.RequestError as e:
-        await release_embed_key(decision)
+        await _give_back(decision, lease)
         log.exception("openai_token_request_error", error=str(e))
         raise HTTPException(
             status_code=500, detail="Failed to connect to the voice provider"
         ) from e
 
     if not response.is_success:
-        await release_embed_key(decision)
+        await _give_back(decision, lease)
         log.error(
             "openai_token_error",
             status_code=response.status_code,
@@ -744,14 +903,12 @@ async def get_embed_ephemeral_token(  # noqa: PLR0915
     try:
         key = parse_client_secret(response)
     except ClientSecretError as e:
-        await release_embed_key(decision)
+        await _give_back(decision, lease)
         log.exception("openai_token_unusable", error=str(e))
         raise HTTPException(
             status_code=502, detail="The voice provider returned no session key"
         ) from e
     log.info("ephemeral_token_created")
-
-    embed_session = mint_embed_session(agent_id=str(agent.id), site=site)
 
     return {
         "value": key["value"],
