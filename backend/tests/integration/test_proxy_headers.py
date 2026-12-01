@@ -47,15 +47,34 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-@contextmanager
-def gunicorn_server(trusted: str | None) -> Iterator[int]:
-    port = _free_port()
-    env = {
-        k: v for k, v in os.environ.items() if k not in ("TRUSTED_PROXY_IPS", "FORWARDED_ALLOW_IPS")
-    }
-    if trusted is not None:
-        env["TRUSTED_PROXY_IPS"] = trusted
-    env.update(GUNICORN_BIND=f"0.0.0.0:{port}", GUNICORN_WORKERS="1", GUNICORN_LOG_LEVEL="warning")
+STARTUP_ATTEMPTS = 5
+PROBE_ID = "proxy-probe"
+
+
+class _PortTakenError(RuntimeError):
+    """gunicorn could not bind the port it was given."""
+
+
+def _stop(proc: subprocess.Popen[bytes]) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    if proc.stderr:
+        proc.stderr.close()
+
+
+def _start_on(port: int, env: dict[str, str]) -> subprocess.Popen[bytes]:
+    """Start gunicorn on ``port`` and return it once it answers as *our* app.
+
+    Picking a free port and binding it later is a race: another process can take
+    it in between. Either gunicorn exits with "Address already in use" (raised
+    as ``_PortTakenError`` so the caller picks another port), or the other process is
+    already listening, and a bare connect would succeed against the wrong
+    server. So readiness is an HTTP answer only the probe app gives.
+    """
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -66,30 +85,57 @@ def gunicorn_server(trusted: str | None) -> Iterator[int]:
             "tests.support.proxy_probe:app",
         ],
         cwd=BACKEND,
-        env=env,
+        env={**env, "GUNICORN_BIND": f"127.0.0.1:{port}"},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
+    ready = False
     try:
         deadline = time.time() + 30
         while time.time() < deadline:
             if proc.poll() is not None:
                 err = proc.stderr.read().decode() if proc.stderr else ""
+                if "Address already in use" in err or "Connection in use" in err:
+                    raise _PortTakenError(err[-500:])
                 raise RuntimeError(f"gunicorn exited early: {err[-2000:]}")
             try:
-                with closing(socket.create_connection(("127.0.0.1", port), timeout=0.5)):
-                    break
-            except OSError:
-                time.sleep(0.2)
-        else:
-            raise RuntimeError("gunicorn did not start")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                conn.request("GET", "/ready")
+                resp = conn.getresponse()
+                body = resp.read()
+                conn.close()
+                if resp.status == 200 and PROBE_ID.encode() in body:
+                    ready = True
+                    return proc
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(0.2)
+    finally:
+        if not ready:
+            _stop(proc)
+    raise RuntimeError("gunicorn did not start")
+
+
+@contextmanager
+def gunicorn_server(trusted: str | None) -> Iterator[int]:
+    env = {
+        k: v for k, v in os.environ.items() if k not in ("TRUSTED_PROXY_IPS", "FORWARDED_ALLOW_IPS")
+    }
+    if trusted is not None:
+        env["TRUSTED_PROXY_IPS"] = trusted
+    env.update(GUNICORN_WORKERS="1", GUNICORN_LOG_LEVEL="warning")
+    for attempt in range(STARTUP_ATTEMPTS):
+        port = _free_port()
+        try:
+            proc = _start_on(port, env)
+            break
+        except _PortTakenError:
+            if attempt == STARTUP_ATTEMPTS - 1:
+                raise
+    try:
         yield port
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _stop(proc)
 
 
 def _make_proxy(upstream_port: int) -> ThreadingHTTPServer:
@@ -201,3 +247,25 @@ def test_default_trusts_loopback_proxy() -> None:
         status, body = _get(port, "127.0.0.1", {"X-Forwarded-For": "198.51.100.7"})
     assert status == 200
     assert body == {"limiter_key": "198.51.100.7", "audit_ip": "198.51.100.7"}
+
+
+def test_a_port_taken_between_pick_and_start_is_retried_on_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The race itself: the port the helper picked is taken before gunicorn binds.
+    # A listener stands in for the other process (it accepts, so a bare connect
+    # check would be fooled too). The helper must move to a fresh port.
+    real = _free_port
+    with closing(socket.socket()) as squatter:
+        squatter.bind(("127.0.0.1", 0))
+        squatter.listen()
+        taken = int(squatter.getsockname()[1])
+        picks = iter([taken, taken])
+        monkeypatch.setattr(
+            sys.modules[__name__], "_free_port", lambda: next(picks, None) or real()
+        )
+        with gunicorn_server(trusted=None) as port:
+            assert port != taken
+            status, body = _get(port, "127.0.0.1", {"X-Forwarded-For": "198.51.100.7"})
+    assert status == 200
+    assert body["limiter_key"] == "198.51.100.7"
