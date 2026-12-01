@@ -187,7 +187,7 @@ alone would pass every beta field. Keep new session code going through it.
 `TelnyxService.initiate_call` POSTs `/texml/Accounts/{account_sid}/Calls` with
 `To`, `From`, `ApplicationSid`, `Url`, `StatusCallback`. The documented response
 is `from`, `to`, `status` only, so there is no id to store. The row is written
-first with `provider_call_id=""` and the first webhook carrying the signed
+first with `provider_call_id=NULL` and the first webhook carrying the signed
 `call_ref` query parameter (`app/core/call_ref.py`) writes the real `CallSid`
 (`_bind_provider_call_id`, only after the Telnyx signature has verified). Never
 store an id Telnyx did not send, and never let an empty `CallSid` match a row:

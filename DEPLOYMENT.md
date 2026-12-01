@@ -408,7 +408,7 @@ For **TeXML Applications** (if using):
 **Outbound Call Test:**
 
 Telnyx's dial response carries no call id, so an outbound call's `call_records`
-row starts with an empty `provider_call_id` and takes the carrier's `CallSid`
+row starts with a NULL `provider_call_id` and takes the carrier's `CallSid`
 from the first webhook (answer or status) that comes back with the row's signed
 `call_ref`. A row still empty after the call was answered means Telnyx never
 reached the webhook. Requires `TELNYX_ACCOUNT_SID` and `TELNYX_TEXML_APPLICATION_ID`.
