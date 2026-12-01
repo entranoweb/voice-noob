@@ -458,6 +458,10 @@ class Settings(BaseSettings):
     # a stream, and a media socket that still arrives is closed. 0 turns the cap
     # off. See app/services/call_admission.py for how the webhook counts.
     MAX_ACTIVE_CALLS_PER_WORKER: int = 20
+    # Most outbound calls (campaign and manual) one workspace may have live at
+    # once; a workspace overrides it with workspaces.max_concurrent_outbound_calls.
+    # 0 turns the default off. Inbound calls are not counted or refused by it.
+    MAX_OUTBOUND_CALLS_PER_WORKSPACE: int = 10
     # How long the webhook waits for the registry count. On a timeout the call
     # is admitted (and a warning logged): a slow Redis must not stall answering.
     CALL_ADMISSION_COUNT_TIMEOUT_S: float = 1.5

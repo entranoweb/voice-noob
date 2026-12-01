@@ -180,13 +180,52 @@ export function describePurchaseOutcome(result: PhoneNumber, requested: string):
       kind: "warning",
       message:
         `${label} was purchased, but the carrier webhook was not set, so calls to it will not ` +
-        `reach your agent yet. Do not buy it again. Set the number's voice webhook in your ` +
-        `${result.provider || "carrier"} console, or contact support; the number will not take ` +
-        `calls until this is done.` +
+        `reach your agent yet. Do not buy it again. Use "Reconnect webhook" on the number's menu ` +
+        `to retry, or set its voice webhook in your ${result.provider || "carrier"} console; ` +
+        `the number will not take calls until this is done.` +
         (result.webhook_warning ? ` (${result.webhook_warning})` : ""),
     };
   }
   return { kind: "success", message: `Successfully purchased ${label}` };
+}
+
+/**
+ * Re-run the webhook configuration for a number that is already owned.
+ * Resolves with the backend's verdict; whether it worked is `webhook_configured`.
+ */
+export async function reconnectPhoneNumberWebhook(
+  phoneNumberId: string,
+  provider: Provider,
+  workspaceId: string
+): Promise<PhoneNumber> {
+  const response = await fetchWithTimeout(
+    `${API_BASE}/api/v1/telephony/phone-numbers/${encodeURIComponent(phoneNumberId)}/webhook?provider=${provider}&workspace_id=${workspaceId}`,
+    { method: "POST" }
+  );
+
+  if (!response.ok) {
+    throw new Error(await responseErrorMessage(response, "Failed to reconnect webhook"));
+  }
+
+  return response.json();
+}
+
+/**
+ * What to tell the user after a reconnect. Success only when the backend says
+ * `webhook_configured` is exactly true: a missing field is not a confirmation.
+ */
+export function describeReconnectOutcome(result: PhoneNumber): PurchaseOutcome {
+  const label = result.phone_number;
+  if (result.webhook_configured === true) {
+    return { kind: "success", message: `Webhook connected for ${label}` };
+  }
+  return {
+    kind: "warning",
+    message:
+      `The webhook for ${label} is still not connected, so calls to it will not reach your ` +
+      `agent.` +
+      (result.webhook_warning ? ` (${result.webhook_warning})` : ""),
+  };
 }
 
 /**
