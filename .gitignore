@@ -83,3 +83,11 @@ Thumbs.db
 # Rehearsal signing keys from .claude/skills/synthiq-voice-calls (see keygen).
 telnyx_rehearsal_key
 telnyx_rehearsal_key.pub
+
+# Local test-run artefacts (container ids, ports, captured output)
+/pgcid
+/pgport
+*.cid
+*.port
+/*-related.txt
+/*-run.txt

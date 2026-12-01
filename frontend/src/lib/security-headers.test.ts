@@ -27,7 +27,6 @@ describe("securityHeaders", () => {
       (securityHeaders(true)[0]?.headers ?? []).map((x) => [x.key, x.value])
     );
     expect(h["X-Frame-Options"]).toBe("DENY");
-    expect(h["Content-Security-Policy"]).toBe("frame-ancestors 'none'");
     expect(h["X-Content-Type-Options"]).toBe("nosniff");
   });
 
@@ -37,22 +36,8 @@ describe("securityHeaders", () => {
     expect(names(true)).not.toContain("X-XSS-Protection");
   });
 
-  it("sends a script-src policy in report-only mode, leaving the enforced header alone", () => {
-    const h = Object.fromEntries(
-      (securityHeaders(true)[0]?.headers ?? []).map((x) => [x.key, x.value])
-    );
-    const report = h["Content-Security-Policy-Report-Only"] ?? "";
-    expect(report).toMatch(/script-src 'self'/);
-    expect(report).toContain("object-src 'none'");
-    expect(report).toContain("base-uri 'self'");
-    expect(report).not.toContain("'unsafe-eval'");
-    expect(h["Content-Security-Policy"]).toBe("frame-ancestors 'none'");
-  });
-
-  it("allows eval only outside production, for the dev server", () => {
-    const dev = (securityHeaders(false)[0]?.headers ?? []).find(
-      (x) => x.key === "Content-Security-Policy-Report-Only"
-    );
-    expect(dev?.value).toContain("'unsafe-eval'");
+  it("leaves the Content-Security-Policy to the proxy, so there is one policy", () => {
+    expect(names(true)).not.toContain("Content-Security-Policy");
+    expect(names(true)).not.toContain("Content-Security-Policy-Report-Only");
   });
 });
