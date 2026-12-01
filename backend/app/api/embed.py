@@ -863,7 +863,12 @@ async def get_embed_ephemeral_token(  # noqa: PLR0912, PLR0915
     # longest a session is allowed to run (plus the key's own start window),
     # because nothing at OpenAI ends a WebRTC session for us.
     embed_session = mint_embed_session(agent_id=str(agent.id), site=site)
-    lease = await _take_token_lease(agent, request, embed_session, decision, log)
+    try:
+        lease = await _take_token_lease(agent, request, embed_session, decision, log)
+    except asyncio.CancelledError:
+        # The hourly count is already taken; a cancelled acquire must refund it.
+        await asyncio.shield(release_embed_key(decision))
+        raise
 
     log.info("requesting_ephemeral_token", model=realtime_model)
 

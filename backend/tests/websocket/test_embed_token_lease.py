@@ -190,3 +190,23 @@ async def test_a_cancelled_acquire_leaves_no_ownerless_slot(
         await acquire_session_slot("agent-1", "203.0.113.7", lapse_in=900)
 
     assert await embed_session_limit_store.zcard("embed-session-slots:agent:agent-1") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_lease_acquire_gives_the_hourly_count_back(
+    env: dict[str, Any],  # noqa: F811
+    embed_key_limit_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _cancelled(*_a: Any, **_k: Any) -> Any:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("app.api.embed.acquire_session_slot", _cancelled)
+
+    # The ASGI stack may re-raise it as another error; either way the request died.
+    with pytest.raises(BaseException):  # noqa: B017, PT011
+        await _token(env["owner"]["agent"])
+
+    keys = [k async for k in embed_key_limit_store.scan_iter("embed-key-mint:*")]
+    assert keys, "the hourly count was never taken, so this test checks nothing"
+    assert [await embed_key_limit_store.get(k) for k in keys] == ["0"] * len(keys)
