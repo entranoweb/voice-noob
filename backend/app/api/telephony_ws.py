@@ -922,6 +922,7 @@ class _ToolCalls:
         self._draining = False
         self._hung_up = False
         self._farewell_mark = asyncio.Event()
+        self._farewell_flushed = False
         self._farewell_deadline_task: asyncio.Task[None] | None = None
         self._farewell_tasks: list[asyncio.Task[None]] = []
         self._tasks: dict[asyncio.Task[None], str] = {}
@@ -1196,6 +1197,17 @@ class _ToolCalls:
         if name == FAREWELL_MARK:
             self._farewell_mark.set()
 
+    def playback_cleared(self) -> None:
+        """A ``clear`` was sent: the carrier dropped what it had queued.
+
+        There is nothing left to wait for, so a drain in progress ends now rather
+        than sitting out the fallback tail (a carrier echoes the mark on a clear,
+        but the wait must not depend on it).
+        """
+        if self._draining:
+            self._farewell_flushed = True
+            self._farewell_mark.set()
+
     def _hang_up(self, why: str) -> None:
         if self._hung_up:
             return
@@ -1224,7 +1236,7 @@ class _ToolCalls:
         """
         try:
             marked = await self._send_farewell_mark()
-            while not (marked and self._farewell_mark.is_set()):
+            while not (self._farewell_flushed or (marked and self._farewell_mark.is_set())):
                 left = self._playback.remaining_s()
                 wait = min(left, FAREWELL_POLL_S) if left > 0 else FAREWELL_TAIL_S
                 try:
@@ -1992,6 +2004,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                             json.dumps({"event": "clear", "streamSid": stream_sid})
                         )
                         log.info("barge_in_cleared_playback", stream_sid=stream_sid)
+                        tools.playback_cleared()
                         await _truncate_to_playback(realtime_session, playback, log)
 
                 # Handle tool calls
@@ -2577,6 +2590,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                         # interrupted and one that talks through it.
                         await websocket.send_text(json.dumps({"event": "clear"}))
                         log.info("barge_in_cleared_playback")
+                        tools.playback_cleared()
                     await _truncate_to_playback(realtime_session, playback, log)
 
                 elif event_type == "input_audio_buffer.speech_stopped":
