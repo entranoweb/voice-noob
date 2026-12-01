@@ -461,6 +461,9 @@ class Settings(BaseSettings):
     # When the call ends while a tool is running (a booking write, say), how long
     # the tool may keep running before it is cancelled.
     CALL_TOOL_GRACE_S: float = 10.0
+    # After the end_call tool: the longest the call is held open for the model's
+    # goodbye to be generated and played before the line is dropped regardless.
+    CALL_FAREWELL_TIMEOUT_S: float = Field(default=8.0, gt=0)
 
     # Data retention sweep (app.services.data_protection). Deletes call data
     # older than each account's retention period. Off unless an operator turns

@@ -13,6 +13,7 @@ Nothing sleeps for minutes: the limits are settings, and the tests shorten them.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import time
 from types import SimpleNamespace
@@ -86,6 +87,12 @@ class _LiveSession:
     # When set, a tool waits for it instead of sleeping: the test decides when
     # the tool ends, rather than guessing how long the box takes.
     tool_gate: ClassVar[asyncio.Event | None] = None
+    # What the model says in answer to a tool output: None, nothing (the test
+    # pushes its own events); otherwise milliseconds of audio.
+    goodbye_audio_ms: ClassVar[int | None] = None
+    # How long sending the response.create takes: the provider's response.created
+    # can be handled by the bridge while the send is still in progress.
+    create_delay_s: ClassVar[float] = 0.0
     transcript: ClassVar[str] = "User: hello"
     # What cancelling a tool mid-query did to the real database session: the
     # driver connection is invalidated and the session refuses to be used until
@@ -166,9 +173,28 @@ class _LiveSession:
         return {"success": True}
 
     async def request_response(self, event_id: str | None = None) -> None:
-        """One ``response.create``; records which outputs it was sent after."""
+        """One ``response.create``; records which outputs it was sent after.
+
+        With ``goodbye_audio_ms`` set the model answers the way it does: a
+        response with that much audio, produced at once (far faster than the
+        carrier plays it), then done.
+        """
         self.create_ids.append(event_id)
         self.response_creates.append(list(self.outputs))
+        ms = type(self).goodbye_audio_ms
+        if ms is None:
+            return
+        self.connection.push("response.created")
+        if type(self).create_delay_s:
+            await asyncio.sleep(type(self).create_delay_s)
+        if ms:
+            self.connection.push(
+                "response.output_audio.delta",
+                delta=base64.b64encode(b"\xff" * (ms * 8)).decode(),
+                item_id="goodbye",
+                content_index=0,
+            )
+        self.connection.push("response.done", response=SimpleNamespace(status="completed"))
 
     async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
         """The real session's tool call: output, then its own response.create."""
@@ -276,6 +302,8 @@ async def open_call(
     _LiveSession.instances = []
     _LiveSession.tool_seconds = 0.0
     _LiveSession.tool_gate = None
+    _LiveSession.goodbye_audio_ms = None
+    _LiveSession.create_delay_s = 0.0
     _LiveSession.invalidate_db_on_cancel = False
     _LiveSession.enter_delay_s = 0.0
     _LiveSession.fail_on_enter = False
@@ -368,7 +396,14 @@ async def _carrier_closed(call: _Call, *, deadline_s: float = 1.0) -> int | None
 async def _no_bridge_tasks_left() -> None:
     await asyncio.sleep(0.05)
     names = {t.get_name() for t in asyncio.all_tasks() if not t.done()}
-    assert not names & {"carrier_to_model", "model_to_carrier", "call_registration"}, names
+    assert not names & {
+        "carrier_to_model",
+        "model_to_carrier",
+        "call_registration",
+        "tool_call",
+        "farewell_deadline",
+        "farewell_drain",
+    }, names
 
 
 @pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
@@ -609,6 +644,7 @@ class TestModelEnds:
             # The fake tool result carries no end_call action, so end it the way
             # a real one does: the result asks for it, then the response ends.
             _LiveSession.tool_seconds = 0.0
+            _LiveSession.goodbye_audio_ms = 0
 
             async def _end_call(event: Any) -> dict[str, Any]:
                 return {"success": True, "action": "end_call", "reason": "done"}
@@ -954,6 +990,405 @@ class TestParallelToolCalls:
             ]
 
 
+async def _timed_frames(call: _Call, *, deadline_s: float) -> list[tuple[float, str]]:
+    """(seconds since the call, event) of every frame the carrier gets, to its close."""
+    start = time.monotonic()
+    out: list[tuple[float, str]] = []
+    while time.monotonic() - start < deadline_s:
+        try:
+            frame = await call.ws.receive_json(deadline_s=deadline_s)
+        except TimeoutError:
+            break
+        if frame is None:
+            out.append((time.monotonic() - start, "close"))
+            break
+        out.append((time.monotonic() - start, str(frame.get("event"))))
+    return out
+
+
+def _end_the_call(session: _LiveSession) -> None:
+    """The model calls end_call; its response is then done."""
+
+    async def _end_call(event: Any) -> dict[str, Any]:
+        session.outputs.append(event.call_id)
+        return {"success": True, "action": "end_call", "reason": "done"}
+
+    session.execute_function_call = _end_call  # type: ignore[method-assign]
+    session.connection.push("response.created")
+    _function_call(session, "fc-end", "end_call")
+    session.connection.push("response.done", response=SimpleNamespace(status="completed"))
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestEndCallLetsTheGoodbyePlay:
+    @pytest.mark.asyncio
+    async def test_the_line_is_held_until_the_goodbye_has_played(self, open_call: Any) -> None:
+        _LiveSession.goodbye_audio_ms = 1200
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+
+            frames = await _timed_frames(call, deadline_s=4.0)
+
+            events = [e for _, e in frames]
+            assert "media" in events, f"hung up before the goodbye was sent: {frames}"
+            assert events[-1] == "close"
+            first_audio = next(t for t, e in frames if e == "media")
+            closed_at = frames[-1][0]
+            assert closed_at - first_audio >= 1.0, (
+                f"line dropped {closed_at - first_audio:.2f}s after the goodbye started "
+                f"for 1.2s of audio: {frames}"
+            )
+            assert session.response_creates == [["fc-end"]]
+        assert (await open_call.record()).termination_reason == "agent_ended"
+
+    @pytest.mark.asyncio
+    async def test_a_goodbye_that_never_comes_does_not_hold_the_line(
+        self, open_call: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "CALL_FAREWELL_TIMEOUT_S", 0.5)
+        _LiveSession.goodbye_audio_ms = None  # response.create is sent; nothing follows
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+
+            frames = await _timed_frames(call, deadline_s=3.0)
+
+            assert frames[-1][1] == "close", frames
+            assert 0.4 <= frames[-1][0] <= 1.5, frames
+        assert (await open_call.record()).termination_reason == "agent_ended"
+
+    @pytest.mark.asyncio
+    async def test_the_caller_cutting_in_over_the_goodbye_ends_it_at_once(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.goodbye_audio_ms = 6000
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+            await _frames_until(call, "media", within_s=1.0)
+            session.connection.push("input_audio_buffer.speech_started")
+            session.connection.push("response.done", response=SimpleNamespace(status="cancelled"))
+
+            frames = await _timed_frames(call, deadline_s=3.0)
+
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] < 1.5, f"held the line for the whole goodbye: {frames}"
+
+    @pytest.mark.asyncio
+    async def test_the_caller_hanging_up_during_the_goodbye_ends_at_once(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.goodbye_audio_ms = 6000
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+            await _frames_until(call, "media", within_s=1.0)
+
+            await call.stop()
+            await _closed_within(session, HANG_UP_BUDGET_S)
+        await _no_bridge_tasks_left()
+        assert (await open_call.record()).termination_reason in {"caller_hangup", "agent_ended"}
+
+
+async def _mark_frame_then(call: Any, echo: bool, *, within_s: float) -> list[tuple[float, str]]:
+    """Frames until close; when the carrier is sent a mark, echo it back as it would
+    once the audio before it has played."""
+    start = time.monotonic()
+    out: list[tuple[float, str]] = []
+    while True:
+        try:
+            frame = await call.ws.receive_json(deadline_s=within_s)
+        except TimeoutError:
+            break
+        if frame is None:
+            out.append((time.monotonic() - start, "close"))
+            break
+        out.append((time.monotonic() - start, str(frame.get("event"))))
+        if echo and frame.get("event") == "mark":
+            await call.ws.send_json({"event": "mark", "mark": frame["mark"]})
+    return out
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestEndCallDrainEdges:
+    @pytest.mark.asyncio
+    async def test_response_created_arriving_while_the_create_is_sent_still_holds_the_line(
+        self, open_call: Any
+    ) -> None:
+        """The provider's response.created can be handled before request_response
+        returns; the goodbye must still be recognised as the goodbye."""
+        _LiveSession.goodbye_audio_ms = 300
+        _LiveSession.create_delay_s = 0.2
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+
+            frames = await _timed_frames(call, deadline_s=5.0)
+
+            assert frames[-1][1] == "close", f"waited out the whole timeout: {frames}"
+            assert frames[-1][0] < 4.0, frames
+            assert "media" in [e for _, e in frames]
+
+    @pytest.mark.asyncio
+    async def test_an_end_call_tool_finishing_after_the_response_is_done_still_drains(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.goodbye_audio_ms = 1200
+        release = asyncio.Event()
+        async with open_call.call() as call:
+            session = _session()
+
+            async def _slow_end(event: Any) -> dict[str, Any]:
+                await release.wait()
+                session.outputs.append(event.call_id)
+                return {"success": True, "action": "end_call", "reason": "done"}
+
+            session.execute_function_call = _slow_end  # type: ignore[method-assign]
+            session.connection.push("response.created")
+            _function_call(session, "fc-end", "end_call")
+            session.connection.push("response.done", response=SimpleNamespace(status="completed"))
+            await _flush()
+            assert session.response_creates == []
+            release.set()
+
+            frames = await _timed_frames(call, deadline_s=4.0)
+
+            first_audio = next(t for t, e in frames if e == "media")
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] - first_audio >= 1.0, f"cut the goodbye: {frames}"
+            assert session.response_creates == [["fc-end"]]
+
+    @pytest.mark.asyncio
+    async def test_a_goodbye_that_calls_another_tool_is_not_answered_a_third_time(
+        self, open_call: Any
+    ) -> None:
+        """Decision: once the goodbye is asked for, further tool outputs are sent
+        but not answered; the call is ending and a third response would cut the
+        goodbye off."""
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+            await _until(lambda: bool(session.response_creates), what="the goodbye create")
+            session.connection.push("response.created")
+            session.connection.push(
+                "response.output_audio.delta",
+                delta=base64.b64encode(b"\xff" * (1200 * 8)).decode(),
+                item_id="goodbye",
+                content_index=0,
+            )
+            _function_call(session, "fc-2")
+            await _until(lambda: "fc-2" in session.outputs, what="the second output")
+            session.connection.push("response.done", response=SimpleNamespace(status="completed"))
+
+            frames = await _timed_frames(call, deadline_s=4.0)
+
+            assert len(session.response_creates) == 1, session.response_creates
+            first_audio = next(t for t, e in frames if e == "media")
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] - first_audio >= 1.0, f"cut the goodbye: {frames}"
+
+    @pytest.mark.asyncio
+    async def test_a_goodbye_rejected_because_a_response_runs_is_sent_again_once_it_is_done(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.goodbye_audio_ms = None
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+            await _until(lambda: len(session.create_ids) == 1, what="the goodbye create")
+            session.connection.push("response.created")  # the response that was running
+            session.connection.push("error", error=_rejection(session.create_ids[0]))
+            await _flush()
+            assert len(session.create_ids) == 1, "re-sent over the running response"
+
+            _LiveSession.goodbye_audio_ms = 1200
+            session.connection.push("response.done", response=DONE)
+            frames = await _timed_frames(call, deadline_s=5.0)
+
+            assert len(session.create_ids) == 2, session.create_ids
+            first_audio = next(t for t, e in frames if e == "media")
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] - first_audio >= 1.0, f"dropped before the goodbye: {frames}"
+
+    @pytest.mark.asyncio
+    async def test_a_goodbye_rejected_twice_ends_the_call_without_the_wait(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.goodbye_audio_ms = None
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+            await _until(lambda: len(session.create_ids) == 1, what="the goodbye create")
+            session.connection.push("response.created")
+            session.connection.push("error", error=_rejection(session.create_ids[0]))
+            session.connection.push("response.done", response=DONE)
+            await _until(lambda: len(session.create_ids) == 2, what="the second goodbye create")
+            session.connection.push("response.created")
+            session.connection.push("error", error=_rejection(session.create_ids[1]))
+
+            frames = await _timed_frames(call, deadline_s=4.0)
+
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] < 3.0, f"sat out the farewell timeout: {frames}"
+
+    @pytest.mark.asyncio
+    async def test_an_error_for_some_other_event_does_not_end_the_wait(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.goodbye_audio_ms = None
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+            await _until(lambda: bool(session.response_creates), what="the goodbye create")
+            session.connection.push("error", error=_rejection("some-other-event"))
+            session.connection.push("error", error=_rejection(None))
+            await _flush()
+            session.connection.push("response.created")
+            session.connection.push(
+                "response.output_audio.delta",
+                delta=base64.b64encode(b"\xff" * (1200 * 8)).decode(),
+                item_id="goodbye",
+                content_index=0,
+            )
+            session.connection.push("response.done", response=SimpleNamespace(status="completed"))
+
+            frames = await _timed_frames(call, deadline_s=4.0)
+
+            first_audio = next(t for t, e in frames if e == "media")
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] - first_audio >= 1.0, (
+                f"a stranger's error cut the goodbye: {frames}"
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_goodbye_response_ends_the_call_without_the_wait(
+        self, open_call: Any
+    ) -> None:
+        _LiveSession.goodbye_audio_ms = None
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+            await _until(lambda: bool(session.response_creates), what="the goodbye create")
+            session.connection.push("response.created")
+            session.connection.push("response.done", response=SimpleNamespace(status="failed"))
+
+            frames = await _timed_frames(call, deadline_s=4.0)
+
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] < 3.0, frames
+
+    @pytest.mark.asyncio
+    async def test_the_cap_ends_a_goodbye_that_is_still_playing(
+        self, open_call: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "CALL_FAREWELL_TIMEOUT_S", 0.5)
+        _LiveSession.goodbye_audio_ms = 6000
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+
+            frames = await _timed_frames(call, deadline_s=4.0)
+
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] < 3.0, f"held past the cap: {frames}"
+        assert (await open_call.record()).termination_reason == "agent_ended"
+
+    @pytest.mark.asyncio
+    async def test_the_carriers_mark_echo_ends_the_wait_when_the_audio_has_played(
+        self, open_call: Any
+    ) -> None:
+        """A mark is queued behind the goodbye; once the carrier echoes it the line
+        drops without sitting out the rest of the timeline."""
+        _LiveSession.goodbye_audio_ms = 6000
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+
+            frames = await _mark_frame_then(call, True, within_s=4.0)
+
+            events = [e for _, e in frames]
+            assert "mark" in events, f"no mark queued behind the goodbye: {frames}"
+            assert events.index("mark") > max(i for i, e in enumerate(events) if e == "media"), (
+                f"the mark was queued before the audio: {frames}"
+            )
+            assert frames[-1][1] == "close", frames
+            assert frames[-1][0] < 3.0, f"ignored the echo: {frames}"
+
+    @pytest.mark.asyncio
+    async def test_without_an_echo_the_timeline_still_ends_the_wait(self, open_call: Any) -> None:
+        _LiveSession.goodbye_audio_ms = 1200
+        async with open_call.call() as call:
+            session = _session()
+            _end_the_call(session)
+
+            frames = await _mark_frame_then(call, False, within_s=5.0)
+
+            assert frames[-1][1] == "close", frames
+            first_audio = next(t for t, e in frames if e == "media")
+            assert frames[-1][0] - first_audio >= 1.0, frames
+
+
+class TestFarewellRejectedForAnotherReason:
+    @pytest.mark.asyncio
+    async def test_the_call_ends_at_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(telephony_ws, "FAREWELL_TAIL_S", 0.01)
+        hang_ups: list[int] = []
+        model = _FakeModel()
+
+        async def _end(event: Any) -> bool:
+            return True
+
+        tools = telephony_ws._ToolCalls(
+            realtime_session=model,  # type: ignore[arg-type]
+            state=telephony_ws._BridgeState(),
+            log=structlog.get_logger(),
+            run_tool=_end,
+            on_end=lambda: hang_ups.append(1),
+            playback=telephony_ws._Playback(),
+            send_mark=_no_mark,
+        )
+        tools.start(SimpleNamespace(call_id="fc-1", name="end_call"))
+        await _until(lambda: model.creates == 1, what="the goodbye create")
+        await tools.provider_error(model.last_event_id, "invalid_request_error")
+        await _until(lambda: bool(hang_ups), what="the hang-up")
+        assert model.creates == 1
+        await tools.cancel()
+
+
+class TestFarewellDeadlineIsCancelledWhenTheDrainWins:
+    @pytest.mark.asyncio
+    async def test_no_timeout_warning_and_one_hang_up(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "CALL_FAREWELL_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(telephony_ws, "FAREWELL_TAIL_S", 0.01)
+        hang_ups: list[int] = []
+
+        async def _end(event: Any) -> bool:
+            return True
+
+        tools = telephony_ws._ToolCalls(
+            realtime_session=_FakeModel(),  # type: ignore[arg-type]
+            state=telephony_ws._BridgeState(),
+            log=structlog.get_logger(),
+            run_tool=_end,
+            on_end=lambda: hang_ups.append(1),
+            playback=telephony_ws._Playback(),
+            send_mark=_no_mark,
+        )
+        with structlog.testing.capture_logs() as logs:
+            tools.start(SimpleNamespace(call_id="fc-1", name="end_call"))
+            await _until(lambda: tools._response_active, what="the goodbye create")
+            tools.response_created()
+            await tools.response_done()
+            await _until(lambda: bool(hang_ups), what="the hang-up")
+            await asyncio.sleep(0.6)  # past the deadline it would have fired at
+            await tools.cancel()
+        assert hang_ups == [1], hang_ups
+        assert not [e for e in logs if e["event"] == "farewell_timed_out"]
+
+
 @pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
 class TestCallerSpeakingAroundToolAnswers:
     """The model must not be asked to answer into the middle of the caller's turn.
@@ -1051,7 +1486,13 @@ def _coordinator(model: _FakeModel, run_tool: Any = None, log: Any = None) -> An
         log=log or structlog.get_logger(),
         run_tool=run_tool or _tool,
         on_end=lambda: None,
+        playback=telephony_ws._Playback(),
+        send_mark=_no_mark,
     )
+
+
+async def _no_mark(name: str) -> None:
+    return None
 
 
 class TestToolCallsCoordinator:
@@ -1203,6 +1644,7 @@ class TestAnAnswerTheProviderRejects:
     ) -> None:
         monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.3)
         monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_HARD_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_HARD_TIMEOUT_S", 0.3)
         async with open_call.call():
             session = _session()
             _function_call(session, "fc-1")
@@ -1213,6 +1655,7 @@ class TestAnAnswerTheProviderRejects:
 
     @pytest.mark.asyncio
     async def test_end_call_still_ends_the_call(self, open_call: Any) -> None:
+        _LiveSession.goodbye_audio_ms = 0  # the goodbye is generated, with no audio to wait for
         async with open_call.call():
             session = _session()
             _function_call(session, "fc-1")
@@ -1231,12 +1674,13 @@ class TestAnAnswerTheProviderRejects:
 
             session.execute_function_call = _end_call  # type: ignore[method-assign]
             _function_call(session, "fc-end", "end_call")
-            await _closed_within(session, HANG_UP_BUDGET_S)
+            await _closed_within(session, 5.0)  # the goodbye's own tail included
 
     @pytest.mark.asyncio
     async def test_end_call_waits_for_a_caller_who_never_stops_only_so_long(
         self, open_call: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        _LiveSession.goodbye_audio_ms = 0  # the goodbye is generated, with no audio to wait for
         monkeypatch.setattr(telephony_ws, "SPEECH_HOLD_MAX_S", 0.3)
         async with open_call.call():
             session = _session()
@@ -1248,7 +1692,7 @@ class TestAnAnswerTheProviderRejects:
 
             session.execute_function_call = _end_call  # type: ignore[method-assign]
             _function_call(session, "fc-end", "end_call")
-            await _closed_within(session, HANG_UP_BUDGET_S)
+            await _closed_within(session, 5.0)  # the goodbye's own tail included
 
 
 class TestPendingAnswerCoordinator:
@@ -1269,6 +1713,7 @@ class TestPendingAnswerCoordinator:
         """The create was accepted, response.created is only slow (under load):
         no second create, and the answer is given once."""
         monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_HARD_TIMEOUT_S", 0.1)
         capture = structlog.testing.capture_logs()
         logs = capture.__enter__()
         model = _FakeModel()
@@ -1294,6 +1739,7 @@ class TestPendingAnswerCoordinator:
     ) -> None:
         monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.1)
         monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_HARD_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_HARD_TIMEOUT_S", 0.1)
         model = _FakeModel()
         tools = _coordinator(model)
         tools.start(SimpleNamespace(call_id="fc-1", name="x"))
@@ -1306,6 +1752,7 @@ class TestPendingAnswerCoordinator:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_HARD_TIMEOUT_S", 0.1)
         capture = structlog.testing.capture_logs()
         logs = capture.__enter__()
         model = _FakeModel()
