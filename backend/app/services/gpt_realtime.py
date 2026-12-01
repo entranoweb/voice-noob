@@ -32,6 +32,7 @@ from app.db.session import DbScope
 from app.monitoring.metrics import record_fatal_provider_error, record_realtime_connect
 from app.services.call_context import CallContext
 from app.services.realtime_models import input_transcription, realtime_model_for_tier
+from app.services.tool_answers import ToolAnswers
 from app.services.tool_events import record_tool_event
 from app.services.tools.registry import ToolRegistry
 
@@ -758,6 +759,7 @@ class GPTRealtimeSession:
         if not self.connection:
             raise RuntimeError("Realtime connection not established")
 
+        tools = ToolAnswers(realtime_session=self, log=self.logger)
         try:
             async for event in self.connection:
                 try:
@@ -765,22 +767,12 @@ class GPTRealtimeSession:
 
                     self.logger.debug("realtime_event_received", event_type=event_type)
 
-                    # Handle function/tool calls
-                    if event_type == "response.function_call_arguments.done":
-                        await self.handle_function_call_event(event)
+                    # Function/tool calls run beside this loop (see ToolAnswers).
+                    await tools.handle(event)
 
-                    # Handle audio output
-                    elif event_type == "response.output_audio.delta":
-                        # Audio data available in event.delta
-                        pass
-
-                    # Handle transcription
-                    elif event_type == "conversation.item.input_audio_transcription.completed":
-                        # Transcription available in event.transcript
-                        pass
-
-                    # Handle errors, and learn OpenAI's session id
-                    elif event_type in ("error", "session.created"):
+                    # Audio deltas and transcripts are the client's to use; the
+                    # server learns OpenAI's session id and logs its errors.
+                    if event_type in ("error", "session.created"):
                         self.observe_event(event)
 
                 except Exception as e:
@@ -789,6 +781,8 @@ class GPTRealtimeSession:
         except Exception as e:
             log_exception(self.logger, "realtime_event_loop_error", e)
             raise
+        finally:
+            await tools.cancel()
 
     def note_session_created(self, event: Any) -> None:
         """Record OpenAI's id for this session and bind it into every later log line."""
