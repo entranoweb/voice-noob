@@ -16,6 +16,7 @@ from app.core.ownership import parse_uuid
 from app.db.session import get_db
 from app.models.agent import Agent
 from app.models.call_record import CallRecord
+from app.models.call_tool_event import CallToolEvent
 from app.models.contact import Contact
 from app.services.qa.call_metrics import metrics_for_call
 
@@ -52,6 +53,42 @@ class CallRecordResponse(BaseModel):
     ended_at: datetime | None
 
     model_config = {"from_attributes": True}
+
+
+class ToolEventResponse(BaseModel):
+    """One tool execution during a call.
+
+    ``ok`` is true only when the tool itself reported success: a timeout, an
+    exception, a refused tool and a tool that returned an error are all false.
+    ``arguments`` and ``result_summary`` have secrets masked and are size-capped.
+    ``offset_ms`` counts from the call record's ``started_at``.
+    """
+
+    tool_name: str
+    arguments: dict[str, Any]
+    result_summary: str | None
+    ok: bool
+    error: str | None
+    started_at: datetime
+    offset_ms: int
+    duration_ms: int
+
+    model_config = {"from_attributes": True}
+
+
+class CallRecordDetailResponse(CallRecordResponse):
+    """One call, with what the list leaves out.
+
+    ``turns`` is null when no audio was recorded (not the same as ``[]``);
+    ``termination_reason`` is null when nothing observed why the call ended.
+    ``tool_events`` is every tool execution recorded for the call, oldest first;
+    a call from before tool events were stored has none, which does not mean no
+    tool ran. Cost and agent version are not stored per call and are not here.
+    """
+
+    turns: list[dict[str, Any]] | None = None
+    termination_reason: str | None = None
+    tool_events: list[ToolEventResponse] = []
 
 
 class MetricScoreResponse(BaseModel):
@@ -314,13 +351,88 @@ async def get_call_stats(
     )
 
 
-@router.get("/{call_id}", response_model=CallRecordResponse)
+async def _detail(db: AsyncSession, record: CallRecord) -> CallRecordDetailResponse:
+    """The full response for a call the caller has already been shown to own."""
+    events = (
+        (
+            await db.execute(
+                select(CallToolEvent)
+                .where(CallToolEvent.call_record_id == record.id)
+                .order_by(CallToolEvent.started_at, CallToolEvent.created_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    contact_name = None
+    if record.contact:
+        contact_name = f"{record.contact.first_name} {record.contact.last_name or ''}".strip()
+    return CallRecordDetailResponse(
+        id=str(record.id),
+        provider=record.provider,
+        provider_call_id=record.provider_call_id,
+        agent_id=str(record.agent_id) if record.agent_id else None,
+        agent_name=record.agent.name if record.agent else None,
+        contact_id=record.contact_id,
+        contact_name=contact_name,
+        workspace_id=str(record.workspace_id) if record.workspace_id else None,
+        workspace_name=record.workspace.name if record.workspace else None,
+        direction=record.direction,
+        status=record.status,
+        from_number=record.from_number,
+        to_number=record.to_number,
+        duration_seconds=record.duration_seconds,
+        recording_url=record.recording_url,
+        transcript=record.transcript,
+        started_at=record.started_at,
+        answered_at=record.answered_at,
+        ended_at=record.ended_at,
+        turns=record.turns,
+        termination_reason=record.termination_reason,
+        tool_events=[ToolEventResponse.model_validate(event) for event in events],
+    )
+
+
+# Declared before "/{call_id}" so "by-provider" is not read as a call id.
+@router.get("/by-provider/{provider_call_id}", response_model=CallRecordDetailResponse)
+async def get_call_by_provider_id(
+    provider_call_id: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+    provider: str | None = Query(default=None, description="telnyx or twilio, to disambiguate"),
+) -> CallRecordDetailResponse:
+    """Look a call up by the carrier's own call id.
+
+    Only the current user's calls are searched, so another tenant's call is a
+    404 exactly like one that does not exist. If the id matches more than one of
+    the user's calls (the same id on two carriers) this is a 409 naming the
+    ``provider`` query parameter, never a guess.
+    """
+    user_uuid = user_id_to_uuid(current_user.id)
+    query = select(CallRecord).where(
+        CallRecord.provider_call_id == provider_call_id,
+        CallRecord.user_id == user_uuid,
+    )
+    if provider:
+        query = query.where(CallRecord.provider == provider)
+    records = (await db.execute(query.limit(2))).scalars().all()
+    if not records:
+        raise HTTPException(status_code=404, detail="Call record not found")
+    if len(records) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail="More than one call has this carrier id; pass ?provider=telnyx or twilio",
+        )
+    return await _detail(db, records[0])
+
+
+@router.get("/{call_id}", response_model=CallRecordDetailResponse)
 async def get_call(
     call_id: str,
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
-) -> CallRecordResponse:
-    """Get a specific call record.
+) -> CallRecordDetailResponse:
+    """Get a specific call record, with its turns, end reason and tool events.
 
     Args:
         call_id: Call record ID
@@ -345,38 +457,7 @@ async def get_call(
     if not record:
         raise HTTPException(status_code=404, detail="Call record not found")
 
-    agent_name = None
-    contact_name = None
-    workspace_name = None
-
-    if record.agent:
-        agent_name = record.agent.name
-    if record.contact:
-        contact_name = f"{record.contact.first_name} {record.contact.last_name or ''}".strip()
-    if record.workspace:
-        workspace_name = record.workspace.name
-
-    return CallRecordResponse(
-        id=str(record.id),
-        provider=record.provider,
-        provider_call_id=record.provider_call_id,
-        agent_id=str(record.agent_id) if record.agent_id else None,
-        agent_name=agent_name,
-        contact_id=record.contact_id,
-        contact_name=contact_name,
-        workspace_id=str(record.workspace_id) if record.workspace_id else None,
-        workspace_name=workspace_name,
-        direction=record.direction,
-        status=record.status,
-        from_number=record.from_number,
-        to_number=record.to_number,
-        duration_seconds=record.duration_seconds,
-        recording_url=record.recording_url,
-        transcript=record.transcript,
-        started_at=record.started_at,
-        answered_at=record.answered_at,
-        ended_at=record.ended_at,
-    )
+    return await _detail(db, record)
 
 
 @router.get("/{call_id}/metrics", response_model=CallMetricsResponse)
