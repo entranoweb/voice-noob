@@ -59,3 +59,23 @@ def normalize_allowed_domains(raw: list[str]) -> list[str]:
     if len(result) > MAX_ALLOWED_DOMAINS:
         raise ValueError(f"At most {MAX_ALLOWED_DOMAINS} allowed domains")
     return result
+
+
+def merge_allowed_domains(requested: list[str], stored: list[str]) -> list[str]:
+    """The list to store when ``requested`` replaces ``stored``.
+
+    An entry that is exactly one already stored is kept as it is, even if today's
+    rules would refuse it: lists saved before the validator existed can hold
+    entries like a URL, and the only way to get rid of them is to send the list
+    back without them, one at a time. Every other entry is a new one and is
+    validated strictly, as in ``normalize_allowed_domains``. Raises ``ValueError``.
+    """
+    known = set(stored)
+    result: list[str] = []
+    for entry in requested:
+        domain = entry if entry in known else normalize_allowed_domain(entry)
+        if domain not in result:
+            result.append(domain)
+    if len(result) > MAX_ALLOWED_DOMAINS and len(result) > len(stored):
+        raise ValueError(f"At most {MAX_ALLOWED_DOMAINS} allowed domains")
+    return result

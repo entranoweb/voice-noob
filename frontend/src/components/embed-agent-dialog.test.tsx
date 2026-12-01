@@ -88,6 +88,28 @@ describe("EmbedAgentDialog allowed domains", () => {
   });
 });
 
+describe("EmbedAgentDialog legacy invalid domains", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("marks stored invalid entries and sends the rest back when one is removed", async () => {
+    vi.mocked(updateEmbedSettings).mockResolvedValue({} as never);
+    await openDialog(["https://old-a.example/x", "old-b.example:8443", "ok.example.com"]);
+
+    await screen.findByRole("button", { name: "Remove https://old-a.example/x" });
+    expect(screen.getAllByText(/invalid, remove it/)).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove https://old-a.example/x" }));
+
+    await waitFor(() =>
+      expect(updateEmbedSettings).toHaveBeenCalledWith("a1", {
+        allowed_domains: ["old-b.example:8443", "ok.example.com"],
+      })
+    );
+  });
+});
+
 describe("EmbedAgentDialog script tag", () => {
   it("leaves out position and theme unless the user overrides them", async () => {
     await openDialog([]);
