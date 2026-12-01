@@ -17,7 +17,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import fakeredis
 import httpx
@@ -78,9 +78,11 @@ class FakeTelephony:
         self.delay = delay
         self.crash = crash
         self.dials = 0
+        self.last: dict[str, Any] = {}
 
-    async def initiate_call(self, **_: Any) -> CallInfo:
+    async def initiate_call(self, **kwargs: Any) -> CallInfo:
         self.dials += 1
+        self.last = kwargs
         await asyncio.sleep(self.delay)
         if self.crash:
             raise Crash
@@ -566,10 +568,20 @@ async def _post(
         return await client.post(f"{path}?{query}", content=body, headers=headers)
 
 
-async def _query(factory: async_sessionmaker[AsyncSession], campaign_id: uuid.UUID) -> str:
+async def _query(
+    factory: async_sessionmaker[AsyncSession],
+    campaign_id: uuid.UUID,
+    dialled: FakeTelephony | None = None,
+) -> str:
+    """The query string the carrier calls back with: the dialled URL's own, so a
+    Telnyx dial's ``call_ref`` is included exactly as the worker minted it."""
     (cc,) = await _contacts(factory, campaign_id)
     campaign = await _campaign(factory, campaign_id)
-    return f"agent_id={campaign.agent_id}&campaign_id={campaign.id}&campaign_contact_id={cc.id}"
+    query = f"agent_id={campaign.agent_id}&campaign_id={campaign.id}&campaign_contact_id={cc.id}"
+    if dialled is not None and "status_callback_url" in dialled.last:
+        ref = parse_qs(urlsplit(dialled.last["webhook_url"]).query)["call_ref"][0]
+        query += f"&call_ref={quote(ref, safe='')}"
+    return query
 
 
 @pytest.mark.parametrize(
@@ -590,7 +602,7 @@ async def test_an_answered_and_completed_campaign_call_is_never_redialled(
     service = FakeTelephony(call_id=dial_id if dial_id is not None else "CA1")
     dialler = as_telnyx(service) if carrier == "telnyx" else service
     await _pass(factory, campaign_id, dialler)
-    query = await _query(factory, campaign_id)
+    query = await _query(factory, campaign_id, service)
     sid = "CA1" if carrier == "twilio" else "v3:carrier-call-1"
 
     answered = await _post(carrier, hooks, f"/webhooks/{carrier}/answer", query, {"CallSid": sid})
@@ -656,7 +668,7 @@ async def test_an_answered_call_whose_terminal_callback_is_lost_is_closed_not_re
     campaign_id = await _seed(factory, contacts=1)
     service = FakeTelephony(call_id="")
     await _pass(factory, campaign_id, as_telnyx(service) if carrier == "telnyx" else service)
-    query = await _query(factory, campaign_id)
+    query = await _query(factory, campaign_id, service)
     sid = "CA7" if carrier == "twilio" else "v3:carrier-call-7"
     answered = await _post(carrier, hooks, f"/webhooks/{carrier}/answer", query, {"CallSid": sid})
     assert answered.status_code == 200, answered.text
@@ -823,3 +835,28 @@ async def test_a_late_terminal_callback_cannot_overwrite_the_sweepers_close(
     assert contact.last_call_outcome == "terminal_status_missing"
     campaign = await _campaign(factory, campaign_id)
     assert (campaign.contacts_failed, campaign.contacts_completed) == (1, 0)
+
+
+async def test_a_telnyx_campaign_dial_carries_a_call_ref_and_a_status_callback(
+    factory: async_sessionmaker[AsyncSession], hooks: dict[str, Any]
+) -> None:
+    """The record is NULL-id until the first verified webhook, which here is a
+    status callback (no answer), found and bound through the dialled call_ref."""
+    campaign_id = await _seed(factory, contacts=1)
+    service = FakeTelephony(call_id="")
+    await _pass(factory, campaign_id, as_telnyx(service))
+    status_url = service.last["status_callback_url"]
+    assert "/webhooks/telnyx/status?call_ref=" in status_url
+    assert (await _records(factory))[0].provider_call_id is None
+    query = urlsplit(status_url).query
+    done = await _post(
+        "telnyx",
+        hooks,
+        "/webhooks/telnyx/status",
+        query,
+        {"CallSid": "v3:carrier-call-9", "CallStatus": "completed", "CallDuration": "5"},
+    )
+    assert done.status_code == 200, done.text
+    (record,) = await _records(factory)
+    assert record.provider_call_id == "v3:carrier-call-9"
+    assert record.ended_at is not None

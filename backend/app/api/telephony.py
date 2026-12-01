@@ -1635,7 +1635,7 @@ async def twilio_voice_webhook(
 
 
 @webhook_router.post("/twilio/status", dependencies=[Depends(release_claim_on_error)])
-async def twilio_status_callback(
+async def twilio_status_callback(  # noqa: PLR0912
     request: Request,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
@@ -1651,7 +1651,7 @@ async def twilio_status_callback(
     """
     # Find the call record first: the call it reports on decides whose Twilio
     # account should have signed this. Nothing is changed until that is verified.
-    # A callback with no CallSid reports on nothing, and "" is the id unbound
+    # A callback with no CallSid reports on nothing, and an unbound
     # outbound rows hold: looking it up would match them (or several, a 500).
     if not call_sid:
         await verify_twilio_webhook(request, await twilio_auth_token_for_agent(None, db))
@@ -1938,7 +1938,7 @@ async def telnyx_answer_webhook(
 
 
 @webhook_router.post("/telnyx/status", dependencies=[Depends(release_claim_on_error)])
-async def telnyx_status_callback(  # noqa: PLR0912
+async def telnyx_status_callback(
     request: Request,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),

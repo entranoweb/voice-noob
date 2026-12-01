@@ -127,7 +127,7 @@ async def test_status_callback_without_a_call_sid_never_lands_on_an_unbound_row(
             "/webhooks/telnyx/status", content=body, headers=_telnyx_headers(env, body)
         )
     row = await _row(env, record_id)
-    assert (row.provider_call_id, row.status) == ("", "initiated")
+    assert (row.provider_call_id, row.status) == (None, "initiated")
 
 
 @pytest.mark.asyncio
