@@ -13,7 +13,8 @@ It beats the obvious alternatives:
 * **Turn latency** is dominated by external STT/LLM/TTS round-trips, so it moves
   for reasons that have nothing to do with this process.
 
-Read p95 off ``GET /health/loop-lag`` to size calls-per-process: ramp concurrent
+Read p95 off ``GET /health/loop-lag`` (send ``Authorization: Bearer
+$METRICS_TOKEN``; without it the endpoint answers 404) to size calls-per-process: ramp concurrent
 calls against one process and find the knee where p95 lag starts climbing.
 
 Approach adapted from Dograh (BSD 2-Clause, https://github.com/dograh-hq/dograh).

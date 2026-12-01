@@ -741,6 +741,7 @@ curl -X POST https://api.YOUR-DOMAIN/api/v1/auth/users/42/enable  -H "Authorizat
 
 - `/docs`, `/redoc` and `/openapi.json` answer 404 unless `ENABLE_API_DOCS=true`.
 - `/metrics` answers 404 unless `METRICS_TOKEN` is set and the scraper sends it as `Authorization: Bearer <token>`.
+- `/health/detailed` and `/health/loop-lag` answer 404 unless the request carries the same `Authorization: Bearer <METRICS_TOKEN>` as `/metrics` (they show the active-call count, the pid and the feature list). `/health`, `/health/ready` and `/health/live` stay public for the Docker and load-balancer probes. `/health/db` and `/health/redis` stay public but answer only `healthy` or `unhealthy`, with no error text.
 - Ports 8000 and 3000 are no longer published on the host. The reverse proxy reaches both services over the compose network. Anything that called `http://SERVER-IP:8000` directly must use the public address.
 - The backend container runs as user `app` (uid 10001), not root.
 
@@ -756,6 +757,6 @@ curl -X POST https://api.YOUR-DOMAIN/api/v1/auth/users/42/enable  -H "Authorizat
 |---------|---------|---------|
 | `ALLOW_PUBLIC_SIGNUP` | follows `DEBUG` | Whether anyone may create an account |
 | `ENABLE_API_DOCS` | follows `DEBUG` | Serve the interactive API documentation |
-| `METRICS_TOKEN` | unset | Bearer token required to read `/metrics` |
+| `METRICS_TOKEN` | unset | Bearer token required to read `/metrics`, `/health/detailed` and `/health/loop-lag` |
 | `TELNYX_WEBHOOK_MAX_AGE_SECONDS` | `300` | Oldest signed Telnyx webhook accepted |
 | `OUTBOUND_ALLOW_PRIVATE_HOSTS` | `[]` | Host names the server may call although they are private |
