@@ -1651,8 +1651,8 @@ async def twilio_status_callback(  # noqa: PLR0912
     """
     # Find the call record first: the call it reports on decides whose Twilio
     # account should have signed this. Nothing is changed until that is verified.
-    # A callback with no CallSid reports on nothing, and an unbound
-    # outbound rows hold: looking it up would match them (or several, a 500).
+    # A callback with no CallSid reports on nothing. Looking up "" would match
+    # the empty ids older outbound rows may hold (or several of them, a 500).
     if not call_sid:
         await verify_twilio_webhook(request, await twilio_auth_token_for_agent(None, db))
         return {"status": "ignored"}
