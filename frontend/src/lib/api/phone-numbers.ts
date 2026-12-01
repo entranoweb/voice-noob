@@ -2,13 +2,10 @@
  * API client for phone numbers
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+import { authFetch, getAuthHeaders } from "@/lib/auth-session";
+import { responseErrorMessage } from "@/lib/api-errors";
 
-function getAuthHeaders(): HeadersInit {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 export interface PhoneNumber {
   id: string;
@@ -78,13 +75,12 @@ export async function listPhoneNumbers(
   if (params.workspace_id) searchParams.set("workspace_id", params.workspace_id);
   if (params.status) searchParams.set("status", params.status);
 
-  const response = await fetch(`${API_BASE}/api/v1/phone-numbers?${searchParams.toString()}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/phone-numbers?${searchParams.toString()}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch phone numbers");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch phone numbers"));
   }
 
   return response.json();
@@ -94,13 +90,12 @@ export async function listPhoneNumbers(
  * Get a specific phone number
  */
 export async function getPhoneNumber(phoneNumberId: string): Promise<PhoneNumber> {
-  const response = await fetch(`${API_BASE}/api/v1/phone-numbers/${phoneNumberId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/phone-numbers/${phoneNumberId}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch phone number");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch phone number"));
   }
 
   return response.json();
@@ -110,7 +105,7 @@ export async function getPhoneNumber(phoneNumberId: string): Promise<PhoneNumber
  * Create a new phone number
  */
 export async function createPhoneNumber(data: CreatePhoneNumberRequest): Promise<PhoneNumber> {
-  const response = await fetch(`${API_BASE}/api/v1/phone-numbers`, {
+  const response = await authFetch(`${API_BASE}/api/v1/phone-numbers`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -120,8 +115,7 @@ export async function createPhoneNumber(data: CreatePhoneNumberRequest): Promise
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to create phone number");
+    throw new Error(await responseErrorMessage(response, "Failed to create phone number"));
   }
 
   return response.json();
@@ -134,7 +128,7 @@ export async function updatePhoneNumber(
   phoneNumberId: string,
   data: UpdatePhoneNumberRequest
 ): Promise<PhoneNumber> {
-  const response = await fetch(`${API_BASE}/api/v1/phone-numbers/${phoneNumberId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/phone-numbers/${phoneNumberId}`, {
     method: "PUT",
     headers: {
       "Content-Type": "application/json",
@@ -144,8 +138,7 @@ export async function updatePhoneNumber(
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to update phone number");
+    throw new Error(await responseErrorMessage(response, "Failed to update phone number"));
   }
 
   return response.json();
@@ -155,13 +148,12 @@ export async function updatePhoneNumber(
  * Delete a phone number
  */
 export async function deletePhoneNumber(phoneNumberId: string): Promise<void> {
-  const response = await fetch(`${API_BASE}/api/v1/phone-numbers/${phoneNumberId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/phone-numbers/${phoneNumberId}`, {
     method: "DELETE",
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to delete phone number");
+    throw new Error(await responseErrorMessage(response, "Failed to delete phone number"));
   }
 }
