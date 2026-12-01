@@ -86,7 +86,7 @@ def result_ok(result: Mapping[str, Any]) -> bool:
 
 
 async def record_tool_event(
-    db_scope: DbScope,
+    db_scope: DbScope | None,
     call_context: CallContext | None,
     *,
     tool_name: str,
@@ -102,6 +102,11 @@ async def record_tool_event(
     page, the embed widget, QA): those channels have no call to read back.
     """
     if call_context is None or call_context.call_record_id is None:
+        return
+    if db_scope is None:
+        # Only a session of its own is ever written to; the call's shared one is not.
+        logger.warning("tool_event_skipped_no_db_scope", tool_name=str(tool_name)[:100])
+        TOOL_EVENTS_DROPPED.inc()
         return
     try:
         error: str | None

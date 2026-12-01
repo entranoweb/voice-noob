@@ -293,7 +293,7 @@ class TestRecordingNeverBreaksTheCall:
         def broken() -> Any:
             raise ConnectionError("database is gone")
 
-        session._db_scope = broken
+        session._recording_scope = broken
         before = TOOL_EVENTS_DROPPED._value.get()
 
         async def tool(_: dict[str, Any]) -> dict[str, Any]:
@@ -329,6 +329,91 @@ class TestRecordingNeverBreaksTheCall:
                 await db.execute(sa.text("select count(*) from call_tool_events"))
             ).scalar_one()
         assert count == 0
+
+
+class TestHangUpAndOrdering:
+    @pytest.mark.asyncio
+    async def test_a_hang_up_mid_tool_is_recorded_failed_and_the_cancellation_propagates(
+        self,
+        authenticated_test_client: tuple[AsyncClient, User],
+        maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        client, user = authenticated_test_client
+        call = await _make_call(maker, user)
+        session = await _session_on_call(maker, call, user)
+        started = asyncio.Event()
+
+        async def hang(_: dict[str, Any]) -> dict[str, Any]:
+            started.set()
+            await asyncio.sleep(30)
+            return {"success": True}
+
+        session.handle_tool_call = hang  # type: ignore[method-assign]
+        task = asyncio.create_task(session.handle_function_call_event(_event()))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        events = (await client.get(f"/api/v1/calls/{call.id}")).json()["tool_events"]
+        assert [(e["tool_name"], e["ok"], e["error"]) for e in events] == [
+            ("search_customer", False, "CancelledError")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_invalid_json_reply_is_sent_before_the_record_is_written(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        authenticated_test_client: tuple[AsyncClient, User],
+        maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _, user = authenticated_test_client
+        call = await _make_call(maker, user)
+        session = await _session_on_call(maker, call, user)
+        order: list[str] = []
+        session.connection.conversation.item.create = AsyncMock(
+            side_effect=lambda **_: order.append("reply")
+        )
+
+        async def slow_record(*_: Any, **__: Any) -> None:
+            order.append("record")
+
+        monkeypatch.setattr("app.services.gpt_realtime.record_tool_event", slow_record)
+        await session.handle_function_call_event(
+            SimpleNamespace(call_id="fc-3", name="book_appointment", arguments="{bad")
+        )
+
+        assert order == ["reply", "record"]
+
+    @pytest.mark.asyncio
+    async def test_a_session_borrowed_from_the_caller_is_never_committed(
+        self,
+        authenticated_test_client: tuple[AsyncClient, User],
+        maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _, user = authenticated_test_client
+        call = await _make_call(maker, user)
+        shared = MagicMock()
+        shared.commit = AsyncMock()
+        session = GPTRealtimeSession(db=shared, user_id=user.id, agent_config={})
+        session.connection = MagicMock()
+        session.connection.conversation.item.create = AsyncMock()
+        session.connection.response.create = AsyncMock()
+        async with maker() as db:
+            session.set_call_context(
+                await load_call_context(
+                    db, provider="telnyx", call_id=call.provider_call_id, agent_id=call.agent_id
+                )
+            )
+
+        async def tool(_: dict[str, Any]) -> dict[str, Any]:
+            return {"success": True}
+
+        session.handle_tool_call = tool  # type: ignore[method-assign]
+        assert (await session.handle_function_call_event(_event()))["success"] is True
+
+        shared.commit.assert_not_awaited()
+        shared.add.assert_not_called()
 
 
 class TestWhatIsStored:
