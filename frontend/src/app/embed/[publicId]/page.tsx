@@ -93,11 +93,13 @@ export default function EmbedPage() {
   const params = useParams();
   const searchParams = useSearchParams();
   const publicId = params.publicId as string;
-  const theme = (searchParams.get("theme") as "light" | "dark" | "auto") ?? "auto";
+  const themeParam = searchParams.get("theme") as "light" | "dark" | "auto" | null;
   const position = searchParams.get("position") ?? "bottom-right";
   const autostart = searchParams.get("autostart") === "true";
 
   const [config, setConfig] = useState<AgentConfig | null>(null);
+  // The tag's theme, when it names one; otherwise the theme saved for the agent.
+  const theme = themeParam ?? config?.theme ?? "auto";
   const [status, setStatus] = useState<ConnectionStatus>("idle");
   const [error, setError] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
@@ -177,6 +179,20 @@ export default function EmbedPage() {
         }
         const data = await res.json();
         setConfig(data);
+        // Tell the script widget around this page the saved look, so its button
+        // matches. Public values only; the widget checks who sent it.
+        if (window.parent !== window) {
+          window.parent.postMessage(
+            {
+              type: "voice-agent:config",
+              theme: data.theme,
+              position: data.position,
+              primary_color: data.primary_color,
+              button_text: data.button_text,
+            },
+            "*"
+          );
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load agent");
       }
@@ -763,6 +779,8 @@ export default function EmbedPage() {
   // Listen for start message from widget (for restart after close)
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
+      // Only the page that frames this one may restart it.
+      if (event.source !== window.parent) return;
       if (event.data?.type === "voice-agent:start" && status === "idle" && config) {
         void startSession();
       }

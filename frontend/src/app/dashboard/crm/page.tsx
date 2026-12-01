@@ -55,6 +55,7 @@ import {
 } from "@/lib/api/telephony";
 import { toast } from "sonner";
 import Link from "next/link";
+import { contactPayload } from "@/lib/crm-payload";
 
 interface Workspace {
   id: string;
@@ -117,8 +118,13 @@ function parseValidationErrors(error: unknown): FieldErrors {
   const fieldErrors: FieldErrors = {};
 
   if (error && typeof error === "object" && "response" in error) {
-    const response = (error as { response?: { data?: { detail?: ValidationError[] } } }).response;
+    const response = (error as { response?: { data?: { detail?: ValidationError[] | string } } })
+      .response;
     const detail = response?.data?.detail;
+
+    if (typeof detail === "string" && detail) {
+      fieldErrors._form = detail;
+    }
 
     if (Array.isArray(detail)) {
       for (const err of detail) {
@@ -203,7 +209,7 @@ export default function CRMPage() {
 
   const createContactMutation = useMutation({
     mutationFn: async (data: ContactFormData) => {
-      const response = await api.post("/api/v1/crm/contacts", data);
+      const response = await api.post("/api/v1/crm/contacts", contactPayload(data));
       return response.data;
     },
     onSuccess: () => {
@@ -228,7 +234,7 @@ export default function CRMPage() {
 
   const updateContactMutation = useMutation({
     mutationFn: async ({ id, data }: { id: number; data: ContactFormData }) => {
-      const response = await api.put(`/api/v1/crm/contacts/${id}`, data);
+      const response = await api.put(`/api/v1/crm/contacts/${id}`, contactPayload(data));
       return response.data;
     },
     onSuccess: () => {
