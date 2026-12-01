@@ -416,6 +416,10 @@ class TestHangUpAndOrdering:
         shared.add.assert_not_called()
 
 
+async def _no_mark(_name: str) -> None:
+    """The bridge's mark sender, which this test has no carrier socket for."""
+
+
 class TestConcurrentToolsOnThePhoneBridge:
     @pytest.mark.asyncio
     async def test_two_concurrent_tools_in_one_turn_are_two_records_and_a_restored_answer_adds_none(
@@ -451,6 +455,8 @@ class TestConcurrentToolsOnThePhoneBridge:
             log=MagicMock(),
             run_tool=run_tool,
             on_end=lambda: None,
+            playback=telephony_ws._Playback(),
+            send_mark=_no_mark,
         )
         tools.start(SimpleNamespace(call_id="a", name="search_customer", arguments='{"n": 1}'))
         tools.start(SimpleNamespace(call_id="b", name="check_availability", arguments='{"n": 2}'))
