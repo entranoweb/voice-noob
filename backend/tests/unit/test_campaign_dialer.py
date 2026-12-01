@@ -7,28 +7,48 @@ tests need a database that enforces them (``TEST_DATABASE_URL``).
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
+import hmac
 import os
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import quote
 
+import fakeredis
+import httpx
 import pytest
+import pytest_asyncio
 import requests
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from twilio.base.exceptions import TwilioRestException
 
+from app.core.config import settings
+from app.db.redis import get_redis
+from app.db.session import get_db
+from app.main import app
 from app.models.agent import Agent
 from app.models.call_record import CallRecord
 from app.models.campaign import Campaign, CampaignContact, CampaignContactStatus
 from app.models.contact import Contact
 from app.models.user import User
 from app.models.workspace import Workspace
-from app.services import call_admission
+from app.services import call_admission, call_registry
 from app.services.campaign_worker import CampaignWorker
 from app.services.telephony.base import CallInfo, CallStatus
+from app.services.telephony.telnyx_service import TelnyxService
 from app.services.telephony.twilio_service import TwilioTimeoutError
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("TEST_DATABASE_URL"), reason="needs Postgres (TEST_DATABASE_URL)"
@@ -45,8 +65,14 @@ class Crash(BaseException):
 
 class FakeTelephony:
     def __init__(
-        self, *, error: BaseException | None = None, delay: float = 0.0, crash: bool = False
+        self,
+        *,
+        error: BaseException | None = None,
+        delay: float = 0.0,
+        crash: bool = False,
+        call_id: str | None = None,
     ) -> None:
+        self.call_id = call_id
         self.error = error
         self.delay = delay
         self.crash = crash
@@ -59,7 +85,16 @@ class FakeTelephony:
             raise Crash
         if self.error:
             raise self.error
-        return CallInfo(call_id=f"carrier-{self.dials}", status=CallStatus.INITIATED)
+        call_id = f"carrier-{self.dials}" if self.call_id is None else self.call_id
+        return CallInfo(call_id=call_id, status=CallStatus.INITIATED)
+
+
+def as_telnyx(fake: FakeTelephony) -> Any:
+    """The same fake, but a TelnyxService to the worker (it picks the provider by type)."""
+    service = MagicMock(spec=TelnyxService)
+    service.initiate_call = fake.initiate_call
+    service.close = AsyncMock()
+    return service
 
 
 @pytest.fixture(autouse=True)
@@ -154,6 +189,12 @@ async def _contacts(
         return list(rows.scalars().all())
 
 
+async def _records(factory: async_sessionmaker[AsyncSession]) -> list[CallRecord]:
+    async with factory() as db:
+        rows = await db.execute(select(CallRecord).order_by(CallRecord.created_at))
+        return list(rows.scalars().all())
+
+
 async def _campaign(factory: async_sessionmaker[AsyncSession], campaign_id: uuid.UUID) -> Campaign:
     async with factory() as db:
         return (await db.execute(select(Campaign).where(Campaign.id == campaign_id))).scalar_one()
@@ -202,13 +243,37 @@ def _rest_error(status: int) -> TwilioRestException:
     return TwilioRestException(status, "https://api.twilio.test/x", "boom")
 
 
+def _http_status(code: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://api.carrier.test/calls")
+    return httpx.HTTPStatusError(
+        "x", request=request, response=httpx.Response(code, request=request)
+    )
+
+
 AMBIGUOUS = [
-    pytest.param(TwilioTimeoutError("place the call", ambiguous=True), id="read-timeout"),
-    pytest.param(_rest_error(502), id="502"),
-    pytest.param(_rest_error(503), id="503"),
-    pytest.param(_rest_error(504), id="504"),
-    pytest.param(requests.exceptions.ConnectionError("reset"), id="connection-error"),
-    pytest.param(requests.exceptions.ChunkedEncodingError("cut"), id="chunked"),
+    pytest.param(TwilioTimeoutError("place the call", ambiguous=True), id="twilio-read-timeout"),
+    pytest.param(_rest_error(502), id="twilio-502"),
+    pytest.param(_rest_error(503), id="twilio-503"),
+    pytest.param(_rest_error(504), id="twilio-504"),
+    pytest.param(requests.exceptions.ConnectionError("reset"), id="twilio-connection-error"),
+    pytest.param(requests.exceptions.ChunkedEncodingError("cut"), id="twilio-chunked"),
+    pytest.param(httpx.ReadTimeout("slow"), id="telnyx-read-timeout"),
+    pytest.param(httpx.WriteTimeout("slow"), id="telnyx-write-timeout"),
+    pytest.param(httpx.RemoteProtocolError("cut"), id="telnyx-remote-protocol"),
+    pytest.param(_http_status(502), id="telnyx-502"),
+    pytest.param(_http_status(503), id="telnyx-503"),
+    pytest.param(_http_status(504), id="telnyx-504"),
+]
+
+DEFINITE = [
+    pytest.param(
+        TwilioTimeoutError("place the call", ambiguous=False), id="twilio-connect-timeout"
+    ),
+    pytest.param(_rest_error(400), id="twilio-400"),
+    pytest.param(httpx.ConnectTimeout("slow"), id="telnyx-connect-timeout"),
+    pytest.param(httpx.ConnectError("refused"), id="telnyx-connect-error"),
+    pytest.param(_http_status(400), id="telnyx-400"),
+    pytest.param(_http_status(422), id="telnyx-422"),
 ]
 
 
@@ -228,11 +293,12 @@ async def test_ambiguous_failure_is_not_redialled(
     assert (await _campaign(factory, campaign_id)).contacts_failed == 1
 
 
+@pytest.mark.parametrize("error", DEFINITE)
 async def test_definite_failure_is_retryable_not_spent_silently(
-    factory: async_sessionmaker[AsyncSession],
+    factory: async_sessionmaker[AsyncSession], error: Exception
 ) -> None:
     campaign_id = await _seed(factory, contacts=1)
-    await _pass(factory, campaign_id, FakeTelephony(error=_rest_error(400)))
+    await _pass(factory, campaign_id, FakeTelephony(error=error))
     (contact,) = await _contacts(factory, campaign_id)
     assert contact.status == PENDING
     assert contact.attempts == 1
@@ -240,6 +306,8 @@ async def test_definite_failure_is_retryable_not_spent_silently(
     assert contact.next_attempt_at is not None
     assert contact.next_attempt_at > datetime.now(UTC)
     assert (await _campaign(factory, campaign_id)).contacts_failed == 0
+    (record,) = await _records(factory)
+    assert record.ended_at is not None  # nothing was placed: the attempt is closed
 
 
 async def test_definite_failure_on_last_attempt_fails_the_contact(
@@ -260,7 +328,7 @@ async def test_a_full_line_defers_the_dial_without_spending_an_attempt(
     async def full() -> int:
         return 1
 
-    monkeypatch.setattr(call_admission, "get_call_count", full)
+    monkeypatch.setattr(call_registry, "get_call_count", full)
     campaign_id = await _seed(factory, contacts=1)
     service = FakeTelephony()
     await _pass(factory, campaign_id, service)
@@ -313,35 +381,6 @@ async def test_sweeper_resets_a_stale_calling_contact_with_a_retry_delay(
     assert second.status == CALLING
 
 
-async def test_sweeper_leaves_a_stale_row_whose_call_is_still_live(
-    factory: async_sessionmaker[AsyncSession],
-) -> None:
-    campaign_id = await _seed(factory, contacts=1)
-    await _pass(factory, campaign_id, FakeTelephony())
-    async with factory() as db:
-        campaign = (await db.execute(select(Campaign))).scalar_one()
-        db.add(
-            CallRecord(
-                id=uuid.uuid4(),
-                user_id=uuid.uuid4(),
-                workspace_id=campaign.workspace_id,
-                agent_id=campaign.agent_id,
-                provider="twilio",
-                provider_call_id="carrier-1",
-                direction="outbound",
-                status="in_progress",
-                from_number="+447700900002",
-                to_number="+447700900100",
-                started_at=datetime.now(UTC),
-            )
-        )
-        await db.commit()
-    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(hours=3))
-    assert await _sweep(factory) == 0
-    (contact,) = await _contacts(factory, campaign_id)
-    assert contact.status == CALLING
-
-
 async def test_repeated_crashes_end_in_failed_not_an_endless_redial(
     factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -364,3 +403,244 @@ async def test_repeated_crashes_end_in_failed_not_an_endless_redial(
     assert contact.status == FAILED
     assert contact.last_call_outcome == "stale_calling_exhausted"
     assert (await _campaign(factory, campaign_id)).contacts_failed == 1
+
+
+async def test_claim_writes_the_call_record_in_the_same_transaction(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    with contextlib.suppress(Crash):
+        await _pass(factory, campaign_id, FakeTelephony(crash=True))
+    (contact,) = await _contacts(factory, campaign_id)
+    (record,) = await _records(factory)
+    assert record.campaign_contact_id == contact.id
+    assert record.status == "initiated"
+    assert record.direction == "outbound"
+    assert record.provider_call_id is None
+    assert record.ended_at is None
+
+
+async def test_a_dial_response_with_no_call_id_is_fine(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    await _pass(factory, campaign_id, FakeTelephony(call_id=""))
+    (contact,) = await _contacts(factory, campaign_id)
+    (record,) = await _records(factory)
+    assert contact.status == CALLING
+    assert contact.provider_call_id is None
+    assert record.provider_call_id is None
+    assert (await _campaign(factory, campaign_id)).contacts_called == 1
+
+
+async def test_a_returned_call_id_is_not_taken_for_a_carrier_webhook(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    await _pass(factory, campaign_id, FakeTelephony())
+    (contact,) = await _contacts(factory, campaign_id)
+    (record,) = await _records(factory)
+    assert contact.provider_call_id == "carrier-1"
+    assert record.provider_call_id is None  # only a webhook sets it
+
+
+async def test_sweeper_resets_a_contact_the_carrier_never_reported_and_closes_its_record(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    await _pass(factory, campaign_id, FakeTelephony(call_id=""))
+    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(hours=3))
+    assert await _sweep(factory) == 1
+    (contact,) = await _contacts(factory, campaign_id)
+    (record,) = await _records(factory)
+    assert contact.status == PENDING
+    assert record.status == "failed"
+    assert record.ended_at is not None
+
+
+async def test_free_capacity_counts_calls_that_have_no_stream_yet(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Room for 3 lines, none in the registry, but two calls dialled and ringing.
+    monkeypatch.setattr(call_admission.settings, "MAX_ACTIVE_CALLS_PER_WORKER", 3)
+
+    async def none_live() -> int:
+        return 0
+
+    monkeypatch.setattr(call_registry, "get_call_count", none_live)
+    first = await _seed(factory, contacts=2)
+    service = FakeTelephony()
+    await _pass(factory, first, service)
+    assert service.dials == 2
+    # A pass for the same campaign again: 2 ringing + 1 free line.
+    async with factory() as db:
+        for cc in (await db.execute(select(CampaignContact))).scalars():
+            cc.status = PENDING  # as if they came back for retry, calls still ringing
+        await db.commit()
+    await _pass(factory, first, service)
+    assert service.dials == 3
+
+
+async def test_a_pass_claims_no_more_contacts_than_there_are_free_lines(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(call_admission.settings, "MAX_ACTIVE_CALLS_PER_WORKER", 2)
+
+    async def one_live() -> int:
+        return 1
+
+    monkeypatch.setattr(call_registry, "get_call_count", one_live)
+    campaign_id = await _seed(factory, contacts=6, max_concurrent=6)
+    service = FakeTelephony()
+    await _pass(factory, campaign_id, service)
+    assert service.dials == 1
+
+
+async def test_cancellation_mid_pass_returns_undialled_claims_without_spending_them(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    campaign_id = await _seed(factory, contacts=3)
+    service = FakeTelephony(error=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await _pass(factory, campaign_id, service)
+    contacts = await _contacts(factory, campaign_id)
+    by_status = sorted((c.status, c.attempts) for c in contacts)
+    # The one being dialled may have gone out and stays CALLING; the others are back.
+    assert by_status == [(CALLING, 1), (PENDING, 0), (PENDING, 0)]
+    assert len(await _records(factory)) == 1
+
+
+# --- The whole flow, through the real webhook handlers ---------------------------
+
+BASE = "https://voice.example.com"
+TWILIO_TOKEN = "twilio-token-for-dialer-tests"
+
+
+@pytest_asyncio.fixture
+async def hooks(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> AsyncGenerator[dict[str, Any], None]:
+    key = Ed25519PrivateKey.generate()
+    public = base64.b64encode(
+        key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).decode()
+    monkeypatch.setattr(settings, "TELNYX_PUBLIC_KEY", public)
+    monkeypatch.setattr(settings, "TWILIO_AUTH_TOKEN", TWILIO_TOKEN)
+    monkeypatch.setattr(settings, "PUBLIC_URL", BASE)
+    monkeypatch.setattr(settings, "DEBUG", False)
+    monkeypatch.setattr(settings, "ALLOW_UNSIGNED_WEBHOOKS", False)
+    redis = fakeredis.FakeAsyncRedis(decode_responses=True)
+
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        async with factory() as session:
+            yield session
+
+    async def override_get_redis() -> Any:
+        return redis
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_redis] = override_get_redis
+    try:
+        yield {"key": key}
+    finally:
+        app.dependency_overrides.clear()
+        await redis.aclose()
+
+
+async def _post(
+    carrier: str, hooks: dict[str, Any], path: str, query: str, params: dict[str, str]
+) -> Any:
+    body = "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items()).encode()
+    headers = {"content-type": "application/x-www-form-urlencoded"}
+    if carrier == "telnyx":
+        ts = str(int(time.time()))
+        sig = hooks["key"].sign(f"{ts}|".encode() + body)
+        headers["telnyx-signature-ed25519"] = base64.b64encode(sig).decode()
+        headers["telnyx-timestamp"] = ts
+    else:
+        signed = BASE + path + "?" + query + "".join(f"{k}{v}" for k, v in sorted(params.items()))
+        digest = hmac.new(TWILIO_TOKEN.encode(), signed.encode(), hashlib.sha1).digest()
+        headers["X-Twilio-Signature"] = base64.b64encode(digest).decode()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=BASE) as client:
+        return await client.post(f"{path}?{query}", content=body, headers=headers)
+
+
+async def _query(factory: async_sessionmaker[AsyncSession], campaign_id: uuid.UUID) -> str:
+    (cc,) = await _contacts(factory, campaign_id)
+    campaign = await _campaign(factory, campaign_id)
+    return f"agent_id={campaign.agent_id}&campaign_id={campaign.id}&campaign_contact_id={cc.id}"
+
+
+@pytest.mark.parametrize(
+    ("carrier", "dial_id"),
+    [
+        pytest.param("twilio", None, id="twilio-id-in-dial-response"),
+        pytest.param("twilio", "", id="twilio-no-id-in-dial-response"),
+        pytest.param("telnyx", "", id="telnyx-no-id-in-dial-response"),
+    ],
+)
+async def test_an_answered_and_completed_campaign_call_is_never_redialled(
+    factory: async_sessionmaker[AsyncSession],
+    hooks: dict[str, Any],
+    carrier: str,
+    dial_id: str | None,
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    service = FakeTelephony(call_id=dial_id if dial_id is not None else "CA1")
+    dialler = as_telnyx(service) if carrier == "telnyx" else service
+    await _pass(factory, campaign_id, dialler)
+    query = await _query(factory, campaign_id)
+    sid = "CA1" if carrier == "twilio" else "v3:carrier-call-1"
+
+    answered = await _post(carrier, hooks, f"/webhooks/{carrier}/answer", query, {"CallSid": sid})
+    assert answered.status_code == 200, answered.text
+    # An hour and more later the call is still going (no terminal callback yet).
+    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(hours=3))
+    assert await _sweep(factory) == 0
+    (contact,) = await _contacts(factory, campaign_id)
+    assert contact.status == CALLING
+    (record,) = await _records(factory)
+    assert record.provider_call_id == sid
+    assert record.answered_at is not None
+
+    done = await _post(
+        carrier,
+        hooks,
+        f"/webhooks/{carrier}/status",
+        query,
+        {"CallSid": sid, "CallStatus": "completed", "CallDuration": "42"},
+    )
+    assert done.status_code == 200, done.text
+    (contact,) = await _contacts(factory, campaign_id)
+    assert contact.status == CampaignContactStatus.COMPLETED.value
+    assert (await _campaign(factory, campaign_id)).contacts_completed == 1
+
+    # Nothing is left to sweep or to dial again.
+    await _age(factory, campaign_id, last_attempt_at=datetime.now(UTC) - timedelta(hours=3))
+    assert await _sweep(factory) == 0
+    await _pass(factory, campaign_id, dialler)
+    assert service.dials == 1
+
+
+async def test_a_first_webhook_that_is_a_no_answer_callback_finishes_the_attempt(
+    factory: async_sessionmaker[AsyncSession], hooks: dict[str, Any]
+) -> None:
+    campaign_id = await _seed(factory, contacts=1)
+    service = FakeTelephony(call_id="")
+    await _pass(factory, campaign_id, service)
+    query = await _query(factory, campaign_id)
+    response = await _post(
+        "twilio",
+        hooks,
+        "/webhooks/twilio/status",
+        query,
+        {"CallSid": "CA9", "CallStatus": "no-answer", "CallDuration": "0"},
+    )
+    assert response.status_code == 200, response.text
+    (contact,) = await _contacts(factory, campaign_id)
+    (record,) = await _records(factory)
+    assert record.provider_call_id == "CA9"
+    assert record.status == "no_answer"
+    # An attempt remains: back to PENDING with the retry delay, not stuck CALLING.
+    assert contact.status == PENDING
+    assert contact.next_attempt_at is not None

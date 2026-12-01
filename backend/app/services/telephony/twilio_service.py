@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from typing import TypeVar
 
+import httpx
 import requests
 import structlog
 from twilio.base.exceptions import TwilioRestException
@@ -62,6 +63,20 @@ def is_ambiguous_send_failure(exc: BaseException) -> bool:
         return exc.ambiguous
     if isinstance(exc, TwilioRestException):
         return exc.status in (502, 503, 504)
+    # Telnyx speaks httpx. After the request was written, a timeout, a cut
+    # connection or a gateway error leaves the outcome unknown; ConnectTimeout,
+    # ConnectError and PoolTimeout mean nothing was sent.
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (502, 503, 504)
+    if isinstance(
+        exc,
+        httpx.ReadTimeout
+        | httpx.WriteTimeout
+        | httpx.ReadError
+        | httpx.WriteError
+        | httpx.RemoteProtocolError,
+    ):
+        return True
     return isinstance(
         exc, requests.exceptions.ConnectionError | requests.exceptions.ChunkedEncodingError
     )

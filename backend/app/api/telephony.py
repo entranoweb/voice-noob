@@ -437,14 +437,19 @@ async def update_campaign_contact_from_call(
 
     # Find campaign contact that is currently being called to this number
     # from this campaign's agent (use selectinload to avoid N+1 queries)
+    # A campaign call carries the contact it is an attempt for: use that, not a
+    # guess from the number. Calls with no link (older rows) keep the old match.
+    linked = call_record.campaign_contact_id is not None
+    scope = (
+        CampaignContact.id == call_record.campaign_contact_id
+        if linked
+        else Campaign.agent_id == call_record.agent_id
+    )
     result = await db.execute(
         select(CampaignContact)
         .join(Campaign)
         .options(selectinload(CampaignContact.contact))
-        .where(
-            CampaignContact.status == CampaignContactStatus.CALLING.value,
-            Campaign.agent_id == call_record.agent_id,
-        )
+        .where(CampaignContact.status == CampaignContactStatus.CALLING.value, scope)
     )
     campaign_contacts = result.scalars().all()
 
@@ -463,8 +468,10 @@ async def update_campaign_contact_from_call(
         contact_phone = contact.phone_number.lstrip("+").replace("-", "").replace(" ", "")
         to_phone = call_record.to_number.lstrip("+").replace("-", "").replace(" ", "")
 
-        if contact_phone != to_phone:
+        if not linked and contact_phone != to_phone:
             continue
+        if linked and cc.last_attempt_at and call_record.created_at < cc.last_attempt_at:
+            continue  # a late callback of an earlier attempt must not end this one
 
         # Found the matching campaign contact - update its status
         log = logger.bind(
@@ -1269,6 +1276,73 @@ _ROW_RECHECKS = 3
 _ROW_RECHECK_DELAY_SECONDS = 0.2
 
 
+async def _campaign_record_for(
+    request: Request, provider: str, db: AsyncSession
+) -> CallRecord | None:
+    """The call record a campaign call was claimed under, named by the
+    ``campaign_contact_id`` in the callback URL; ``None`` for any other call.
+
+    Read-only: used to learn whose account should have signed the request.
+    """
+    raw = request.query_params.get("campaign_contact_id", "")
+    try:
+        cc_id = uuid.UUID(raw)
+    except ValueError:
+        return None
+    found: CallRecord | None = (
+        await db.execute(
+            select(CallRecord)
+            .where(
+                CallRecord.provider == provider,
+                CallRecord.campaign_contact_id == cc_id,
+                CallRecord.direction == CallDirection.OUTBOUND.value,
+            )
+            .order_by(CallRecord.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return found
+
+
+async def _bind_campaign_record(
+    request: Request, provider: str, provider_call_id: str, db: AsyncSession
+) -> None:
+    """Give the campaign call's record its carrier call id, from a verified webhook.
+
+    The dialer writes the record before the carrier has named the call (and
+    Telnyx's documented dial response carries no id at all), so the first
+    webhook for the call is what ties the carrier's id to the record. Touches
+    only the attempt's newest record that has no id yet; a call with no
+    ``campaign_contact_id`` in its URL is not a campaign call and is left alone.
+    """
+    if not provider_call_id:
+        return
+    raw = request.query_params.get("campaign_contact_id", "")
+    try:
+        cc_id = uuid.UUID(raw)
+    except ValueError:
+        return
+    newest_unbound = (
+        select(CallRecord.id)
+        .where(
+            CallRecord.provider == provider,
+            CallRecord.campaign_contact_id == cc_id,
+            CallRecord.provider_call_id.is_(None),
+        )
+        .order_by(CallRecord.created_at.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    result = await db.execute(
+        update(CallRecord)
+        .where(CallRecord.id == newest_unbound, CallRecord.provider_call_id.is_(None))
+        .values(provider_call_id=provider_call_id)
+    )
+    if result.rowcount:  # type: ignore[attr-defined]
+        await db.commit()
+        logger.info("campaign_call_record_bound", provider=provider, call_id=provider_call_id)
+
+
 async def _claim_outbound_answer(
     request: Request, provider: str, provider_call_id: str, db: AsyncSession
 ) -> tuple[bool, float | None]:
@@ -1439,10 +1513,16 @@ async def twilio_status_callback(
     # account should have signed this. Nothing is changed until that is verified.
     result = await db.execute(select(CallRecord).where(CallRecord.provider_call_id == call_sid))
     call_record = result.scalar_one_or_none()
-    owner = await _agent_by_id(call_record.agent_id, db) if call_record else None
+    owner_record = call_record or await _campaign_record_for(request, "twilio", db)
+    owner = await _agent_by_id(owner_record.agent_id, db) if owner_record else None
     await verify_twilio_webhook(request, await twilio_auth_token_for_agent(owner, db))
     if webhook_is_duplicate(request):
         return {"status": "duplicate"}
+    if call_record is None and owner_record is not None:
+        # A campaign call whose first webhook is this one (no answer to speak of).
+        await _bind_campaign_record(request, "twilio", call_sid, db)
+        result = await db.execute(select(CallRecord).where(CallRecord.provider_call_id == call_sid))
+        call_record = result.scalar_one_or_none()
 
     log = logger.bind(
         webhook="twilio_status",
@@ -1551,6 +1631,7 @@ async def twilio_answer_webhook(
     call_sid = str(form.get("CallSid", ""))
 
     log = logger.bind(webhook="twilio_answer", agent_id=agent_id, call_sid=call_sid)
+    await _bind_campaign_record(request, "twilio", call_sid, db)
     won, lost_age = await _claim_outbound_answer(request, "twilio", call_sid, db)
     if not won:
         log.warning("outbound_answer_already_claimed")
@@ -1693,6 +1774,7 @@ async def telnyx_answer_webhook(
         call_control_id=event.call_id,
         wire_format=event.wire_format.value,
     )
+    await _bind_campaign_record(request, "telnyx", event.call_id, db)
     won, lost_age = await _claim_outbound_answer(request, "telnyx", event.call_id, db)
     if not won:
         log.warning("outbound_answer_already_claimed")
@@ -1710,7 +1792,7 @@ async def telnyx_answer_webhook(
 
 
 @webhook_router.post("/telnyx/status", dependencies=[Depends(release_claim_on_error)])
-async def telnyx_status_callback(
+async def telnyx_status_callback(  # noqa: PLR0912
     request: Request,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
@@ -1726,10 +1808,17 @@ async def telnyx_status_callback(
         select(CallRecord).where(CallRecord.provider_call_id == event.call_id)
     )
     call_record = result.scalar_one_or_none()
-    owner = await _agent_by_id(call_record.agent_id, db) if call_record else None
+    owner_record = call_record or await _campaign_record_for(request, "telnyx", db)
+    owner = await _agent_by_id(owner_record.agent_id, db) if owner_record else None
     await verify_telnyx_webhook(request, await telnyx_public_key_for_agent(owner, db))
     if webhook_is_duplicate(request):
         return {"status": "duplicate"}
+    if call_record is None and owner_record is not None:
+        await _bind_campaign_record(request, "telnyx", event.call_id, db)
+        result = await db.execute(
+            select(CallRecord).where(CallRecord.provider_call_id == event.call_id)
+        )
+        call_record = result.scalar_one_or_none()
 
     log = logger.bind(
         webhook="telnyx_status",

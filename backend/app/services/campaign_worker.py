@@ -16,21 +16,22 @@ from typing import Any
 
 import pytz  # type: ignore[import-untyped]
 import structlog
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.settings import get_user_api_keys
+from app.core.config import settings
 from app.core.log_redaction import log_exception, redact_phone
 from app.db.session import AsyncSessionLocal
-from app.models.call_record import CallRecord
+from app.models.call_record import CallDirection, CallRecord, CallStatus
 from app.models.campaign import (
     Campaign,
     CampaignContact,
     CampaignContactStatus,
     CampaignStatus,
 )
-from app.services.call_admission import webhook_at_capacity
+from app.services import call_admission, call_registry
 from app.services.telephony.telnyx_service import TelnyxService
 from app.services.telephony.twilio_service import TwilioService, is_ambiguous_send_failure
 
@@ -41,6 +42,8 @@ POLL_INTERVAL_SECONDS = 5  # How often to check for work
 MAX_CALLS_PER_TICK = 10  # Maximum calls to initiate per poll cycle
 # A contact CALLING this long with no live call record is stuck, not talking.
 STALE_CALLING_AFTER = timedelta(minutes=60)
+# A call record still initiated/ringing this long after it was made is not on a line.
+RINGING_WINDOW = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,7 @@ class _Claim:
     contact_id: int
     phone_number: str
     attempts: int  # including this one
+    record_id: uuid.UUID  # the call record written in the same transaction
 
 
 class CampaignWorker:
@@ -146,11 +150,15 @@ class CampaignWorker:
         FAILED. Every claim spends an attempt, so this cannot loop forever.
         """
         now = datetime.now(UTC)
-        live_call = (
+        # Only a contact whose attempt never heard from the carrier is stuck. Once
+        # any webhook has named the call (its record carries a provider id), the
+        # call's own callbacks own the contact's state, however long it runs.
+        carrier_heard = (
             select(CallRecord.id)
             .where(
-                CallRecord.provider_call_id == CampaignContact.provider_call_id,
-                CallRecord.ended_at.is_(None),
+                CallRecord.campaign_contact_id == CampaignContact.id,
+                CallRecord.provider_call_id.is_not(None),
+                CallRecord.created_at >= CampaignContact.last_attempt_at,
             )
             .exists()
         )
@@ -161,7 +169,7 @@ class CampaignWorker:
                 CampaignContact.status == CampaignContactStatus.CALLING.value,
                 func.coalesce(CampaignContact.last_attempt_at, CampaignContact.updated_at)
                 < now - STALE_CALLING_AFTER,
-                ~live_call,
+                ~carrier_heard,
             )
             .with_for_update(of=CampaignContact, skip_locked=True)
         )
@@ -179,14 +187,59 @@ class CampaignWorker:
                     .where(Campaign.id == campaign.id)
                     .values(contacts_failed=Campaign.contacts_failed + 1)
                 )
+            await self._close_unbound_records(db, cc.id)
             swept += 1
         await db.commit()
         if swept:
             self.logger.warning("Released stale calling contacts", count=swept)
         return swept
 
+    @staticmethod
+    async def _close_unbound_records(db: AsyncSession, campaign_contact_id: uuid.UUID) -> None:
+        """Close the attempt's call record when no carrier webhook ever named it."""
+        await db.execute(
+            update(CallRecord)
+            .where(
+                CallRecord.campaign_contact_id == campaign_contact_id,
+                CallRecord.provider_call_id.is_(None),
+                CallRecord.ended_at.is_(None),
+            )
+            .values(status=CallStatus.FAILED.value, ended_at=datetime.now(UTC))
+        )
+
+    async def _free_capacity(self, db: AsyncSession) -> int | None:
+        """Lines free for new calls, or ``None`` when admission is off.
+
+        Counts what the inbound webhook counts (streams in the registry) plus
+        what it cannot see: calls dialled or ringing that have no stream yet
+        (call records still initiated/ringing inside ``RINGING_WINDOW``).
+        """
+        per_worker = call_admission.cap()
+        if per_worker == 0:
+            return None
+        try:
+            live = await asyncio.wait_for(
+                call_registry.get_call_count(), timeout=settings.CALL_ADMISSION_COUNT_TIMEOUT_S
+            )
+        except TimeoutError:
+            live = 0
+        ringing = (
+            await db.execute(
+                select(func.count(CallRecord.id)).where(
+                    CallRecord.ended_at.is_(None),
+                    CallRecord.status.in_([CallStatus.INITIATED.value, CallStatus.RINGING.value]),
+                    CallRecord.created_at >= datetime.now(UTC) - RINGING_WINDOW,
+                )
+            )
+        ).scalar() or 0
+        return max(0, per_worker * call_admission.worker_count() - live - ringing)
+
     async def _claim_contacts(
-        self, campaign: Campaign, db: AsyncSession, log: structlog.stdlib.BoundLogger
+        self,
+        campaign: Campaign,
+        db: AsyncSession,
+        log: structlog.stdlib.BoundLogger,
+        provider: str,
     ) -> list[_Claim]:
         """Pick contacts to dial and mark them CALLING, committed before any dial.
 
@@ -228,6 +281,16 @@ class CampaignWorker:
             available_slots,
         )
         calls_to_make = int(max(1, calls_per_tick))
+
+        # Admission is reserved here, under the campaign lock and counting calls
+        # that have no stream yet, and bounds how many contacts are claimed.
+        free = await self._free_capacity(db)
+        if free is not None:
+            if free <= 0:
+                log.info("Deferring dial: all lines in use")
+                await db.rollback()
+                return []
+            calls_to_make = min(calls_to_make, free)
 
         now = datetime.now(UTC)
         pending_result = await db.execute(
@@ -282,7 +345,25 @@ class CampaignWorker:
             cc.last_attempt_at = now
             cc.last_call_outcome = "dialing"
             cc.provider_call_id = None
-            claims.append(_Claim(cc.id, contact.id, contact.phone_number, cc.attempts))
+            # The call record exists before the carrier is asked, so the call's
+            # webhooks have something to find and the sweeper something to judge.
+            record = CallRecord(
+                id=uuid.uuid4(),
+                user_id=campaign.user_id,
+                workspace_id=campaign.workspace_id,
+                provider=provider,
+                provider_call_id=None,
+                agent_id=campaign.agent_id,
+                contact_id=contact.id,
+                direction=CallDirection.OUTBOUND.value,
+                status=CallStatus.INITIATED.value,
+                from_number=campaign.from_phone_number,
+                to_number=contact.phone_number,
+                campaign_contact_id=cc.id,
+                created_at=now,
+            )
+            db.add(record)
+            claims.append(_Claim(cc.id, contact.id, contact.phone_number, cc.attempts, record.id))
         await db.commit()
         return claims
 
@@ -311,14 +392,6 @@ class CampaignWorker:
             await db.commit()
             return
 
-        # Reserve admission before dialling. The answer webhook of an outbound
-        # call is not admission-checked, so a call placed while every line is
-        # taken is answered and then closed at the socket, with its attempt
-        # spent. Deferring here touches no contact.
-        if await webhook_at_capacity():
-            log.info("Deferring dial: all lines in use")
-            return
-
         telephony_service = await self._get_telephony_service(campaign, db)
         if not telephony_service:
             log.warning("No telephony service configured for campaign")
@@ -326,10 +399,19 @@ class CampaignWorker:
             return
 
         try:
-            claims = await self._claim_contacts(campaign, db, log)
-            for claim in claims:
+            provider = "telnyx" if isinstance(telephony_service, TelnyxService) else "twilio"
+            claims = await self._claim_contacts(campaign, db, log, provider)
+            for index, claim in enumerate(claims):
                 try:
                     await self._dial(campaign, claim, telephony_service, db)
+                except asyncio.CancelledError:
+                    # Shutdown mid-pass: the claim being dialled may have gone out
+                    # and stays CALLING; the ones not yet tried never did, so
+                    # give them back without spending their attempt.
+                    with contextlib.suppress(Exception):
+                        await db.rollback()
+                        await self._release_undialled(db, claims[index + 1 :])
+                    raise
                 except Exception:
                     # Only reached if recording the outcome failed. The contact
                     # stays CALLING; the sweeper owns it from here.
@@ -407,6 +489,31 @@ class CampaignWorker:
 
         return None
 
+    @staticmethod
+    async def _release_undialled(db: AsyncSession, claims: list[_Claim]) -> None:
+        """Return claimed-but-never-dialled contacts to PENDING, attempt refunded."""
+        if not claims:
+            return
+        await db.execute(
+            update(CampaignContact)
+            .where(
+                CampaignContact.id.in_([c.campaign_contact_id for c in claims]),
+                CampaignContact.status == CampaignContactStatus.CALLING.value,
+            )
+            .values(
+                status=CampaignContactStatus.PENDING.value,
+                attempts=CampaignContact.attempts - 1,
+                last_call_outcome="released_undialled",
+            )
+        )
+        await db.execute(
+            delete(CallRecord).where(
+                CallRecord.id.in_([c.record_id for c in claims]),
+                CallRecord.provider_call_id.is_(None),
+            )
+        )
+        await db.commit()
+
     async def _dial(
         self,
         campaign: Campaign,
@@ -450,7 +557,8 @@ class CampaignWorker:
             log_exception(log, "Failed to initiate call", None)
             values: dict[str, Any]
             failed = False
-            if is_ambiguous_send_failure(e):
+            ambiguous = is_ambiguous_send_failure(e)
+            if ambiguous:
                 # The call may have been placed. Retrying could ring the contact
                 # twice, so do not: mark it for a person to check.
                 values = {
@@ -473,6 +581,10 @@ class CampaignWorker:
                 }
                 failed = True
             await db.execute(update(CampaignContact).where(still_calling).values(**values))
+            if not ambiguous:
+                # Nothing was placed: close the attempt's record. An ambiguous
+                # one stays open, so a call that did go out can still find it.
+                await self._close_unbound_records(db, claim.campaign_contact_id)
             if failed:
                 await db.execute(
                     update(Campaign)
@@ -482,11 +594,15 @@ class CampaignWorker:
             await db.commit()
             return
 
-        await db.execute(
-            update(CampaignContact)
-            .where(still_calling)
-            .values(provider_call_id=call_info.call_id, last_call_outcome=call_info.status.value)
-        )
+        # An id in the dial response is a convenience, not the correlation: the
+        # carrier's documented Telnyx dial response has none. The call record's
+        # id is set only by a carrier webhook (that is what tells the sweeper the
+        # carrier has heard of the call), so it is kept on the contact alone.
+        call_id = getattr(call_info, "call_id", None) or None
+        ok_values: dict[str, Any] = {"last_call_outcome": call_info.status.value}
+        if call_id:
+            ok_values["provider_call_id"] = call_id
+        await db.execute(update(CampaignContact).where(still_calling).values(**ok_values))
         await db.execute(
             update(Campaign)
             .where(Campaign.id == campaign.id)
@@ -494,7 +610,9 @@ class CampaignWorker:
         )
         await db.commit()
         log.info(
-            "Campaign call initiated", call_id=call_info.call_id, status=call_info.status.value
+            "Campaign call initiated",
+            call_id=call_info.call_id or None,
+            status=call_info.status.value,
         )
 
 
