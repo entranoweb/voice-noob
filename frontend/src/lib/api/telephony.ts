@@ -54,6 +54,9 @@ export interface PhoneNumber {
     mms?: boolean;
   } | null;
   assigned_agent_id: string | null;
+  /** False when pointing the carrier number at our webhook failed. Absent on older backends. */
+  webhook_configured?: boolean;
+  webhook_warning?: string | null;
 }
 
 export interface SearchPhoneNumbersRequest {
@@ -161,6 +164,29 @@ export async function purchasePhoneNumber(
   }
 
   return response.json();
+}
+
+export type PurchaseOutcome = { kind: "success" | "warning"; message: string };
+
+/**
+ * What to tell the user after a purchase. The number can be bought while the
+ * carrier webhook was not set; that must never be reported as plain success,
+ * because calls to the number will not reach the agent.
+ */
+export function describePurchaseOutcome(result: PhoneNumber, requested: string): PurchaseOutcome {
+  const label = result.phone_number || requested;
+  if (result.webhook_configured === false) {
+    return {
+      kind: "warning",
+      message:
+        `${label} was purchased, but the carrier webhook was not set, so calls to it will not ` +
+        `reach your agent yet. Do not buy it again. Set the number's voice webhook in your ` +
+        `${result.provider || "carrier"} console, or contact support; the number will not take ` +
+        `calls until this is done.` +
+        (result.webhook_warning ? ` (${result.webhook_warning})` : ""),
+    };
+  }
+  return { kind: "success", message: `Successfully purchased ${label}` };
 }
 
 /**
