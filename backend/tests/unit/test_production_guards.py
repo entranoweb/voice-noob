@@ -4,12 +4,13 @@ stale webhooks, tools nobody enabled, and operational pages served to strangers.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 import socket
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import Any, Self
 
 import pytest
 import sqlalchemy as sa
@@ -18,6 +19,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from app.api.auth import get_password_hash, verify_password
 from app.core import safe_http
@@ -37,9 +40,6 @@ from app.monitoring.metrics import metrics_request_allowed
 from app.services.gpt_realtime import GPTRealtimeSession
 from app.services.tools.registry import ToolRegistry
 from app.services.tools.shopify_tools import normalise_shop_domain
-
-if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
 
 REPO = Path(__file__).resolve().parents[3]
 KEY = "a-real-signing-key-for-this-test-only"
@@ -631,3 +631,32 @@ class TestShutdownBudget:
         text = (REPO / "backend" / "gunicorn.conf.py").read_text(encoding="utf-8")
         assert "graceful_timeout = GUNICORN_GRACEFUL_TIMEOUT_S" in text
         assert GUNICORN_GRACEFUL_TIMEOUT_S == 40
+
+
+class TestFirstAdministratorRace:
+    """Every gunicorn worker runs the bootstrap at start, at the same moment."""
+
+    @pytest.mark.asyncio
+    async def test_two_workers_create_exactly_one_administrator_quietly(
+        self, test_engine: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if test_engine.dialect.name != "postgresql":
+            pytest.skip("the race and its lock are Postgres behaviour; set TEST_DATABASE_URL")
+        monkeypatch.setattr(settings, "ADMIN_EMAIL", "owner@example.com")
+        monkeypatch.setattr(settings, "ADMIN_PASSWORD", "a-long-password-of-our-own")
+        factory = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+
+        async def worker() -> None:
+            async with factory() as db:
+                await ensure_first_admin(db)
+
+        with capture_logs() as logs:
+            results = await asyncio.gather(worker(), worker(), return_exceptions=True)
+
+        assert results == [None, None]
+        async with factory() as db:
+            emails = (await db.execute(select(User.email))).scalars().all()
+        assert emails == ["owner@example.com"]
+        assert [e for e in logs if e["log_level"] in ("error", "critical")] == []
+        assert any(e["event"] == "admin already created by another worker" for e in logs)
+        assert sum(e["event"] == "Created default admin user" for e in logs) == 1
