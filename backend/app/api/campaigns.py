@@ -10,6 +10,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.limits import (
     DESCRIPTION_MAX_CHARS,
@@ -825,6 +826,20 @@ async def start_campaign(
 
     if campaign.total_contacts == 0:
         raise HTTPException(status_code=400, detail="Cannot start campaign with no contacts")
+
+    # The worker dials with the campaign's own workspace credentials and has no
+    # one to tell if there are none: refuse here, where the operator is looking.
+    keys = await get_user_api_keys(campaign.user_id, db, workspace_id=campaign.workspace_id)
+    has_telnyx = bool(keys and keys.telnyx_api_key)
+    has_twilio = bool(keys and keys.twilio_account_sid and keys.twilio_auth_token)
+    if not (has_telnyx or has_twilio):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This workspace has no telephony credentials. Add Telnyx or Twilio "
+                "credentials in Settings, then start the campaign."
+            ),
+        )
 
     campaign.status = CampaignStatus.RUNNING.value
     if not campaign.started_at:
