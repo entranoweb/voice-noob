@@ -46,6 +46,8 @@ PARENT_ORIGIN_HEADER = "X-Embed-Parent-Origin"
 # Close codes for the embed socket, matching the telephony sockets' meaning.
 EMBED_SESSION_REJECTED = 4401
 EMBED_SESSION_EXPIRED = 4408
+# Too many sockets open for this visitor or agent, or the count is unavailable.
+EMBED_SESSION_BUSY = 4429
 
 # The widget page itself, opened directly with no embedding site around it.
 DIRECT = "direct"
@@ -255,6 +257,7 @@ def session_rate_key(token: str | None) -> str:
 
 __all__ = [
     "DIRECT",
+    "EMBED_SESSION_BUSY",
     "EMBED_SESSION_EXPIRED",
     "EMBED_SESSION_REJECTED",
     "FRAME_ANCESTORS_SELF",

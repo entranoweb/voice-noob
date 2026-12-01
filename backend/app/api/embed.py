@@ -42,6 +42,7 @@ from app.core.auth import user_id_to_uuid
 from app.core.config import settings
 from app.core.embed_key_limit import release_embed_key, reserve_embed_key
 from app.core.embed_session import (
+    EMBED_SESSION_BUSY,
     EMBED_SESSION_EXPIRED,
     EMBED_SESSION_REJECTED,
     EmbedSessionCheck,
@@ -52,6 +53,11 @@ from app.core.embed_session import (
     site_allowed,
     tools_allowed,
     verify_embed_session,
+)
+from app.core.embed_session_limit import (
+    SessionSlot,
+    acquire_session_slot,
+    release_session_slot,
 )
 from app.core.limiter import limiter
 from app.core.limits import (
@@ -338,12 +344,18 @@ async def _get_embed_agent_context(
     return agent, workspace_id, agent.user_id
 
 
+def _socket_client_ip(websocket: WebSocket) -> str:
+    """The visitor's address as the HTTP rate limiter sees it (``request.client``)."""
+    return websocket.client.host if websocket.client else "unknown"
+
+
 async def _admit_embed_socket(
     websocket: WebSocket, public_id: str, session: str | None, db: AsyncSession, log: Any
-) -> int | None:
+) -> tuple[int, SessionSlot] | None:
     """Decide, before the socket is accepted, whether this session may connect.
 
-    Returns the session's expiry (unix seconds) or None after refusing. Refusal
+    Returns the session's expiry (unix seconds) and the concurrency slot it holds,
+    which the caller must release, or None after refusing. Refusal
     happens on the handshake, so an unauthenticated client never holds an open
     socket and no model session is ever started for it.
     """
@@ -371,7 +383,27 @@ async def _admit_embed_socket(
         await websocket.close(code=EMBED_SESSION_REJECTED)
         return None
 
-    return check.expires_at
+    # The cap on sockets open at once, per visitor and per agent. Taken last, so
+    # a socket refused above never holds a slot, and held until the caller's
+    # `finally` gives it back; a slot that is never given back lapses with the
+    # session's own maximum length.
+    slot = await acquire_session_slot(
+        str(agent.id),
+        _socket_client_ip(websocket),
+        lapse_in=check.expires_at - time.time(),
+    )
+    if not slot.allowed:
+        log.warning(
+            "embed_session_cap_reached",
+            agent_id=str(agent.id),
+            scope=slot.scope or "store_unavailable",
+            limit=slot.limit,
+            client_hash=slot.client_hash,
+        )
+        await websocket.close(code=EMBED_SESSION_BUSY)
+        return None
+
+    return check.expires_at, slot
 
 
 @ws_router.websocket("/{public_id}")
@@ -392,10 +424,30 @@ async def embed_websocket(
     ws_session_id = str(uuid.uuid4())
     log = logger.bind(endpoint="embed_websocket", public_id=public_id, ws_session_id=ws_session_id)
 
-    expires_at = await _admit_embed_socket(websocket, public_id, session, db, log)
-    if expires_at is None:
+    admitted = await _admit_embed_socket(websocket, public_id, session, db, log)
+    if admitted is None:
         return
+    expires_at, slot = admitted
 
+    try:
+        await _serve_embed_socket(
+            websocket, public_id, expires_at, db, db_scope, log, ws_session_id
+        )
+    finally:
+        # Every exit: normal close, error, expiry, client disconnect, and a
+        # cancelled task at shutdown (the shield lets the release finish).
+        await asyncio.shield(release_session_slot(slot))
+
+
+async def _serve_embed_socket(
+    websocket: WebSocket,
+    public_id: str,
+    expires_at: int,
+    db: AsyncSession,
+    db_scope: DbScope,
+    log: Any,
+    ws_session_id: str,
+) -> None:
     await websocket.accept()
     log.info("websocket_connected")
 
