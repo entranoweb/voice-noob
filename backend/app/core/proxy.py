@@ -6,7 +6,7 @@ client was in ``X-Forwarded-For``; that header is only believable when the peer
 that sent it is the proxy and not the client itself.
 
 How it is wired, so nobody has to rediscover it. ``gunicorn.conf.py`` selects
-``uvicorn.workers.UvicornWorker`` and gives it ``forwarded_allow_ips``. uvicorn
+``uvicorn_worker.UvicornWorker`` and gives it ``forwarded_allow_ips``. uvicorn
 wraps the app in ``ProxyHeadersMiddleware`` with that list: when the connecting
 peer is in it, ``scope["client"]`` becomes the right-most address in
 ``X-Forwarded-For`` that is not itself trusted. Everything downstream

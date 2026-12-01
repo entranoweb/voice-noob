@@ -81,7 +81,7 @@ async def test_upgrade_adds_audio_and_the_30_day_default_and_downgrade_takes_the
                 {"id": str(uuid.uuid4()), "u": user_id},
             )
 
-        _alembic(url, "upgrade", "head")
+        _alembic(url, "upgrade", HEAD)
 
         assert await table_and_column() == (True, True)
         async with engine.connect() as connection:
@@ -111,7 +111,7 @@ async def test_upgrade_adds_audio_and_the_30_day_default_and_downgrade_takes_the
             ).scalar()
         assert workspaces == 1, "downgrading does not lose workspaces"
 
-        _alembic(url, "upgrade", "head")
+        _alembic(url, "upgrade", HEAD)
         assert await table_and_column() == (True, True)
     finally:
         await engine.dispose()

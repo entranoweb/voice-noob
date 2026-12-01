@@ -115,7 +115,7 @@ def _secret(name: str, env_file: str | None) -> str:
     return value
 
 
-TRACES = ("elevenlabs", "retell", "vapi")
+TRACES = ("elevenlabs", "retell", "vapi", "synthiq")
 
 
 def _trace_reader(args: argparse.Namespace) -> TraceReader:
@@ -133,6 +133,14 @@ def _trace_reader(args: argparse.Namespace) -> TraceReader:
         from synthiq_caller.traces.vapi import VapiTraceReader
 
         return VapiTraceReader(_secret("VAPI_API_KEY", args.env_file))
+    if choice == "synthiq":
+        from synthiq_caller.traces.synthiq import SynthiqTraceReader
+
+        return SynthiqTraceReader(
+            _secret("SYNTHIQ_API_URL", args.env_file), _secret("SYNTHIQ_API_TOKEN", args.env_file)
+        )
+    if choice != "elevenlabs":
+        raise SystemExit(f"unsupported --trace {choice!r} (supported: {', '.join(TRACES)})")
     from synthiq_caller.traces.elevenlabs import ElevenLabsTraceReader
 
     return ElevenLabsTraceReader(

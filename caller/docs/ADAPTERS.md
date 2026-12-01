@@ -18,6 +18,7 @@ There is one adapter per platform, each in its own module under
 | ElevenLabs Agents | `elevenlabs.py` | `GET /v1/convai/conversations/{id}` | Yes |
 | Retell | `retell.py` | `GET /v2/get-call/{call_id}` | **No** |
 | Vapi | `vapi.py` | `GET /call/{id}`, or the `end-of-call-report` webhook body | **No** |
+| Synthiq | `synthiq.py` | `GET /api/v1/calls/{record id}` (bearer token) | **No**; cannot grade, see `synthiq.py` |
 
 The Retell and Vapi adapters were written from each platform's published
 reference, read on 24 November 2026. Their tests use payloads built by hand from

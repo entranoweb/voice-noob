@@ -1,35 +1,141 @@
 {
-  "version": 1,
+  "version": 2,
   "skills": {
+    "docker-compose-patterns": {
+      "source": "docker/skills",
+      "commit": "19943770ff36bcc38582d7df221e9c3679072705",
+      "sourceType": "github",
+      "skillPath": "skills/docker-compose-patterns/SKILL.md",
+      "computedHash": "fd752b44e789bbf42f8c0edd92df89c84871d46aee92785230e5260f866e8f99",
+      "installMode": "copy"
+    },
+    "fastapi": {
+      "source": "fastapi/fastapi",
+      "commit": "05e6df7e906c3decba377c37548019973f40bf15",
+      "sourceType": "github",
+      "skillPath": "fastapi/.agents/skills/fastapi/SKILL.md",
+      "computedHash": "141f0146e357365d518029ccc74e5b0a256f9a352573c65856780995d1bea52c",
+      "installMode": "copy"
+    },
+    "github-actions-hardening": {
+      "source": "github/awesome-copilot",
+      "commit": "c6c7ee0fccacd621aa968a4aa2a486caafe6e794",
+      "sourceType": "github",
+      "skillPath": "skills/github-actions-hardening/SKILL.md",
+      "computedHash": "ce7df8e90622480a41ffae4a81c78dbf4de3a6965cc21a91693efdf15fb3284c",
+      "installMode": "copy"
+    },
+    "prometheus-label-strategy": {
+      "source": "grafana/skills",
+      "commit": "8fb72a527961f05e708f53d2a0500709e12d7970",
+      "sourceType": "github",
+      "skillPath": "skills/grafana-cloud/prometheus-label-strategy/SKILL.md",
+      "computedHash": "c01f0ecf6089dca20f518ea777f1cb77ec210244663db3eb3b99ab798c713403",
+      "installMode": "copy"
+    },
+    "promql": {
+      "source": "grafana/skills",
+      "commit": "8fb72a527961f05e708f53d2a0500709e12d7970",
+      "sourceType": "github",
+      "skillPath": "skills/grafana-core/promql/SKILL.md",
+      "computedHash": "cd2734ebf460270c3c0b17abe568f7283f77e2336c3ffc5687ccb7dcc1de08e1",
+      "installMode": "copy"
+    },
+    "pydantic": {
+      "source": "pydantic/skills",
+      "commit": "06d0f39341721a983bd6ac931e3629d2006ed70d",
+      "sourceType": "github",
+      "skillPath": "skills/pydantic/SKILL.md",
+      "computedHash": "434540e43897b5ad8db567d7a77bd71ec0522e10134aaa23941050ca7ff7e1e7",
+      "installMode": "copy"
+    },
+    "redis-connections": {
+      "source": "redis/agent-skills",
+      "commit": "74708dab4b3f81a9845803c3f642a4f7d443af69",
+      "sourceType": "github",
+      "skillPath": "skills/redis-connections/SKILL.md",
+      "computedHash": "4c6e3df793e22814caa266f6c3a02afe7268cdf980c5f6c446081d867c7d817b",
+      "installMode": "copy"
+    },
+    "redis-core": {
+      "source": "redis/agent-skills",
+      "commit": "74708dab4b3f81a9845803c3f642a4f7d443af69",
+      "sourceType": "github",
+      "skillPath": "skills/redis-core/SKILL.md",
+      "computedHash": "90a1693b597e61a3224a203661e26022f94d2c17cea1f659d826cd783aea34d5",
+      "installMode": "copy"
+    },
+    "sentry-python-sdk": {
+      "source": "getsentry/sentry-agent-skills",
+      "commit": "9f54eb021916a7cff2c04a9f4e4c1f9439f3202c",
+      "sourceType": "github",
+      "skillPath": "skills/sentry-python-sdk/SKILL.md",
+      "computedHash": "9b7618c5c65c7220290b841d14f4cee4e3b61139f9b7f9a30cf1cc1a03d90fd0",
+      "installMode": "copy"
+    },
+    "supabase-postgres-best-practices": {
+      "source": "supabase/agent-skills",
+      "commit": "c9be0e931b7930f7d02126d04774d904c381e7d7",
+      "sourceType": "github",
+      "skillPath": "skills/supabase-postgres-best-practices/SKILL.md",
+      "computedHash": "3eb972c2d7c818e544e35cc33ea8d7147d4d78ae08142ef40037b0fbac7a2505",
+      "installMode": "copy"
+    },
     "telnyx-numbers-config-python": {
-      "source": "team-telnyx/skills",
+      "source": "team-telnyx/ai",
+      "commit": "531e8001cee0cbdbb393ec60fb97dc052bd5919d",
       "sourceType": "github",
       "skillPath": "skills/telnyx-numbers-config-python/SKILL.md",
-      "computedHash": "31a31bf4700b5971e7e9d1945fd67394a285e87ff529c7425ee17ce85ef4c23b"
+      "computedHash": "fbb39019786fe5a1edc44ebe9b53d6b345fcc718e3ebd12cb8c6dc0fd83d3f1c",
+      "installMode": "copy"
     },
     "telnyx-numbers-python": {
-      "source": "team-telnyx/skills",
+      "source": "team-telnyx/ai",
+      "commit": "531e8001cee0cbdbb393ec60fb97dc052bd5919d",
       "sourceType": "github",
       "skillPath": "skills/telnyx-numbers-python/SKILL.md",
-      "computedHash": "1ba1234b1478a770aa4649b0d195a191321e287c5aaafafb51b348d4a5981a26"
+      "computedHash": "4f9abe0b856d4243d879145244e257810dba7263b7faac38aff24218d8667004",
+      "installMode": "copy"
     },
     "telnyx-texml-python": {
-      "source": "team-telnyx/skills",
+      "source": "team-telnyx/ai",
+      "commit": "531e8001cee0cbdbb393ec60fb97dc052bd5919d",
       "sourceType": "github",
       "skillPath": "skills/telnyx-texml-python/SKILL.md",
-      "computedHash": "f7797bbeba0ad3356ae31569ce6640fbb6d6c1304800462335c3e343c22597f0"
+      "computedHash": "2dd277b2c5fbe7bf40091e06d40e5fec8f2d6cf778ad44a843007407313c842b",
+      "installMode": "copy"
     },
     "telnyx-voice-python": {
-      "source": "team-telnyx/skills",
+      "source": "team-telnyx/ai",
+      "commit": "531e8001cee0cbdbb393ec60fb97dc052bd5919d",
       "sourceType": "github",
       "skillPath": "skills/telnyx-voice-python/SKILL.md",
-      "computedHash": "a229266a72c38bb8917f9ace2657157fab86c295714cc8b617921b648d692b47"
+      "computedHash": "40696313546c4c53bae65b56dd905bc544bc22286b04807b5150d9a4f7c01c0d",
+      "installMode": "copy"
     },
     "telnyx-voice-streaming-python": {
-      "source": "team-telnyx/skills",
+      "source": "team-telnyx/ai",
+      "commit": "531e8001cee0cbdbb393ec60fb97dc052bd5919d",
       "sourceType": "github",
       "skillPath": "skills/telnyx-voice-streaming-python/SKILL.md",
-      "computedHash": "0bb1390b8841cfa1c9ecc406cd4c5be78ed5dae5bb62abe2183882541dbc3d3c"
+      "computedHash": "443aee982799cbb4709bc203b5038c7a35348d588308bfc7bdb511e12d8f09f6",
+      "installMode": "copy"
+    },
+    "twilio-voice-twiml": {
+      "source": "twilio/ai",
+      "commit": "bb61456b5ac968d70d185f0a3df59511e58951ae",
+      "sourceType": "github",
+      "skillPath": "skills/twilio/twilio-voice-twiml/SKILL.md",
+      "computedHash": "1c915c325529ed612cef55f905c0d53be65789ae06da7ffb1e0ebc9a5668dc14",
+      "installMode": "copy"
+    },
+    "vercel-react-best-practices": {
+      "source": "vercel-labs/agent-skills",
+      "commit": "5a37a6329fbad3666c3207392a6a7c0110e92efb",
+      "sourceType": "github",
+      "skillPath": "skills/react-best-practices/SKILL.md",
+      "computedHash": "7991ed4fbecdac23f47c1a40c243e00a212a9e7f3604db93959b3ae11dffe299",
+      "installMode": "copy"
     }
   }
 }
