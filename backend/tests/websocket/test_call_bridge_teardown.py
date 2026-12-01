@@ -1202,6 +1202,7 @@ class TestAnAnswerTheProviderRejects:
         self, open_call: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_HARD_TIMEOUT_S", 0.3)
         async with open_call.call():
             session = _session()
             _function_call(session, "fc-1")
@@ -1262,15 +1263,66 @@ class TestPendingAnswerCoordinator:
         assert model.creates == 2, "the owed answer was lost"
 
     @pytest.mark.asyncio
-    async def test_a_lost_create_re_asks_after_the_timeout(
+    async def test_a_late_response_created_does_not_cause_a_second_create(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The create was accepted, response.created is only slow (under load):
+        no second create, and the answer is given once."""
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.1)
+        capture = structlog.testing.capture_logs()
+        logs = capture.__enter__()
+        model = _FakeModel()
+        tools = _coordinator(model)
+        tools.start(SimpleNamespace(call_id="fc-1", name="x"))
+        await asyncio.gather(*tools._tasks)
+        await _until(
+            lambda: any(e["event"] == "tool_response_slow" for e in logs), what="the first bound"
+        )
+        assert model.creates == 1, "asked again while the first may be running"
+
+        tools.response_created()
+        await tools.response_done()
+        await _flush()
+        assert model.creates == 1, "the tool result was given twice"
+        assert not tools._answer_due
+        capture.__exit__(None, None, None)
+        await tools.cancel()
+
+    @pytest.mark.asyncio
+    async def test_a_create_nothing_ever_answers_is_re_asked_after_the_longer_bound(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_HARD_TIMEOUT_S", 0.1)
         model = _FakeModel()
         tools = _coordinator(model)
         tools.start(SimpleNamespace(call_id="fc-1", name="x"))
         await asyncio.gather(*tools._tasks)
         await _until(lambda: model.creates == 2, what="the re-asked create")
+        await tools.cancel()
+
+    @pytest.mark.asyncio
+    async def test_a_rejection_after_the_timeout_is_still_re_asked_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.1)
+        capture = structlog.testing.capture_logs()
+        logs = capture.__enter__()
+        model = _FakeModel()
+        tools = _coordinator(model)
+        tools.start(SimpleNamespace(call_id="fc-1", name="x"))
+        await asyncio.gather(*tools._tasks)
+        first = model.last_event_id
+        await _until(
+            lambda: any(e["event"] == "tool_response_slow" for e in logs), what="the first bound"
+        )
+        tools.response_created()  # somebody else's response
+        await tools.provider_error(first, "conversation_already_has_active_response")
+        assert model.creates == 1
+        await tools.response_done()
+        assert model.creates == 2
+        assert tools._answered_calls == []
+        capture.__exit__(None, None, None)
         await tools.cancel()
 
     @pytest.mark.asyncio

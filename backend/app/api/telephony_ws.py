@@ -849,6 +849,12 @@ async def _run_tool_call(
 # A create we sent that the provider neither starts (response.created) nor
 # rejects (an error event naming it) within this long is treated as lost.
 PENDING_RESPONSE_TIMEOUT_S = 5.0
+# After the first bound only a warning is logged: the create may well have been
+# accepted with response.created merely late, and a second create would make the
+# model give the tool result twice. Only when neither response.created nor
+# response.done nor a rejection has come this much later (15 s in all) is the
+# create treated as lost and the answer asked for again.
+PENDING_RESPONSE_HARD_TIMEOUT_S = 10.0
 SENT_CREATES_KEPT = 8
 ACTIVE_RESPONSE_CODE = "conversation_already_has_active_response"
 # How long an end_call answer waits for a caller who started speaking and never
@@ -963,6 +969,11 @@ class _ToolCalls:
 
     async def _pending_expired(self, event_id: str) -> None:
         await asyncio.sleep(PENDING_RESPONSE_TIMEOUT_S)
+        if self._pending_id != event_id:
+            return
+        # Possibly just slow: keep treating the response as active.
+        self._log.warning("tool_response_slow", event_id=event_id)
+        await asyncio.sleep(PENDING_RESPONSE_HARD_TIMEOUT_S)
         if self._pending_id == event_id:
             self._log.warning("tool_response_never_started", event_id=event_id)
             self._clear_pending()
