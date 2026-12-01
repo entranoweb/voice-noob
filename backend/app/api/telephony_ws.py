@@ -849,6 +849,8 @@ async def _run_tool_call(
 # A create we sent that the provider neither starts (response.created) nor
 # rejects (an error event naming it) within this long is treated as lost.
 PENDING_RESPONSE_TIMEOUT_S = 5.0
+SENT_CREATES_KEPT = 8
+ACTIVE_RESPONSE_CODE = "conversation_already_has_active_response"
 # How long an end_call answer waits for a caller who started speaking and never
 # stopped (a lost speech_stopped, a line that is just noisy) before it goes out.
 SPEECH_HOLD_MAX_S = 5.0
@@ -897,6 +899,9 @@ class _ToolCalls:
         # The event_id of our response.create until the provider starts a
         # response (or rejects it), so an error event can be matched to it.
         self._pending_id: str | None = None
+        # What each create of ours carried, by event_id, for matching an error
+        # to it later (bounded: an accepted create is never heard of again).
+        self._sent: dict[str, list[str]] = {}
         self._timers: dict[str, asyncio.Task[None]] = {}
         self._answer_due = False
         self._answered_calls: list[str] = []
@@ -923,18 +928,33 @@ class _ToolCalls:
         self._stop_timer("pending_response")
         await self._settle()
 
-    async def provider_error(self, event_id: str | None = None) -> None:
+    async def provider_error(self, event_id: str | None = None, code: str | None = None) -> None:
         """A non-fatal provider error.
 
-        Only one that names our pending ``response.create`` matters: the create
-        was rejected, so no ``response.created`` or ``response.done`` will ever
-        clear the pending flag. Any other error is somebody else's.
+        Only one that names a ``response.create`` of ours matters: it was
+        rejected, so the answer it carried is still owed. Any other error is
+        somebody else's. The id is looked up in what we sent, not only in the
+        pending create: the other response's ``response.created`` usually arrives
+        first, and that is no reason to forget what we asked.
         """
-        if self._pending_id is None or event_id != self._pending_id:
+        if event_id is None or event_id not in self._sent:
             return
-        self._log.warning("tool_response_rejected", event_id=event_id)
-        self._clear_pending()
+        call_ids = self._sent.pop(event_id)
+        self._log.warning("tool_response_rejected", event_id=event_id, code=code)
+        self._owe(call_ids)
+        if self._pending_id == event_id:
+            self._pending_id = None
+            self._stop_timer("pending_response")
+            # "Already has an active response": a real one is running, and its
+            # response.done re-settles. Any other rejection: nothing is running.
+            if code != ACTIVE_RESPONSE_CODE:
+                self._response_active = False
         await self._settle()
+
+    def _owe(self, call_ids: list[str]) -> None:
+        """Put an answer we asked for, and that did not happen, back to be asked again."""
+        self._answer_due = True
+        self._answered_calls = [*call_ids, *self._answered_calls]
 
     def _clear_pending(self) -> None:
         self._pending_id = None
@@ -946,6 +966,7 @@ class _ToolCalls:
         if self._pending_id == event_id:
             self._log.warning("tool_response_never_started", event_id=event_id)
             self._clear_pending()
+            self._owe(self._sent.pop(event_id, []))
             await self._settle()
 
     async def _speech_hold_expired(self) -> None:
@@ -1037,10 +1058,14 @@ class _ToolCalls:
             self._response_active = True
             event_id = f"tool-answer-{uuid.uuid4().hex}"
             self._pending_id = event_id
+            self._sent[event_id] = call_ids
+            while len(self._sent) > SENT_CREATES_KEPT:
+                del self._sent[next(iter(self._sent))]
             try:
                 await self._session.request_response(event_id=event_id)
             except Exception as err:
                 self._clear_pending()
+                self._sent.pop(event_id, None)
                 log_exception(
                     self._log, "tool_response_request_failed", err, tool_call_ids=call_ids
                 )
@@ -1725,7 +1750,8 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
                     await tools.provider_error(
-                        getattr(getattr(event, "error", None), "event_id", None)
+                        getattr(getattr(event, "error", None), "event_id", None),
+                        getattr(getattr(event, "error", None), "code", None),
                     )
 
                 # Handle audio output
@@ -2288,7 +2314,8 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
                     await tools.provider_error(
-                        getattr(getattr(event, "error", None), "event_id", None)
+                        getattr(getattr(event, "error", None), "event_id", None),
+                        getattr(getattr(event, "error", None), "code", None),
                     )
 
                 # Handle audio output

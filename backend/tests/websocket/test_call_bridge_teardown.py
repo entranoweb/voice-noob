@@ -1123,11 +1123,79 @@ class TestAnAnswerTheProviderRejects:
             _function_call(session, "fc-1")
             await _until(lambda: len(session.response_creates) == 1, what="the first create")
             session.connection.push("error", error=_rejection(session.create_ids[0]))
+            session.connection.push("response.created")
+            session.connection.push("response.done", response=DONE)
+            await _until(lambda: len(session.response_creates) == 2, what="the re-asked create")
+
+            _function_call(session, "fc-2")
+            await _until(lambda: "fc-2" in session.outputs, what="the second output")
+            session.connection.push("response.created")
+            session.connection.push("response.done", response=DONE)
+            await _until(lambda: len(session.response_creates) == 3, what="the third create")
+            assert session.response_creates[2] == ["fc-1", "fc-2"]
+
+    @pytest.mark.asyncio
+    async def test_an_active_response_rejection_is_answered_when_that_response_is_done(
+        self, open_call: Any
+    ) -> None:
+        """The server's own response is already running when our create arrives:
+        the create is rejected, the tool's answer is still owed, and nothing may
+        be sent over the running response."""
+        async with open_call.call():
+            session = _session()
+            _function_call(session, "fc-1")
+            await _until(lambda: len(session.response_creates) == 1, what="the first create")
+            session.connection.push("response.created")
+            session.connection.push("error", error=_rejection(session.create_ids[0]))
             await _flush()
 
             _function_call(session, "fc-2")
-            await _until(lambda: len(session.response_creates) == 2, what="the second create")
+            await _until(lambda: "fc-2" in session.outputs, what="the second output")
+            await _flush()
+            assert len(session.response_creates) == 1, "a create sent over a running response"
+
+            session.connection.push("response.done", response=DONE)
+            await _until(lambda: len(session.response_creates) == 2, what="the re-sent create")
+            await _flush()
+            assert len(session.response_creates) == 2, session.response_creates
             assert session.response_creates[1] == ["fc-1", "fc-2"]
+
+    @pytest.mark.asyncio
+    async def test_no_create_goes_over_the_running_response_when_the_error_comes_first(
+        self, open_call: Any
+    ) -> None:
+        async with open_call.call():
+            session = _session()
+            _function_call(session, "fc-1")
+            await _until(lambda: len(session.response_creates) == 1, what="the first create")
+            session.connection.push("error", error=_rejection(session.create_ids[0]))
+            await _flush()
+            _function_call(session, "fc-2")
+            await _until(lambda: "fc-2" in session.outputs, what="the second output")
+            await _flush()
+            assert len(session.response_creates) == 1, "a create sent over a running response"
+
+            session.connection.push("response.created")
+            session.connection.push("response.done", response=DONE)
+            await _until(lambda: len(session.response_creates) == 2, what="the re-sent create")
+            assert session.response_creates[1] == ["fc-1", "fc-2"]
+
+    @pytest.mark.asyncio
+    async def test_the_owed_answer_is_sent_when_the_running_response_is_done(
+        self, open_call: Any
+    ) -> None:
+        async with open_call.call():
+            session = _session()
+            _function_call(session, "fc-1")
+            await _until(lambda: len(session.response_creates) == 1, what="the first create")
+            session.connection.push("response.created")
+            session.connection.push("error", error=_rejection(session.create_ids[0]))
+            await _flush()
+            assert len(session.response_creates) == 1
+
+            session.connection.push("response.done", response=DONE)
+            await _until(lambda: len(session.response_creates) == 2, what="the re-sent create")
+            assert session.response_creates[1] == ["fc-1"]
 
     @pytest.mark.asyncio
     async def test_a_create_nobody_answers_is_given_up_after_a_while(
@@ -1149,6 +1217,11 @@ class TestAnAnswerTheProviderRejects:
             _function_call(session, "fc-1")
             await _until(lambda: len(session.response_creates) == 1, what="the first create")
             session.connection.push("error", error=_rejection(session.create_ids[0]))
+            session.connection.push("response.created")
+            session.connection.push("response.done", response=DONE)
+            await _until(lambda: len(session.response_creates) == 2, what="the re-asked create")
+            session.connection.push("response.created")
+            session.connection.push("response.done", response=DONE)
             await _flush()
 
             async def _end_call(event: Any) -> dict[str, Any]:
@@ -1178,6 +1251,28 @@ class TestAnAnswerTheProviderRejects:
 
 
 class TestPendingAnswerCoordinator:
+    @pytest.mark.asyncio
+    async def test_another_rejection_re_asks_at_once(self) -> None:
+        model = _FakeModel()
+        tools = _coordinator(model)
+        tools.start(SimpleNamespace(call_id="fc-1", name="x"))
+        await asyncio.gather(*tools._tasks)
+        assert model.creates == 1
+        await tools.provider_error(model.last_event_id, "invalid_request_error")
+        assert model.creates == 2, "the owed answer was lost"
+
+    @pytest.mark.asyncio
+    async def test_a_lost_create_re_asks_after_the_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.1)
+        model = _FakeModel()
+        tools = _coordinator(model)
+        tools.start(SimpleNamespace(call_id="fc-1", name="x"))
+        await asyncio.gather(*tools._tasks)
+        await _until(lambda: model.creates == 2, what="the re-asked create")
+        await tools.cancel()
+
     @pytest.mark.asyncio
     async def test_an_error_for_some_other_event_leaves_the_pending_answer_alone(self) -> None:
         model = _FakeModel()
