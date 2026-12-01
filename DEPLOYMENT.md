@@ -407,7 +407,7 @@ For **TeXML Applications** (if using):
 
 ## Client address behind the proxy
 
-The backend runs under `gunicorn` with `uvicorn.workers.UvicornWorker`
+The backend runs under `gunicorn` with `uvicorn_worker.UvicornWorker`
 (`backend/gunicorn.conf.py`). The worker hands gunicorn's `forwarded_allow_ips`
 to uvicorn's `ProxyHeadersMiddleware`, which replaces the client address with the
 right-most `X-Forwarded-For` entry that is not itself a trusted proxy, but only

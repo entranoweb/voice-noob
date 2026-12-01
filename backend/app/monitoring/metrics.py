@@ -66,6 +66,12 @@ CALLS_REFUSED = Counter(
     registry=REGISTRY,
 )
 
+CAMPAIGN_TERMINAL_STATUS_MISSING = Counter(
+    "synthiq_campaign_terminal_status_missing_total",
+    "Campaign calls closed by the sweeper because no terminal status ever arrived",
+    registry=REGISTRY,
+)
+
 PROVIDER_ERRORS_IGNORED = Counter(
     "synthiq_realtime_provider_errors_ignored_total",
     "Realtime provider error events that did not end the call",
@@ -273,6 +279,12 @@ def record_call_failed(agent_id: str, error_type: str) -> None:
         agent_id=agent_id,
         error_type=error_type,
     )
+
+
+def record_campaign_terminal_status_missing() -> None:
+    """Count a campaign call whose terminal callback never arrived."""
+    if settings.ENABLE_PROMETHEUS_METRICS:
+        CAMPAIGN_TERMINAL_STATUS_MISSING.inc()
 
 
 def render_metrics() -> bytes:

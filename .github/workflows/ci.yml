@@ -205,6 +205,26 @@ jobs:
       - name: Build
         run: npm run build
 
+      # frontend/public/widget/v1/widget.js is committed and served to customer
+      # sites, so it must be exactly what the source builds to. Build it twice
+      # (a build that differs from itself cannot be checked in) and fail if the
+      # committed copy differs.
+      - name: Widget bundle is up to date
+        run: |
+          npm run build:widget
+          cp -r public/widget "$RUNNER_TEMP/widget-first"
+          npm run build:widget
+          diff -r public/widget "$RUNNER_TEMP/widget-first"
+          git diff --exit-code -- public/widget/
+
+      - name: Upload built widget
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: widget-built
+          path: frontend/public/widget/
+          retention-days: 7
+
   # The caller package has its own lock and no dependency on the backend, so it
   # is checked on its own. No test here touches the network.
   caller:
