@@ -126,7 +126,6 @@ CLOSED_ROUTES = [
     ("POST", "/api/public/embed/pub_x/session"),  # public, unauthenticated
     ("POST", "/api/public/embed/pub_x/token"),  # public, mints a model token
     ("POST", "/api/public/embed/pub_x/tool-call"),  # public, runs tools
-    ("POST", "/api/public/embed/pub_x/transcript"),  # public, stores text
 ]
 OPEN_ROUTES = [
     ("GET", "/api/public/embed/pub_x/config"),  # public read of display settings
@@ -137,6 +136,10 @@ OPEN_ROUTES = [
     ("GET", "/api/v1/qa/status"),
     ("GET", "/api/v1/qa/metrics"),
     ("PUT", "/api/v1/agents/00000000-0000-0000-0000-000000000001"),
+    # End-of-call record of a call already in progress (WebRTC goes straight to the
+    # provider, so a Redis blip does not stop the call). Refusing would lose the
+    # record; the endpoint is also bound to the session's lease.
+    ("POST", "/api/public/embed/pub_x/transcript"),
     ("POST", "/api/v1/caller/runs"),  # authenticated upload, no spend
 ]
 

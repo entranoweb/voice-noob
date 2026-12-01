@@ -1061,7 +1061,7 @@ async def execute_embed_tool_call(
         await tool_registry.close()
 
 
-@router.post("/{public_id}/transcript", dependencies=[Depends(require_rate_limit_store)])
+@router.post("/{public_id}/transcript")
 @limiter.limit("20/minute")
 @limiter.limit("3/minute", key_func=_session_key)
 async def save_embed_transcript(
