@@ -478,55 +478,32 @@ def _apply_agent_updates(agent: Agent, request: UpdateAgentRequest) -> None:
 
 
 def _get_provider_config(tier: str) -> dict[str, Any]:
-    """Get provider configuration for pricing tier.
+    """Provider configuration for a pricing tier that has a voice engine.
 
     Args:
-        tier: Pricing tier (budget, balanced, premium)
+        tier: One of SUPPORTED_PRICING_TIERS
 
     Returns:
         Provider configuration
-    """
-    # Models as of Nov 2025 (OpenAI ones come from settings):
-    # - Deepgram: nova-3 (GA Feb 2025, 54% better accuracy than nova-2)
-    # - ElevenLabs: eleven_flash_v2_5 (~75ms latency, 32 languages)
-    # - OpenAI: the Realtime models named in settings (OPENAI_REALTIME_MODEL_*)
-    # - Google: gemini-2.5-flash with native audio (30 HD voices)
-    configs = {
-        "budget": {
-            "llm_provider": "cerebras",
-            "llm_model": "llama-3.3-70b",
-            "stt_provider": "deepgram",
-            "stt_model": "nova-3",
-            "tts_provider": "elevenlabs",
-            "tts_model": "eleven_flash_v2_5",
-        },
-        "balanced": {
-            "llm_provider": "google",
-            "llm_model": "gemini-2.5-flash",
-            "stt_provider": "google",
-            "stt_model": "built-in",
-            "tts_provider": "google",
-            "tts_model": "built-in",
-        },
-        "premium-mini": {
-            "llm_provider": "openai-realtime",
-            "llm_model": settings.OPENAI_REALTIME_MODEL_PREMIUM_MINI,
-            "stt_provider": "openai",
-            "stt_model": "built-in",
-            "tts_provider": "openai",
-            "tts_model": "built-in",
-        },
-        "premium": {
-            "llm_provider": "openai-realtime",
-            "llm_model": settings.OPENAI_REALTIME_MODEL_PREMIUM,
-            "stt_provider": "openai",
-            "stt_model": "built-in",
-            "tts_provider": "openai",
-            "tts_model": "built-in",
-        },
-    }
 
-    return configs.get(tier, configs["balanced"])
+    Raises:
+        ValueError: The tier has no engine (the request models refuse these first).
+    """
+    if tier not in SUPPORTED_PRICING_TIERS:
+        raise ValueError(f"Pricing tier '{tier}' has no voice engine")
+    model = (
+        settings.OPENAI_REALTIME_MODEL_PREMIUM_MINI
+        if tier == "premium-mini"
+        else settings.OPENAI_REALTIME_MODEL_PREMIUM
+    )
+    return {
+        "llm_provider": "openai-realtime",
+        "llm_model": model,
+        "stt_provider": "openai",
+        "stt_model": "built-in",
+        "tts_provider": "openai",
+        "tts_model": "built-in",
+    }
 
 
 def _agent_to_response(agent: Agent) -> AgentResponse:

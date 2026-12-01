@@ -31,14 +31,35 @@ export function getAuthHeaders(): HeadersInit {
 
 const AUTH_PAGES = ["/login", "/register"];
 
-/** A same-origin path, or null. Rejects `//host` and `https://host` return targets. */
+// Whitespace and control characters: URL parsers strip tab, CR and LF anywhere, so
+// "/\t/evil.example" is read as "//evil.example".
+const UNSAFE_CHARS = /[\u0000-\u0020\u007f-\u009f\\]/;
+// A percent-encoded space is an ordinary query value; other decoded controls are not.
+const UNSAFE_DECODED = /[\u0000-\u001f\u007f-\u009f\\]/;
+
+/**
+ * A same-origin path (path + query + hash), or null. The value is resolved the way the
+ * browser will resolve it and must stay on this origin; anything with whitespace, control
+ * characters (raw or percent-encoded) or a backslash is refused outright.
+ */
 export function safeNextPath(next: string | null | undefined): string | null {
-  if (!next || !next.startsWith("/") || next.startsWith("//") || next.startsWith("/\\")) {
+  if (!next || !next.startsWith("/") || next.startsWith("//")) return null;
+  let decoded = next;
+  try {
+    decoded = decodeURIComponent(next);
+  } catch {
     return null;
   }
-  const path = next.split(/[?#]/)[0] ?? "";
-  if (AUTH_PAGES.includes(path)) return null;
-  return next;
+  if (UNSAFE_CHARS.test(next) || UNSAFE_DECODED.test(decoded)) return null;
+  let url: URL;
+  try {
+    url = new URL(next, window.location.origin);
+  } catch {
+    return null;
+  }
+  if (url.origin !== window.location.origin) return null;
+  if (AUTH_PAGES.includes(url.pathname)) return null;
+  return `${url.pathname}${url.search}${url.hash}`;
 }
 
 /** The login URL that brings the user back to where they were. */
