@@ -60,7 +60,7 @@ from app.models.phone_number import PhoneNumber as PhoneNumberRecord
 from app.models.phone_number import PhoneNumberStatus
 from app.models.privacy_settings import PrivacySettings
 from app.models.workspace import AgentWorkspace
-from app.monitoring.metrics import record_call_refused
+from app.monitoring.metrics import record_call_refused, record_redis_refusal
 from app.services.call_admission import BUSY_DOCUMENT, webhook_at_capacity
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
@@ -1529,7 +1529,10 @@ async def _claim_outbound_answer(
 
     logger.warning("outbound_answer_without_call_row", provider=provider, call_id=provider_call_id)
     claim = await claim_answer_issued(request, provider, provider_call_id)
-    # Unreachable store: fail open, as everywhere in the replay guard (it logged).
+    # Unreachable store: follows the replay guard (it logged): no token when closed.
+    if claim is ReplayClaim.STORE_UNAVAILABLE and settings.webhook_replay_fail_closed:
+        record_redis_refusal("webhook_replay")
+        return False, None
     return claim is not ReplayClaim.DUPLICATE, None
 
 
