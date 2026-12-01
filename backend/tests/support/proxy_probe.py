@@ -23,3 +23,10 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # ty
 @limiter.limit("3/minute")
 async def probe(request: Request) -> dict[str, str | None]:
     return {"limiter_key": get_remote_address(request), "audit_ip": client_ip(request)}
+
+
+@app.get("/ready")
+async def ready() -> dict[str, str]:
+    # Unlimited and distinctive: the test's start-up check must be answered by
+    # this app, not by whatever else holds the port.
+    return {"id": "proxy-probe"}

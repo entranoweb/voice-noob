@@ -259,6 +259,11 @@ class CampaignContact(Base):
         nullable=True,
         comment="Most recent call record",
     )
+    provider_call_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Carrier call id of the latest attempt; null until the carrier accepts it",
+    )
     last_call_duration_seconds: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, comment="Duration of last call"
     )

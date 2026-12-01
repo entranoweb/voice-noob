@@ -17,7 +17,7 @@ voice-noob/
 │   │       └── tools/         # Voice agent tools (CRM, SMS, calendars)
 │   ├── migrations/versions/   # Alembic database migrations
 │   └── tests/                 # Backend tests (unit, integration, api)
-├── frontend/                   # Next.js 15 React frontend
+├── frontend/                   # Next.js 16 React frontend
 │   ├── src/
 │   │   ├── app/dashboard/     # Dashboard pages (agents, crm, calls, settings, workspaces)
 │   │   ├── app/embed/         # Embeddable voice widget
@@ -148,5 +148,5 @@ dependencies whose clients are never constructed. Pipecat was removed in
 `dd186f0` as an unused dependency — see `docs/COMPETITIVE_LANDSCAPE.md` before
 reintroducing it
 **Backend**: FastAPI, PostgreSQL 17, Redis 7, SQLAlchemy 2.0, Python 3.12+, uv
-**Frontend**: Next.js 15, React 19, TypeScript 5.7, Tailwind, shadcn/ui
+**Frontend**: Next.js 16, React 19, TypeScript 5.7, Tailwind, shadcn/ui
 **Telephony**: Telnyx (primary), Twilio (optional)
