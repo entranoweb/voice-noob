@@ -32,6 +32,7 @@ import structlog
 
 import app.db.redis as redis_module
 from app.core.config import settings
+from app.monitoring.metrics import record_redis_refusal
 
 logger = structlog.get_logger()
 
@@ -125,6 +126,7 @@ async def acquire_session_slot(
             error=type(exc).__name__,
             detail="Redis could not count this socket, so it is refused: failing closed.",
         )
+        record_redis_refusal("embed_session")
         return SessionSlot(False, store_unavailable=True)
     return SessionSlot(True, keys=keys, slot_id=slot_id, lease_key=lease_key)
 

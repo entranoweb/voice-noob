@@ -31,6 +31,7 @@ from app.core.webhook_replay import (
     twilio_replay_key,
     twilio_ttl_seconds,
 )
+from app.monitoring.metrics import record_redis_refusal
 
 logger = structlog.get_logger()
 
@@ -185,10 +186,11 @@ async def _guard_replay(request: Request, key: str, ttl_seconds: int) -> None:
 
     A duplicate is not refused here: the endpoint answers it with HTTP 200 and a
     no-op (see ``app.core.webhook_replay``). Only an unreachable store with
-    ``WEBHOOK_REPLAY_FAIL_CLOSED`` set refuses, with 503.
+    fail-closed setting (the default outside DEBUG) refuses, with 503.
     """
     claim = await claim_webhook(key, ttl_seconds=ttl_seconds)
-    if claim is ReplayClaim.STORE_UNAVAILABLE and settings.WEBHOOK_REPLAY_FAIL_CLOSED:
+    if claim is ReplayClaim.STORE_UNAVAILABLE and settings.webhook_replay_fail_closed:
+        record_redis_refusal("webhook_replay")
         raise HTTPException(status_code=503, detail="Webhook replay protection unavailable")
     record_claim(request, key, claim, ttl_seconds)
 

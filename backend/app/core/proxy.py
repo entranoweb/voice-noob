@@ -30,6 +30,10 @@ from __future__ import annotations
 
 import ipaddress
 
+import structlog
+
+logger = structlog.get_logger()
+
 DEFAULT_TRUSTED_PROXY_IPS = "127.0.0.1,::1"
 SETTING_NAME = "TRUSTED_PROXY_IPS"
 
@@ -37,6 +41,28 @@ SETTING_NAME = "TRUSTED_PROXY_IPS"
 # of the longest IPv6 text form (an IPv4-mapped address with a dotted tail).
 ADDRESS_COLUMN_WIDTH = 45
 INVALID_ADDRESS = "invalid"
+
+
+def warn_if_proxy_unset(raw: str | None, *, debug: bool) -> bool:
+    """Log a warning when production runs on the loopback-only default. Returns it.
+
+    Behind a reverse proxy every visitor then looks like the proxy: client-IP
+    limits (login, embed mint and session caps, webhook-adjacent limits) share
+    one bucket for all visitors. Not fatal, because a proxy on the same host
+    really is on loopback.
+    """
+    if debug or (raw is not None and raw.strip()):
+        return False
+    logger.warning(
+        "trusted_proxy_ips_unset",
+        setting=SETTING_NAME,
+        detail=(
+            f"{SETTING_NAME} is unset, so only loopback is trusted. Behind a reverse "
+            "proxy on another address every visitor shares the proxy's rate-limit "
+            "bucket. Set it to the proxy's address or network (see DEPLOYMENT.md)."
+        ),
+    )
+    return True
 
 
 def stored_client_address(host: str) -> str:

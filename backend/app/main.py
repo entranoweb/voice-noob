@@ -1,5 +1,6 @@
 """Main FastAPI application entry point."""
 
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -37,6 +38,8 @@ from app.core.first_admin import ensure_first_admin
 from app.core.limiter import limiter
 from app.core.log_redaction import install_stdlib_redaction
 from app.core.logging_setup import configure_logging
+from app.core.proxy import SETTING_NAME as PROXY_SETTING_NAME
+from app.core.proxy import warn_if_proxy_unset
 from app.core.sentry import init_sentry
 from app.core.url_redaction import install_access_log_redaction
 from app.db.redis import close_redis, get_redis, require_min_redis_version
@@ -77,6 +80,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:  # noqa: PLR0912
     # created and dropped.
     configure_tracing()
     call_admission.log_startup()
+    warn_if_proxy_unset(os.getenv(PROXY_SETTING_NAME), debug=settings.DEBUG)
 
     try:
         # Initialize Redis (fatal if fails)

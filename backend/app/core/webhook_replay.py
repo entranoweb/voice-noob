@@ -39,11 +39,13 @@ and retention therefore leave it, deliberately. For Twilio, whose signatures car
 no timestamp, it must outlive the call row (which erasure and retention delete),
 so its TTL is the longest retention period plus a day.
 
-Redis down: **fail open by default** (``WEBHOOK_REPLAY_FAIL_CLOSED`` flips it).
-The signature is still verified and the Telnyx timestamp window still applies;
-only the "seen before" memory is lost. Fail closed would refuse every call the
-moment Redis blinks, which is a worse outage than a briefly weaker replay
-defence. Logged at error level on every webhook so it cannot go unnoticed.
+Redis down: **fail closed outside DEBUG, open in DEBUG** (``WEBHOOK_REPLAY_FAIL_CLOSED``
+overrides either way; see ``Settings.webhook_replay_fail_closed``). Open leaves
+the signature check and the Telnyx timestamp window and loses only the "seen
+before" memory, which for Twilio (no timestamp) is the only replay bound there is.
+Closed costs no call that would otherwise have connected: the media socket
+refuses a stream token it cannot claim in Redis (``stream_token_use``). Logged
+at error level, and counted as a refusal, on every webhook.
 
 If a handler fails after the claim (a database error, say) the claim is released
 so the carrier's retry of the same event is not mistaken for a replay.
@@ -64,6 +66,7 @@ from fastapi import Request  # noqa: TC002 (FastAPI injects by annotation)
 
 import app.db.redis as redis_module
 from app.core.config import settings
+from app.monitoring.metrics import record_redis_refusal
 
 logger = structlog.get_logger()
 
@@ -154,13 +157,13 @@ async def claim_webhook(key: str, *, ttl_seconds: int) -> ReplayClaim:
         logger.error(  # noqa: TRY400
             "webhook_replay_store_unavailable",
             error=type(exc).__name__,
-            fail_closed=settings.WEBHOOK_REPLAY_FAIL_CLOSED,
+            fail_closed=settings.webhook_replay_fail_closed,
             detail=(
                 "Redis could not record this signed webhook, so replays cannot "
                 "be detected right now. "
                 + (
-                    "Refusing it (WEBHOOK_REPLAY_FAIL_CLOSED)."
-                    if settings.WEBHOOK_REPLAY_FAIL_CLOSED
+                    "Refusing it (fail closed)."
+                    if settings.webhook_replay_fail_closed
                     else "Accepting it: the signature is still verified."
                 )
             ),
@@ -257,6 +260,10 @@ async def answer_already_issued(provider: str, provider_call_id: str) -> bool:
         )
     except Exception as exc:
         logger.error("webhook_answer_key_unreadable", error=type(exc).__name__)  # noqa: TRY400
+        # Closed: assume it was issued, so no token goes out on a guess.
+        if settings.webhook_replay_fail_closed:
+            record_redis_refusal("webhook_replay")
+            return True
         return False
 
 

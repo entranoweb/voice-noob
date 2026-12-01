@@ -66,6 +66,13 @@ CALLS_REFUSED = Counter(
     registry=REGISTRY,
 )
 
+REDIS_FAIL_CLOSED_REFUSALS = Counter(
+    "synthiq_redis_fail_closed_refusals_total",
+    "Requests refused because Redis could not back a security control",
+    ["guard"],
+    registry=REGISTRY,
+)
+
 CAMPAIGN_TERMINAL_STATUS_MISSING = Counter(
     "synthiq_campaign_terminal_status_missing_total",
     "Campaign calls closed by the sweeper because no terminal status ever arrived",
@@ -287,6 +294,16 @@ def record_call_failed(agent_id: str, error_type: str) -> None:
     )
 
 
+def record_redis_refusal(guard: str) -> None:
+    """Count a request refused because Redis could not back ``guard``.
+
+    ``guard`` is a fixed name (``webhook_replay``, ``embed_key``,
+    ``embed_session``, ``rate_limit``, ``stream_token``), never user input.
+    """
+    if settings.ENABLE_PROMETHEUS_METRICS:
+        REDIS_FAIL_CLOSED_REFUSALS.labels(guard=guard).inc()
+
+
 def record_campaign_terminal_status_missing() -> None:
     """Count a campaign call whose terminal callback never arrived."""
     if settings.ENABLE_PROMETHEUS_METRICS:
@@ -363,4 +380,5 @@ __all__ = [
     "record_call_completed",
     "record_call_failed",
     "record_call_initiated",
+    "record_redis_refusal",
 ]

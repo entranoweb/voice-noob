@@ -28,6 +28,7 @@ import structlog
 
 import app.db.redis as redis_module
 from app.core.stream_token import DEFAULT_TTL_SECONDS
+from app.monitoring.metrics import record_redis_refusal
 
 logger = structlog.get_logger()
 
@@ -80,6 +81,7 @@ async def claim_stream_token(token: str, *, ttl_seconds: int = DEFAULT_TTL_SECON
                 "of its token does not connect."
             ),
         )
+        record_redis_refusal("stream_token")
         return TokenClaim.STORE_UNAVAILABLE
     return TokenClaim.CLAIMED if claimed else TokenClaim.REPLAYED
 
