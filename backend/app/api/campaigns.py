@@ -809,6 +809,25 @@ async def remove_contact_from_campaign(
 # =============================================================================
 
 
+async def require_telephony(campaign: Campaign, db: AsyncSession) -> None:
+    """Refuse (400) when the campaign's workspace has nothing to dial with.
+
+    The worker dials with the campaign's own workspace credentials and has no
+    one to tell if there are none: refuse here, where the operator is looking.
+    """
+    keys = await get_user_api_keys(campaign.user_id, db, workspace_id=campaign.workspace_id)
+    has_telnyx = bool(keys and keys.telnyx_api_key)
+    has_twilio = bool(keys and keys.twilio_account_sid and keys.twilio_auth_token)
+    if not (has_telnyx or has_twilio):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This workspace has no telephony credentials. Add Telnyx or Twilio "
+                "credentials in Settings, then start the campaign."
+            ),
+        )
+
+
 @router.post("/{campaign_id}/start", response_model=CampaignResponse)
 async def start_campaign(
     campaign_id: str,
@@ -827,19 +846,7 @@ async def start_campaign(
     if campaign.total_contacts == 0:
         raise HTTPException(status_code=400, detail="Cannot start campaign with no contacts")
 
-    # The worker dials with the campaign's own workspace credentials and has no
-    # one to tell if there are none: refuse here, where the operator is looking.
-    keys = await get_user_api_keys(campaign.user_id, db, workspace_id=campaign.workspace_id)
-    has_telnyx = bool(keys and keys.telnyx_api_key)
-    has_twilio = bool(keys and keys.twilio_account_sid and keys.twilio_auth_token)
-    if not (has_telnyx or has_twilio):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "This workspace has no telephony credentials. Add Telnyx or Twilio "
-                "credentials in Settings, then start the campaign."
-            ),
-        )
+    await require_telephony(campaign, db)
 
     campaign.status = CampaignStatus.RUNNING.value
     if not campaign.started_at:
@@ -908,6 +915,8 @@ async def restart_campaign(
             status_code=400,
             detail=f"Can only restart completed or canceled campaigns (current: {campaign.status})",
         )
+
+    await require_telephony(campaign, db)
 
     # Reset contacts that weren't successfully completed back to pending
     # This includes: failed, no_answer, busy, skipped, and calling (stuck) statuses
