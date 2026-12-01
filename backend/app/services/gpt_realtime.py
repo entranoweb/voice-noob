@@ -647,6 +647,11 @@ class GPTRealtimeSession:
                     # mu-law at 8 kHz, matching the PCMU the carrier streams.
                     "format": {"type": "audio/pcmu"},
                     **({"transcription": transcription} if transcription else {}),
+                    # create_response is left at its default (true): the server
+                    # starts a response when the caller stops talking. _ToolCalls
+                    # (telephony_ws.py) depends on that: it drops a pending tool
+                    # answer when the caller speaks, because that response will
+                    # see the outputs. Changing this needs _ToolCalls revisited.
                     "turn_detection": {
                         "type": "server_vad",
                         "threshold": 0.5,
@@ -819,10 +824,17 @@ class GPTRealtimeSession:
         await self.request_response()
         return result
 
-    async def request_response(self) -> None:
-        """Ask the model to speak, once the outputs it is waiting for are in."""
+    async def request_response(self, event_id: str | None = None) -> None:
+        """Ask the model to speak, once the outputs it is waiting for are in.
+
+        ``event_id`` is echoed by the provider on an ``error`` event this
+        request causes, so the caller can tell its own rejection from another's.
+        """
         if self.connection:
-            await self.connection.response.create()
+            if event_id:
+                await self.connection.response.create(event_id=event_id)
+            else:
+                await self.connection.response.create()
 
     async def execute_function_call(self, event: Any) -> dict[str, Any]:
         """Run a function call and send its ``function_call_output`` item.

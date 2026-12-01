@@ -846,6 +846,14 @@ async def _run_tool_call(
     return False
 
 
+# A create we sent that the provider neither starts (response.created) nor
+# rejects (an error event naming it) within this long is treated as lost.
+PENDING_RESPONSE_TIMEOUT_S = 5.0
+# How long an end_call answer waits for a caller who started speaking and never
+# stopped (a lost speech_stopped, a line that is just noisy) before it goes out.
+SPEECH_HOLD_MAX_S = 5.0
+
+
 class _ToolCalls:
     """Runs a call's tools beside the event loop and sequences the model's answer.
 
@@ -886,16 +894,64 @@ class _ToolCalls:
         # provider's ``response.created``: a second tool finishing inside that
         # window must not send a second create.
         self._response_active = False
+        # The event_id of our response.create until the provider starts a
+        # response (or rejects it), so an error event can be matched to it.
+        self._pending_id: str | None = None
+        self._timers: dict[str, asyncio.Task[None]] = {}
         self._answer_due = False
         self._answered_calls: list[str] = []
         self._user_speaking = False
         self._end_requested = False
 
+    def _start_timer(self, key: str, coro: Awaitable[None]) -> None:
+        self._stop_timer(key)
+        self._timers[key] = asyncio.create_task(coro, name=key)  # type: ignore[arg-type]
+
+    def _stop_timer(self, key: str) -> None:
+        timer = self._timers.pop(key, None)
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+
     def response_created(self) -> None:
         self._response_active = True
+        self._pending_id = None
+        self._stop_timer("pending_response")
 
     async def response_done(self) -> None:
         self._response_active = False
+        self._pending_id = None
+        self._stop_timer("pending_response")
+        await self._settle()
+
+    async def provider_error(self, event_id: str | None = None) -> None:
+        """A non-fatal provider error.
+
+        Only one that names our pending ``response.create`` matters: the create
+        was rejected, so no ``response.created`` or ``response.done`` will ever
+        clear the pending flag. Any other error is somebody else's.
+        """
+        if self._pending_id is None or event_id != self._pending_id:
+            return
+        self._log.warning("tool_response_rejected", event_id=event_id)
+        self._clear_pending()
+        await self._settle()
+
+    def _clear_pending(self) -> None:
+        self._pending_id = None
+        self._response_active = False
+        self._stop_timer("pending_response")
+
+    async def _pending_expired(self, event_id: str) -> None:
+        await asyncio.sleep(PENDING_RESPONSE_TIMEOUT_S)
+        if self._pending_id == event_id:
+            self._log.warning("tool_response_never_started", event_id=event_id)
+            self._clear_pending()
+            await self._settle()
+
+    async def _speech_hold_expired(self) -> None:
+        await asyncio.sleep(SPEECH_HOLD_MAX_S)
+        self._log.warning("caller_speech_hold_expired")
+        self._user_speaking = False
         await self._settle()
 
     async def speech_started(self) -> None:
@@ -915,6 +971,7 @@ class _ToolCalls:
 
     async def speech_stopped(self) -> None:
         self._user_speaking = False
+        self._stop_timer("speech_hold")
         await self._settle()
 
     def _drop_answer(self, why: str) -> None:
@@ -970,18 +1027,26 @@ class _ToolCalls:
         if self._user_speaking:
             if self._answer_due and not self._end_requested:
                 self._drop_answer("caller_speaking")
-            return  # end_call waits for the caller to stop
+            if self._end_requested and "speech_hold" not in self._timers:
+                # end_call waits for the caller to stop, but not for ever.
+                self._start_timer("speech_hold", self._speech_hold_expired())
+            return
         if self._answer_due:
             self._answer_due = False
             call_ids, self._answered_calls = self._answered_calls, []
             self._response_active = True
+            event_id = f"tool-answer-{uuid.uuid4().hex}"
+            self._pending_id = event_id
             try:
-                await self._session.request_response()
+                await self._session.request_response(event_id=event_id)
             except Exception as err:
-                self._response_active = False
+                self._clear_pending()
                 log_exception(
                     self._log, "tool_response_request_failed", err, tool_call_ids=call_ids
                 )
+            else:
+                if self._pending_id == event_id:
+                    self._start_timer("pending_response", self._pending_expired(event_id))
         if self._end_requested:
             self._end_requested = False
             self._log.info("ending_call_after_response_complete")
@@ -990,7 +1055,8 @@ class _ToolCalls:
 
     async def cancel(self) -> None:
         """Cancel what is still running and wait for it: nothing outlives the call."""
-        tasks = list(self._tasks)
+        tasks = [*self._tasks, *self._timers.values()]
+        self._timers.clear()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1658,6 +1724,9 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                     ):
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
+                    await tools.provider_error(
+                        getattr(getattr(event, "error", None), "event_id", None)
+                    )
 
                 # Handle audio output
                 elif event_type == "response.output_audio.delta":
@@ -2218,6 +2287,9 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                     ):
                         state.end(TerminationReason.PIPELINE_ERROR)
                         break
+                    await tools.provider_error(
+                        getattr(getattr(event, "error", None), "event_id", None)
+                    )
 
                 # Handle audio output
                 elif event_type == "response.output_audio.delta":

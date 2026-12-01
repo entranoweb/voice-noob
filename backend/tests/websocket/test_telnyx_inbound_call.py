@@ -147,7 +147,7 @@ class _FakeRealtimeSession:
         self.tools_called.append(str(getattr(event, "name", "")))
         return {"result": "booked"}
 
-    async def request_response(self) -> None:
+    async def request_response(self, event_id: str | None = None) -> None:
         return None
 
     def add_user_transcript(self, text: str) -> None:

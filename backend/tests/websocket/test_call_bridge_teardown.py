@@ -116,6 +116,7 @@ class _LiveSession:
         self.tool_cancelled = False
         self.outputs: list[str] = []
         self.response_creates: list[list[str]] = []
+        self.create_ids: list[str | None] = []
         type(self).instances.append(self)
 
     def set_call_context(self, call_context: Any) -> None:
@@ -164,8 +165,9 @@ class _LiveSession:
         self.outputs.append(getattr(event, "call_id", ""))
         return {"success": True}
 
-    async def request_response(self) -> None:
+    async def request_response(self, event_id: str | None = None) -> None:
         """One ``response.create``; records which outputs it was sent after."""
+        self.create_ids.append(event_id)
         self.response_creates.append(list(self.outputs))
 
     async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
@@ -1025,11 +1027,13 @@ class _FakeModel:
 
     def __init__(self, *, slow: bool = False, fail: bool = False) -> None:
         self.creates = 0
+        self.last_event_id: str | None = None
         self.slow = slow
         self.fail = fail
 
-    async def request_response(self) -> None:
+    async def request_response(self, event_id: str | None = None) -> None:
         self.creates += 1
+        self.last_event_id = event_id
         if self.slow:
             await asyncio.sleep(0.05)
         if self.fail:
@@ -1099,6 +1103,98 @@ class TestToolCallsCoordinator:
         with structlog.testing.capture_logs() as logs:
             await tools.response_done()
         assert any(e["event"] == "tool_settle_failed" for e in logs)
+
+
+def _rejection(event_id: str | None, code: str = "conversation_already_has_active_response") -> Any:
+    return SimpleNamespace(
+        code=code, type="invalid_request_error", message="rejected", param=None, event_id=event_id
+    )
+
+
+@pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
+class TestAnAnswerTheProviderRejects:
+    """A create that is sent but rejected by an async error event never gets a
+    response.created or response.done; the pending flag must not stay set."""
+
+    @pytest.mark.asyncio
+    async def test_the_next_tool_answer_is_still_sent(self, open_call: Any) -> None:
+        async with open_call.call():
+            session = _session()
+            _function_call(session, "fc-1")
+            await _until(lambda: len(session.response_creates) == 1, what="the first create")
+            session.connection.push("error", error=_rejection(session.create_ids[0]))
+            await _flush()
+
+            _function_call(session, "fc-2")
+            await _until(lambda: len(session.response_creates) == 2, what="the second create")
+            assert session.response_creates[1] == ["fc-1", "fc-2"]
+
+    @pytest.mark.asyncio
+    async def test_a_create_nobody_answers_is_given_up_after_a_while(
+        self, open_call: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(telephony_ws, "PENDING_RESPONSE_TIMEOUT_S", 0.3)
+        async with open_call.call():
+            session = _session()
+            _function_call(session, "fc-1")
+            await _until(lambda: len(session.response_creates) == 1, what="the first create")
+
+            _function_call(session, "fc-2")
+            await _until(lambda: len(session.response_creates) == 2, what="the second create")
+
+    @pytest.mark.asyncio
+    async def test_end_call_still_ends_the_call(self, open_call: Any) -> None:
+        async with open_call.call():
+            session = _session()
+            _function_call(session, "fc-1")
+            await _until(lambda: len(session.response_creates) == 1, what="the first create")
+            session.connection.push("error", error=_rejection(session.create_ids[0]))
+            await _flush()
+
+            async def _end_call(event: Any) -> dict[str, Any]:
+                session.outputs.append(event.call_id)
+                return {"success": True, "action": "end_call", "reason": "done"}
+
+            session.execute_function_call = _end_call  # type: ignore[method-assign]
+            _function_call(session, "fc-end", "end_call")
+            await _closed_within(session, HANG_UP_BUDGET_S)
+
+    @pytest.mark.asyncio
+    async def test_end_call_waits_for_a_caller_who_never_stops_only_so_long(
+        self, open_call: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(telephony_ws, "SPEECH_HOLD_MAX_S", 0.3)
+        async with open_call.call():
+            session = _session()
+            session.connection.push("input_audio_buffer.speech_started")
+
+            async def _end_call(event: Any) -> dict[str, Any]:
+                session.outputs.append(event.call_id)
+                return {"success": True, "action": "end_call", "reason": "done"}
+
+            session.execute_function_call = _end_call  # type: ignore[method-assign]
+            _function_call(session, "fc-end", "end_call")
+            await _closed_within(session, HANG_UP_BUDGET_S)
+
+
+class TestPendingAnswerCoordinator:
+    @pytest.mark.asyncio
+    async def test_an_error_for_some_other_event_leaves_the_pending_answer_alone(self) -> None:
+        model = _FakeModel()
+        tools = _coordinator(model)
+        tools.start(SimpleNamespace(call_id="fc-1", name="x"))
+        await asyncio.gather(*tools._tasks)
+        assert model.creates == 1
+        await tools.provider_error("someone-elses")
+        await tools.provider_error(None)
+        tools._answer_due = True
+        await tools._settle()
+        assert model.creates == 1, "an unrelated error cleared the pending flag"
+
+        await tools.provider_error(model.last_event_id)
+        tools._answer_due = True
+        await tools._settle()
+        assert model.creates == 2
 
 
 @pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
