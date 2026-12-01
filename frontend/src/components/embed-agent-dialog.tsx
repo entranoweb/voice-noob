@@ -466,8 +466,20 @@ ${positionOverride ? `  position="${positionOverride}"\n` : ""}${themeOverride ?
                   <div className="flex flex-wrap gap-1.5">
                     {embedSettings.allowed_domains.length > 0 ? (
                       embedSettings.allowed_domains.map((domain) => (
-                        <Badge key={domain} variant="secondary" className="gap-1 text-xs">
+                        <Badge
+                          key={domain}
+                          variant={parseAllowedDomain(domain).ok ? "secondary" : "destructive"}
+                          className="gap-1 text-xs"
+                          title={
+                            parseAllowedDomain(domain).ok
+                              ? undefined
+                              : "Not a valid domain and never matches a site. Remove it."
+                          }
+                        >
                           {domain}
+                          {!parseAllowedDomain(domain).ok && (
+                            <span className="sr-only"> (invalid, remove it)</span>
+                          )}
                           <button
                             type="button"
                             aria-label={`Remove ${domain}`}
