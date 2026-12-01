@@ -5,7 +5,7 @@ TeXML application for outbound dialling; the global TELNYX_ACCOUNT_SID and
 TELNYX_TEXML_APPLICATION_ID remain the fallback. Identifiers, not secrets.
 
 Revision ID: c7a3e9d15b24
-Revises: f1b8d2c47a93
+Revises: a9c4e7b21d35
 Create Date: 2026-12-01 20:00:00.000000
 
 """
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'c7a3e9d15b24'
-down_revision: Union[str, Sequence[str], None] = 'f1b8d2c47a93'
+down_revision: Union[str, Sequence[str], None] = 'a9c4e7b21d35'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

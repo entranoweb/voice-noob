@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describePurchaseOutcome, type PhoneNumber } from "../telephony";
+import { describePurchaseOutcome, describeReconnectOutcome, type PhoneNumber } from "../telephony";
 
 const base: PhoneNumber = {
   id: "n1",
@@ -30,5 +30,28 @@ describe("describePurchaseOutcome", () => {
     expect(out.message).toMatch(/webhook was not set/);
     expect(out.message).toMatch(/Do not buy it again/);
     expect(out.message).toMatch(/carrier refused/);
+  });
+});
+
+describe("describeReconnectOutcome", () => {
+  it("reports success only when the backend says the webhook is configured", () => {
+    const out = describeReconnectOutcome({ ...base, webhook_configured: true });
+    expect(out.kind).toBe("success");
+    expect(out.message).toMatch(/connected/);
+  });
+
+  it("warns, and does not claim success, when the carrier still refused", () => {
+    const out = describeReconnectOutcome({
+      ...base,
+      webhook_configured: false,
+      webhook_warning: "carrier refused",
+    });
+    expect(out.kind).toBe("warning");
+    expect(out.message).not.toMatch(/Webhook connected/);
+    expect(out.message).toMatch(/carrier refused/);
+  });
+
+  it("does not treat a missing field as a confirmation", () => {
+    expect(describeReconnectOutcome(base).kind).toBe("warning");
   });
 });
