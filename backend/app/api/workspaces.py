@@ -57,6 +57,7 @@ class WorkspaceResponse(BaseModel):
     settings: dict[str, Any]
     is_default: bool
     audio_retention_days: int = 30
+    max_concurrent_outbound_calls: int | None = None
     agent_count: int = 0
     contact_count: int = 0
 
@@ -104,6 +105,9 @@ class WorkspaceUpdate(BaseModel):
     audio_retention_days: int | None = Field(
         default=None, ge=MIN_AUDIO_RETENTION_DAYS, le=MAX_AUDIO_RETENTION_DAYS
     )
+    # Most outbound calls this workspace may have live at once; 0 lifts the cap.
+    # Omit to leave it unchanged (send the default again to restore it by value).
+    max_concurrent_outbound_calls: int | None = Field(default=None, ge=0, le=1000)
 
     @field_validator("name")
     @classmethod
@@ -206,6 +210,7 @@ async def list_workspaces(
                 "settings": ws.settings,
                 "is_default": ws.is_default,
                 "audio_retention_days": ws.audio_retention_days,
+                "max_concurrent_outbound_calls": ws.max_concurrent_outbound_calls,
                 "agent_count": len(ws.agent_workspaces),
                 "contact_count": contact_counts.get(ws.id, 0),
             }
@@ -255,6 +260,7 @@ async def get_workspace(
         "settings": workspace.settings,
         "is_default": workspace.is_default,
         "audio_retention_days": workspace.audio_retention_days,
+        "max_concurrent_outbound_calls": workspace.max_concurrent_outbound_calls,
         "agent_count": len(workspace.agent_workspaces),
         "contact_count": 0,
     }
@@ -295,6 +301,7 @@ async def create_workspace(
             "settings": workspace.settings,
             "is_default": workspace.is_default,
             "audio_retention_days": workspace.audio_retention_days,
+            "max_concurrent_outbound_calls": workspace.max_concurrent_outbound_calls,
             "agent_count": 0,
             "contact_count": 0,
         }
@@ -389,6 +396,7 @@ async def update_workspace(
             "settings": workspace.settings,
             "is_default": workspace.is_default,
             "audio_retention_days": workspace.audio_retention_days,
+            "max_concurrent_outbound_calls": workspace.max_concurrent_outbound_calls,
             "agent_count": len(workspace.agent_workspaces),
             "contact_count": 0,
         }

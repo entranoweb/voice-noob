@@ -69,6 +69,14 @@ class Workspace(Base, TimestampMixin):
         comment="Days call audio is kept before the retention job deletes it",
     )
 
+    # Most outbound calls this workspace may have live at once. NULL uses
+    # settings.MAX_OUTBOUND_CALLS_PER_WORKSPACE; 0 means no cap for this workspace.
+    max_concurrent_outbound_calls: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="Per-workspace cap on live outbound calls; NULL uses the default",
+    )
+
     # Default workspace flag (one per user)
     is_default: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, comment="User's default workspace"

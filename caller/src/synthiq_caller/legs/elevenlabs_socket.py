@@ -35,6 +35,7 @@ from typing import Any
 import httpx
 import websockets
 
+from synthiq_caller.eleven_http import eleven_request
 from synthiq_caller.leg import AgentAudio, AgentText, Closed, Heard, Interrupted, LegEvent
 from synthiq_caller.mulaw import lin2ulaw, ulaw2lin
 from synthiq_caller.recording import CallRecorder
@@ -86,12 +87,16 @@ class ElevenLabsSocketLeg:
 
     async def connect(self) -> None:
         async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.get(
-                f"{self._api}/convai/conversation/get-signed-url",
-                params={"agent_id": self._agent_id},
-                headers={"xi-api-key": self._key},
+            # 429 and 5xx back off; a give-up is an httpx error, so the director records the
+            # call as one the rig could not place, never as a call that was graded.
+            response = await eleven_request(
+                lambda: client.get(
+                    f"{self._api}/convai/conversation/get-signed-url",
+                    params={"agent_id": self._agent_id},
+                    headers={"xi-api-key": self._key},
+                ),
+                what="get the signed address to open the conversation",
             )
-            response.raise_for_status()
             url = response.json()["signed_url"]
         self._ws = await websockets.connect(url, max_size=None)
         await self._ws.send(json.dumps({"type": "conversation_initiation_client_data"}))
