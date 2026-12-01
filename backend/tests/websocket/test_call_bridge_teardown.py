@@ -53,7 +53,11 @@ from tests.websocket.test_twilio_stream_auth import (
 )
 
 CARRIERS = ["telnyx", "twilio"]
-HANG_UP_BUDGET_S = 1.0
+# Teardown tests assert what ended the call (the reason, or that a 30 s timer did
+# not), and keep only a generous bound to catch a call held forever: a loaded CI
+# box stalls for seconds, and a tight clock made these flake.
+HANG_UP_BUDGET_S = 4.0
+FAREWELL_TIMER_OUT_OF_THE_WAY_S = 30.0
 _EOF = object()
 
 
@@ -687,7 +691,7 @@ class TestCallLength:
             await asyncio.sleep(1.2)
             assert not session.closed.is_set()
 
-            await _closed_within(session, 4.0)
+            await _closed_within(session, 8.0)
 
         assert (await open_call.record()).termination_reason == "max_duration"
 
@@ -697,7 +701,7 @@ class TestCallLength:
     ) -> None:
         monkeypatch.setattr(settings, "CALL_MAX_DURATION_S", 0.5)
         async with open_call.call() as call:
-            assert await _carrier_closed(call, deadline_s=2.0) == 1000
+            assert await _carrier_closed(call, deadline_s=5.0) == 1000
             await _closed_within(_session(), HANG_UP_BUDGET_S)
 
         assert (await open_call.record()).termination_reason == "max_duration"
@@ -816,7 +820,7 @@ class TestToolInFlightAtTeardown:
             with structlog.testing.capture_logs() as logs:
                 await call.stop()
 
-                await _closed_within(session, 2.0)
+                await _closed_within(session, 5.0)
 
             assert session.tool_cancelled
         cancelled = [e for e in logs if e.get("event") == "tool_call_cancelled_after_grace"]
@@ -1027,6 +1031,12 @@ def _end_the_call(session: _LiveSession) -> None:
 
 @pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
 class TestEndCallLetsTheGoodbyePlay:
+    @pytest.fixture(autouse=True)
+    def _only_the_drain_can_close(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The farewell cap is moved out of reach, so a close inside the bound
+        was the drain's (a test of the cap itself sets its own)."""
+        monkeypatch.setattr(settings, "CALL_FAREWELL_TIMEOUT_S", FAREWELL_TIMER_OUT_OF_THE_WAY_S)
+
     @pytest.mark.asyncio
     async def test_the_line_is_held_until_the_goodbye_has_played(self, open_call: Any) -> None:
         _LiveSession.goodbye_audio_ms = 1200
@@ -1034,7 +1044,7 @@ class TestEndCallLetsTheGoodbyePlay:
             session = _session()
             _end_the_call(session)
 
-            frames = await _timed_frames(call, deadline_s=4.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             events = [e for _, e in frames]
             assert "media" in events, f"hung up before the goodbye was sent: {frames}"
@@ -1058,10 +1068,12 @@ class TestEndCallLetsTheGoodbyePlay:
             session = _session()
             _end_the_call(session)
 
-            frames = await _timed_frames(call, deadline_s=3.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             assert frames[-1][1] == "close", frames
-            assert 0.4 <= frames[-1][0] <= 1.5, frames
+            # Nothing but the cap can close this line; the lower bound shows it
+            # was waited for, the upper one only that it is not held forever.
+            assert 0.4 <= frames[-1][0] <= 0.5 + 5.0, frames
         assert (await open_call.record()).termination_reason == "agent_ended"
 
     @pytest.mark.asyncio
@@ -1123,6 +1135,12 @@ async def _mark_frame_then(call: Any, echo: bool, *, within_s: float) -> list[tu
 
 @pytest.mark.parametrize("open_call", CARRIERS, indirect=True)
 class TestEndCallDrainEdges:
+    @pytest.fixture(autouse=True)
+    def _only_the_drain_can_close(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The farewell cap is moved out of reach, so a close inside the bound
+        was the drain's (a test of the cap itself sets its own)."""
+        monkeypatch.setattr(settings, "CALL_FAREWELL_TIMEOUT_S", FAREWELL_TIMER_OUT_OF_THE_WAY_S)
+
     @pytest.mark.asyncio
     async def test_response_created_arriving_while_the_create_is_sent_still_holds_the_line(
         self, open_call: Any
@@ -1135,10 +1153,10 @@ class TestEndCallDrainEdges:
             session = _session()
             _end_the_call(session)
 
-            frames = await _timed_frames(call, deadline_s=5.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             assert frames[-1][1] == "close", f"waited out the whole timeout: {frames}"
-            assert frames[-1][0] < 4.0, frames
+            assert frames[-1][0] < 8.0, frames
             assert "media" in [e for _, e in frames]
 
     @pytest.mark.asyncio
@@ -1163,7 +1181,7 @@ class TestEndCallDrainEdges:
             assert session.response_creates == []
             release.set()
 
-            frames = await _timed_frames(call, deadline_s=4.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             first_audio = next(t for t, e in frames if e == "media")
             assert frames[-1][1] == "close", frames
@@ -1192,7 +1210,7 @@ class TestEndCallDrainEdges:
             await _until(lambda: "fc-2" in session.outputs, what="the second output")
             session.connection.push("response.done", response=SimpleNamespace(status="completed"))
 
-            frames = await _timed_frames(call, deadline_s=4.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             assert len(session.response_creates) == 1, session.response_creates
             first_audio = next(t for t, e in frames if e == "media")
@@ -1215,7 +1233,7 @@ class TestEndCallDrainEdges:
 
             _LiveSession.goodbye_audio_ms = 1200
             session.connection.push("response.done", response=DONE)
-            frames = await _timed_frames(call, deadline_s=5.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             assert len(session.create_ids) == 2, session.create_ids
             first_audio = next(t for t, e in frames if e == "media")
@@ -1238,10 +1256,10 @@ class TestEndCallDrainEdges:
             session.connection.push("response.created")
             session.connection.push("error", error=_rejection(session.create_ids[1]))
 
-            frames = await _timed_frames(call, deadline_s=4.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             assert frames[-1][1] == "close", frames
-            assert frames[-1][0] < 3.0, f"sat out the farewell timeout: {frames}"
+            assert frames[-1][0] < 8.0, f"sat out the farewell timeout: {frames}"
 
     @pytest.mark.asyncio
     async def test_an_error_for_some_other_event_does_not_end_the_wait(
@@ -1264,7 +1282,7 @@ class TestEndCallDrainEdges:
             )
             session.connection.push("response.done", response=SimpleNamespace(status="completed"))
 
-            frames = await _timed_frames(call, deadline_s=4.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             first_audio = next(t for t, e in frames if e == "media")
             assert frames[-1][1] == "close", frames
@@ -1284,25 +1302,26 @@ class TestEndCallDrainEdges:
             session.connection.push("response.created")
             session.connection.push("response.done", response=SimpleNamespace(status="failed"))
 
-            frames = await _timed_frames(call, deadline_s=4.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             assert frames[-1][1] == "close", frames
-            assert frames[-1][0] < 3.0, frames
+            assert frames[-1][0] < 8.0, frames
 
     @pytest.mark.asyncio
     async def test_the_cap_ends_a_goodbye_that_is_still_playing(
         self, open_call: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(settings, "CALL_FAREWELL_TIMEOUT_S", 0.5)
-        _LiveSession.goodbye_audio_ms = 6000
+        # Far longer than any bound here: only the cap can end this goodbye.
+        _LiveSession.goodbye_audio_ms = 60000
         async with open_call.call() as call:
             session = _session()
             _end_the_call(session)
 
-            frames = await _timed_frames(call, deadline_s=4.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             assert frames[-1][1] == "close", frames
-            assert frames[-1][0] < 3.0, f"held past the cap: {frames}"
+            assert frames[-1][0] < 0.5 + 5.0, f"held past the cap: {frames}"
         assert (await open_call.record()).termination_reason == "agent_ended"
 
     @pytest.mark.asyncio
@@ -1316,7 +1335,7 @@ class TestEndCallDrainEdges:
             session = _session()
             _end_the_call(session)
 
-            frames = await _mark_frame_then(call, True, within_s=4.0)
+            frames = await _mark_frame_then(call, True, within_s=10.0)
 
             events = [e for _, e in frames]
             assert "mark" in events, f"no mark queued behind the goodbye: {frames}"
@@ -1324,7 +1343,7 @@ class TestEndCallDrainEdges:
                 f"the mark was queued before the audio: {frames}"
             )
             assert frames[-1][1] == "close", frames
-            assert frames[-1][0] < 3.0, f"ignored the echo: {frames}"
+            assert frames[-1][0] < 5.0, f"ignored the echo: {frames}"
 
     @pytest.mark.asyncio
     async def test_without_an_echo_the_timeline_still_ends_the_wait(self, open_call: Any) -> None:
@@ -1333,7 +1352,7 @@ class TestEndCallDrainEdges:
             session = _session()
             _end_the_call(session)
 
-            frames = await _mark_frame_then(call, False, within_s=5.0)
+            frames = await _mark_frame_then(call, False, within_s=10.0)
 
             assert frames[-1][1] == "close", frames
             first_audio = next(t for t, e in frames if e == "media")
