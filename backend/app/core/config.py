@@ -205,9 +205,13 @@ class Settings(BaseSettings):
     # account's retention period + 1 day (app.core.webhook_replay), because
     # they must outlive the call row that erasure/retention deletes.
     TWILIO_WEBHOOK_REPLAY_TTL_SECONDS: int = 86400
-    # Redis unreachable: accept signed webhooks anyway (False, default) or refuse
-    # them with 503 (True). See app/core/webhook_replay.py.
-    WEBHOOK_REPLAY_FAIL_CLOSED: bool = False
+    # Redis unreachable: accept signed webhooks anyway (False) or refuse them
+    # with 503 (True). Unset, it follows DEBUG: open on a development machine,
+    # closed in production (read `webhook_replay_fail_closed`, not this field).
+    # Closed costs nothing extra there: a call whose stream token cannot be
+    # claimed in Redis is refused anyway (app.core.stream_token_use). See
+    # app/core/webhook_replay.py.
+    WEBHOOK_REPLAY_FAIL_CLOSED: bool | None = None
     # Text messages one phone call may send, to the caller's own number only
     # (app.services.tools.sms_tools). A cap stops a talked-into loop of texts.
     SMS_MAX_PER_CALL: int = 2
@@ -531,6 +535,18 @@ class Settings(BaseSettings):
         if self.ALLOW_PUBLIC_SIGNUP is None:
             return self.DEBUG
         return self.ALLOW_PUBLIC_SIGNUP
+
+    @property
+    def webhook_replay_fail_closed(self) -> bool:
+        """Whether a signed webhook is refused when Redis cannot record it."""
+        if self.WEBHOOK_REPLAY_FAIL_CLOSED is None:
+            return not self.DEBUG
+        return self.WEBHOOK_REPLAY_FAIL_CLOSED
+
+    @property
+    def rate_limit_fails_closed(self) -> bool:
+        """Whether login-class routes are refused when the limiter's store is down."""
+        return not self.DEBUG
 
     @property
     def api_docs_enabled(self) -> bool:

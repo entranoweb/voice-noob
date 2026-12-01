@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import AuditAction, record_audit
 from app.core.auth import CurrentUser, SuperUser
 from app.core.config import settings
-from app.core.limiter import limiter
+from app.core.limiter import limiter, require_rate_limit_store
 from app.db.session import get_db
 from app.models.user import User
 
@@ -116,7 +116,9 @@ def create_access_token(subject: str | int, expires_delta: timedelta | None = No
 # =============================================================================
 
 
-@router.post("/register", response_model=UserResponse)
+@router.post(
+    "/register", response_model=UserResponse, dependencies=[Depends(require_rate_limit_store)]
+)
 @limiter.limit("5/minute")  # Strict rate limit to prevent account spam
 async def register(
     request: Request,  # Must be named `request` and be a Starlette Request: slowapi
@@ -193,7 +195,9 @@ async def _create_user(
     return user
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post(
+    "/login", response_model=TokenResponse, dependencies=[Depends(require_rate_limit_store)]
+)
 @limiter.limit("10/minute")  # Strict rate limit to prevent brute force attacks
 async def login(
     request: Request,  # Required for rate limiter

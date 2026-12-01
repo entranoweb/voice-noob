@@ -292,9 +292,10 @@ class TestRedisDown:
         monkeypatch.setattr("app.core.webhook_replay._store", down)
 
     @pytest.mark.asyncio
-    async def test_fails_open_by_default_and_the_call_is_answered(
-        self, env: dict[str, Any]
+    async def test_explicit_open_setting_still_answers_the_call(
+        self, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(settings, "WEBHOOK_REPLAY_FAIL_CLOSED", False)
         body = _telnyx_body("v3:call-redis-down")
         async with _client() as client:
             response = await client.post(
@@ -303,6 +304,33 @@ class TestRedisDown:
         assert response.status_code == 200
         assert "token=" in response.text
         assert await _rows(env) == 1
+
+    @pytest.mark.asyncio
+    async def test_production_default_refuses_with_503_and_writes_nothing(
+        self, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "WEBHOOK_REPLAY_FAIL_CLOSED", None)
+        monkeypatch.setattr(settings, "DEBUG", False)
+        body = _telnyx_body("v3:call-default-closed")
+        async with _client() as client:
+            response = await client.post(
+                "/webhooks/telnyx/voice", content=body, headers=_telnyx_headers(env, body)
+            )
+        assert response.status_code == 503
+        assert await _rows(env) == 0
+
+    @pytest.mark.asyncio
+    async def test_debug_default_stays_open(
+        self, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "WEBHOOK_REPLAY_FAIL_CLOSED", None)
+        monkeypatch.setattr(settings, "DEBUG", True)
+        body = _telnyx_body("v3:call-debug-open")
+        async with _client() as client:
+            response = await client.post(
+                "/webhooks/telnyx/voice", content=body, headers=_telnyx_headers(env, body)
+            )
+        assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_unsigned_is_still_refused_while_redis_is_down(self, env: dict[str, Any]) -> None:
@@ -790,7 +818,10 @@ class TestHangingRedis:
         monkeypatch.setattr("app.core.webhook_replay.STORE_TIMEOUT_SECONDS", 0.05)
 
     @pytest.mark.asyncio
-    async def test_a_hung_store_fails_open_quickly(self, env: dict[str, Any]) -> None:
+    async def test_a_hung_store_fails_open_quickly(
+        self, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "WEBHOOK_REPLAY_FAIL_CLOSED", False)
         body = _telnyx_body("v3:hang-open")
         started = time.monotonic()
         async with _client() as client:

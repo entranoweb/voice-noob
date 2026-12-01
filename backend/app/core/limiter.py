@@ -16,6 +16,13 @@ loss is one phone call, here it would be every request to the API, the login
 page included. The fallback is logged once per outage by the ``slowapi`` logger
 ("Rate limit storage unreachable").
 
+Login and registration are the exception, outside DEBUG: they depend on
+``require_rate_limit_store`` and are refused with 503 while the store is
+unreachable. A per-worker count is no brute-force bound for a password (four
+workers, four times the guesses, and a restart zeroes it), and Redis being down
+already takes the media path down (``app.core.stream_token_use``), so the
+refusal costs the sign-in page for the length of the outage and nothing else.
+
 ``RATE_LIMIT_STORAGE_URI`` overrides where counts are kept. ``memory://`` is the
 old per-process behaviour, for a single-process deployment with no Redis and for
 the test suite.
@@ -23,16 +30,19 @@ the test suite.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import asyncio
+from typing import Any
 
 import jwt
+import structlog
+from fastapi import HTTPException, Request
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
 from app.core.config import settings
+from app.monitoring.metrics import record_redis_refusal
 
-if TYPE_CHECKING:
-    from fastapi import Request
+logger = structlog.get_logger()
 
 MEMORY_STORAGE_URI = "memory://"
 KEY_PREFIX = "ratelimit"
@@ -99,6 +109,38 @@ def build_limiter(storage_uri: str | None = None) -> Limiter:
 
 
 limiter = build_limiter()
+
+
+def _store_reachable(lim: Limiter) -> bool:
+    """Whether ``lim``'s storage answers. Memory storage always does. Never raises."""
+    try:
+        return bool(lim._storage.check())  # noqa: SLF001 (slowapi exposes no public probe)
+    except Exception:
+        return False
+
+
+async def require_rate_limit_store(request: Request) -> None:
+    """Route dependency: refuse with 503 when the limit cannot be counted in Redis.
+
+    For routes where a per-worker fallback count is not a real limit (login,
+    registration). A no-op in DEBUG. The probe is the sync storage client with a
+    quarter-second timeout, so it runs off the event loop.
+    """
+    if not settings.rate_limit_fails_closed:
+        return
+    if await asyncio.to_thread(_store_reachable, limiter):
+        return
+    record_redis_refusal("rate_limit")
+    logger.error(
+        "rate_limit_store_unavailable",
+        path=request.url.path,
+        detail="Rate-limit storage is unreachable; refusing instead of counting per worker.",
+    )
+    raise HTTPException(
+        status_code=503,
+        detail="Sign-in is temporarily unavailable. Try again shortly.",
+        headers={"Retry-After": "15"},
+    )
 
 
 # Limit strings for the /testing routes that spend the workspace's model key.

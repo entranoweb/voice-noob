@@ -34,6 +34,7 @@ import structlog
 
 import app.db.redis as redis_module
 from app.core.config import settings
+from app.monitoring.metrics import record_redis_refusal
 
 logger = structlog.get_logger()
 
@@ -113,6 +114,7 @@ async def reserve_embed_key(
             error=type(exc).__name__,
             detail="Redis could not count this mint, so no key is minted: failing closed.",
         )
+        record_redis_refusal("embed_key")
         return MintDecision(False, store_unavailable=True, retry_after=STORE_RETRY_SECONDS)
     return MintDecision(True, limit=agent_limit, keys=tuple(taken))
 

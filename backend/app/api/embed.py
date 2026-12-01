@@ -84,6 +84,7 @@ from app.services.realtime_models import (
     post_client_secret,
     realtime_model_for_tier,
 )
+from app.services.tool_answers import ToolAnswers
 
 router = APIRouter(prefix="/api/public/embed", tags=["public-embed"])
 ws_router = APIRouter(prefix="/ws/public/embed", tags=["public-embed-ws"])
@@ -560,6 +561,7 @@ async def _bridge_embed_streams(
 
     async def realtime_to_client() -> None:
         """Forward messages from GPT Realtime to client."""
+        tools = ToolAnswers(realtime_session=realtime_session, log=logger)
         try:
             if not realtime_session.connection:
                 logger.error("no_realtime_connection")
@@ -578,8 +580,8 @@ async def _bridge_embed_streams(
                     realtime_session.observe_event(event)
 
                     # Handle tool calls internally
-                    if event_type == "response.function_call_arguments.done":
-                        await realtime_session.handle_function_call_event(event)
+                    # Beside this loop: a slow tool must not hold the events behind it.
+                    await tools.handle(event)
 
                     # Forward events to client
                     await client_ws.send_json(
@@ -595,6 +597,8 @@ async def _bridge_embed_streams(
 
         except Exception as e:
             logger.exception("realtime_to_client_error", error=str(e))
+        finally:
+            await tools.cancel()
 
     # Run both directions concurrently
     await asyncio.gather(
