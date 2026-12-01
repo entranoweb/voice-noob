@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+import httpx
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -26,6 +27,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
+from app.core.call_ref import mint_call_ref, parse_call_ref
 from app.core.config import settings
 from app.core.limiter import limiter
 from app.core.log_redaction import log_exception, redact_phone
@@ -62,7 +64,7 @@ from app.monitoring.metrics import record_call_refused
 from app.services.call_admission import BUSY_DOCUMENT, webhook_at_capacity
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
-from app.services.telephony.telnyx_service import TelnyxService
+from app.services.telephony.telnyx_service import TelnyxConfigError, TelnyxService
 from app.services.telephony.twilio_service import (
     TwilioService,
     TwilioTimeoutError,
@@ -404,7 +406,9 @@ def build_twilio_stream_url(request: Request, agent_id: str | None) -> str:
     return f"{public_ws_base_url(request)}/ws/telephony/twilio/{agent_id}"
 
 
-def build_answer_webhook_url(request: Request, provider: str, agent_id: str) -> str:
+def build_answer_webhook_url(
+    request: Request, provider: str, agent_id: str, call_ref: str | None = None
+) -> str:
     """The URL a carrier fetches when an outbound call is answered.
 
     The carrier calls this from outside, so it needs the public host exactly
@@ -412,9 +416,91 @@ def build_answer_webhook_url(request: Request, provider: str, agent_id: str) -> 
     address the app is bound to whenever a proxy sat in front, and an
     outbound call was answered into nothing.
     """
-    return (
+    url = (
         f"{public_base_url(request)}/webhooks/{provider}/answer?agent_id={quote(agent_id, safe='')}"
     )
+    if call_ref:
+        url += f"&call_ref={quote(call_ref, safe='')}"
+    return url
+
+
+def build_status_callback_url(request: Request, provider: str, call_ref: str) -> str:
+    """The URL the carrier posts call status events to for one outbound call."""
+    return (
+        f"{public_base_url(request)}/webhooks/{provider}/status?call_ref={quote(call_ref, safe='')}"
+    )
+
+
+async def _unbound_outbound_record(request: Request, db: AsyncSession) -> CallRecord | None:
+    """The outbound row a ``call_ref`` names, if it still has no provider id."""
+    record_id = parse_call_ref(request.query_params.get("call_ref"))
+    if record_id is None:
+        return None
+    candidate = await db.get(CallRecord, record_id)
+    if candidate is not None and candidate.provider_call_id is None:
+        return candidate
+    return None
+
+
+async def _telnyx_record_for_event(
+    request: Request, call_id: str, db: AsyncSession
+) -> tuple[CallRecord | None, CallRecord | None]:
+    """(record, unbound): the row a status event is about, read before the
+    signature is checked.
+
+    ``unbound`` is set when the row was found through ``call_ref`` because it
+    has no provider id yet; the caller binds it once the event is verified. An
+    empty ``call_id`` matches nothing: an event without a CallSid must not land
+    on an unbound row (provider id NULL until the first webhook), whatever
+    ``call_ref`` it carries.
+    """
+    if not call_id:
+        return None, None
+    found = (
+        await db.execute(select(CallRecord).where(CallRecord.provider_call_id == call_id))
+    ).scalar_one_or_none()
+    if found is not None:
+        return found, None
+    unbound = await _unbound_outbound_record(request, db)
+    return unbound, unbound
+
+
+async def _bind_provider_call_id(
+    request: Request, db: AsyncSession, provider_call_id: str, agent_id: uuid.UUID | None
+) -> CallRecord | None:
+    """Record the carrier's call id on the outbound row the ``call_ref`` names.
+
+    Telnyx returns no call id when the call is dialled, so the row is written
+    first with no ``provider_call_id`` (NULL) and the id arrives on the first
+    webhook, as ``CallSid``. Call this only after the webhook's signature has
+    been verified. The update matches only a row of this provider whose id is
+    still NULL, so an id that is already set is never overwritten, and an empty
+    ``CallSid`` is never written. ``agent_id`` is the agent the verified webhook
+    belongs to; the row must be that agent's, so a ``call_ref`` leaked from
+    another tenant cannot be bound by a webhook signed with this one's key.
+    Returns the row, or None if there is no ``call_ref`` or it does not match
+    an unbound row.
+    """
+    record_id = parse_call_ref(request.query_params.get("call_ref"))
+    if record_id is None or not provider_call_id or agent_id is None:
+        return None
+    bound = await db.scalar(
+        update(CallRecord)
+        .where(
+            CallRecord.id == record_id,
+            CallRecord.provider == "telnyx",
+            CallRecord.direction == CallDirection.OUTBOUND.value,
+            CallRecord.provider_call_id.is_(None),
+            CallRecord.agent_id == agent_id,
+        )
+        .values(provider_call_id=provider_call_id)
+        .returning(CallRecord.id)
+    )
+    if bound is None:
+        return None
+    await db.commit()
+    mark_committed(request)
+    return await db.get(CallRecord, record_id)
 
 
 async def update_campaign_contact_from_call(  # noqa: PLR0912
@@ -697,8 +783,13 @@ async def _configure_webhook_for_provider(
     request would invite the user to buy a second one.
     """
     public_url = settings.PUBLIC_URL
-    if not public_url or not number_id:
+    if not public_url:
         return True
+    if not number_id:
+        # Telnyx orders are asynchronous: the number's resource id may not exist
+        # yet, and a webhook cannot be configured on a number we cannot address.
+        log.warning("webhook_config_skipped_no_number_id", provider=provider)
+        return False
 
     voice_url = f"{public_url}/webhooks/{provider}/voice"
     try:
@@ -892,11 +983,10 @@ async def initiate_call(
         raise HTTPException(status_code=400, detail="Invalid workspace_id format") from e
 
     # Load agent to get provider preference (verify user owns agent)
-    user_uuid = user_id_to_uuid(current_user.id)
     result = await db.execute(
         select(Agent).where(
             Agent.id == parse_uuid(call_request.agent_id, "Agent"),
-            Agent.user_id == user_uuid,  # Ensure user owns the agent
+            Agent.user_id == current_user.id,  # Ensure user owns the agent
         )
     )
     agent = result.scalar_one_or_none()
@@ -918,50 +1008,71 @@ async def initiate_call(
             detail="No telephony provider configured. Please add Twilio or Telnyx credentials in Settings.",
         )
 
-    # The carrier fetches this from outside when the call is answered.
-    webhook_url = build_answer_webhook_url(
-        request, "telnyx" if telnyx_service else "twilio", call_request.agent_id
-    )
-
-    if telnyx_service:
-        provider = "telnyx"
-        call_info = await telnyx_service.initiate_call(
-            to_number=call_request.to_number,
-            from_number=call_request.from_number,
-            webhook_url=webhook_url,
-            agent_id=call_request.agent_id,
-        )
-    elif twilio_service:
-        provider = "twilio"
-        call_info = await twilio_service.initiate_call(
-            to_number=call_request.to_number,
-            from_number=call_request.from_number,
-            webhook_url=webhook_url,
-            agent_id=call_request.agent_id,
-        )
-    else:
-        raise HTTPException(status_code=500, detail="Failed to initialize telephony service")
-
-    log.info("call_initiated", call_id=call_info.call_id, provider=provider)
-
-    # Create call record for outbound call (workspace_uuid already available from query param)
+    agent_uuid = parse_uuid(call_request.agent_id, "Agent")
     call_record = CallRecord(
         user_id=user_id_to_uuid(current_user.id),
         workspace_id=workspace_uuid,
-        provider=provider,
-        provider_call_id=call_info.call_id,
-        agent_id=parse_uuid(call_request.agent_id, "Agent"),
+        provider="telnyx" if telnyx_service else "twilio",
+        # Twilio's id is known once it dials; Telnyx never returns one, so its
+        # row is written first with none and the first webhook fills it in.
+        provider_call_id=None,
+        agent_id=agent_uuid,
         direction=CallDirection.OUTBOUND.value,
         status=CallStatus.INITIATED.value,
         from_number=call_request.from_number,
         to_number=call_request.to_number,
     )
-    db.add(call_record)
-    await db.commit()
+
+    if telnyx_service:
+        provider = "telnyx"
+        db.add(call_record)
+        await db.commit()
+        call_ref = mint_call_ref(call_record.id)
+        try:
+            # The carrier fetches these from outside, so they use the public host.
+            call_info = await telnyx_service.initiate_call(
+                to_number=call_request.to_number,
+                from_number=call_request.from_number,
+                webhook_url=build_answer_webhook_url(
+                    request, "telnyx", call_request.agent_id, call_ref
+                ),
+                agent_id=call_request.agent_id,
+                status_callback_url=build_status_callback_url(request, "telnyx", call_ref),
+            )
+        except Exception as e:
+            # The row exists from the first commit: whatever went wrong, it must
+            # not stay as a call in progress.
+            call_record.status = CallStatus.FAILED.value
+            call_record.ended_at = datetime.now(UTC)
+            await db.commit()
+            log.exception("outbound_dial_failed", error_type=type(e).__name__)
+            if isinstance(e, TelnyxConfigError):
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            if isinstance(e, httpx.HTTPError):
+                raise HTTPException(
+                    status_code=502, detail="Telnyx rejected the call request"
+                ) from e
+            raise
+    elif twilio_service:
+        provider = "twilio"
+        call_info = await twilio_service.initiate_call(
+            to_number=call_request.to_number,
+            from_number=call_request.from_number,
+            webhook_url=build_answer_webhook_url(request, "twilio", call_request.agent_id),
+            agent_id=call_request.agent_id,
+        )
+        call_record.provider_call_id = call_info.call_id
+        db.add(call_record)
+        await db.commit()
+    else:
+        raise HTTPException(status_code=500, detail="Failed to initialize telephony service")
+
+    log.info("call_initiated", call_id=call_info.call_id or None, provider=provider)
     log.info("call_record_created", record_id=str(call_record.id))
 
     return CallResponse(
-        call_id=call_info.call_id,
+        # Telnyx gives no call id at dial time; ours stands in until it does.
+        call_id=call_info.call_id or str(call_record.id),
         call_control_id=call_info.call_control_id,
         from_number=call_info.from_number,
         to_number=call_info.to_number,
@@ -1524,7 +1635,7 @@ async def twilio_voice_webhook(
 
 
 @webhook_router.post("/twilio/status", dependencies=[Depends(release_claim_on_error)])
-async def twilio_status_callback(
+async def twilio_status_callback(  # noqa: PLR0912
     request: Request,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
@@ -1540,8 +1651,13 @@ async def twilio_status_callback(
     """
     # Find the call record first: the call it reports on decides whose Twilio
     # account should have signed this. Nothing is changed until that is verified.
+    # A callback with no CallSid reports on nothing. Looking up "" would match
+    # the empty ids older outbound rows may hold (or several of them, a 500).
+    if not call_sid:
+        await verify_twilio_webhook(request, await twilio_auth_token_for_agent(None, db))
+        return {"status": "ignored"}
     result = await db.execute(select(CallRecord).where(CallRecord.provider_call_id == call_sid))
-    call_record = result.scalar_one_or_none()
+    call_record = result.scalars().first()
     owner_record = call_record or await _campaign_record_for(request, "twilio", db)
     owner = await _agent_by_id(owner_record.agent_id, db) if owner_record else None
     await verify_twilio_webhook(request, await twilio_auth_token_for_agent(owner, db))
@@ -1796,6 +1912,8 @@ async def telnyx_answer_webhook(
         return await _duplicate_answer(request)
 
     event = await parse_telnyx_webhook(request)
+    # First webhook of an outbound call: learn the carrier's id for our row.
+    await _bind_provider_call_id(request, db, event.call_id, owner.id if owner else None)
 
     log = logger.bind(
         webhook="telnyx_answer",
@@ -1803,7 +1921,6 @@ async def telnyx_answer_webhook(
         call_control_id=event.call_id,
         wire_format=event.wire_format.value,
     )
-    await _bind_campaign_record(request, "telnyx", event.call_id, db, owner.id if owner else None)
     won, lost_age = await _claim_outbound_answer(request, "telnyx", event.call_id, db)
     if not won:
         log.warning("outbound_answer_already_claimed")
@@ -1821,7 +1938,7 @@ async def telnyx_answer_webhook(
 
 
 @webhook_router.post("/telnyx/status", dependencies=[Depends(release_claim_on_error)])
-async def telnyx_status_callback(  # noqa: PLR0912
+async def telnyx_status_callback(
     request: Request,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
@@ -1833,21 +1950,17 @@ async def telnyx_status_callback(  # noqa: PLR0912
     # Find the call record first: the call it reports on decides whose Telnyx
     # account should have signed this. Nothing is changed until that is verified.
     event = await parse_telnyx_webhook(request)
-    result = await db.execute(
-        select(CallRecord).where(CallRecord.provider_call_id == event.call_id)
-    )
-    call_record = result.scalar_one_or_none()
-    owner_record = call_record or await _campaign_record_for(request, "telnyx", db)
-    owner = await _agent_by_id(owner_record.agent_id, db) if owner_record else None
+    call_record, unbound = await _telnyx_record_for_event(request, event.call_id, db)
+    owner = await _agent_by_id(call_record.agent_id, db) if call_record else None
     await verify_telnyx_webhook(request, await telnyx_public_key_for_agent(owner, db))
     if webhook_is_duplicate(request):
         return {"status": "duplicate"}
-    if call_record is None and owner_record is not None:
-        await _bind_campaign_record(request, "telnyx", event.call_id, db, owner_record.agent_id)
-        result = await db.execute(
-            select(CallRecord).where(CallRecord.provider_call_id == event.call_id)
-        )
-        call_record = result.scalar_one_or_none()
+    bound = (
+        await _bind_provider_call_id(request, db, event.call_id, unbound.agent_id)
+        if unbound
+        else None
+    )
+    call_record = bound or call_record
 
     log = logger.bind(
         webhook="telnyx_status",

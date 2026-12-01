@@ -2,6 +2,8 @@
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { useRouter, usePathname } from "next/navigation";
+import { formatApiError } from "@/lib/api-errors";
+import { postLoginPath } from "@/lib/auth-session";
 
 interface User {
   id: number;
@@ -49,9 +51,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const isPublicPage = pathname.startsWith("/embed"); // Embed pages are public, no auth required
 
     if (!token && !isAuthPage && !isPublicPage) {
-      router.push("/login");
+      const here = `${window.location.pathname}${window.location.search}`;
+      router.push(`/login?next=${encodeURIComponent(here)}`);
     } else if (token && isAuthPage) {
-      router.push("/dashboard");
+      router.push(postLoginPath());
     }
   }, [token, isLoading, pathname, router]);
 
@@ -66,14 +69,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (response.ok) {
         const userData = await response.json();
         setUser(userData);
-      } else {
-        // Token invalid, clear it
+      } else if (response.status === 401) {
+        // The server refused the token (expired or invalid): sign out.
         localStorage.removeItem("access_token");
         setToken(null);
       }
+      // Any other failure (5xx, network) says nothing about the token. Keep it, so a
+      // blip does not log the user out; the next request will find out.
     } catch {
-      localStorage.removeItem("access_token");
-      setToken(null);
+      // Network error: keep the token for the same reason.
     } finally {
       setIsLoading(false);
     }
@@ -94,14 +98,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: "Login failed" }));
-      throw new Error(error.detail ?? "Login failed");
+      throw new Error(formatApiError(error.detail, "Login failed"));
     }
 
     const data = await response.json();
     localStorage.setItem("access_token", data.access_token);
     setToken(data.access_token);
     await fetchUser(data.access_token);
-    router.push("/dashboard");
+    router.push(postLoginPath());
   };
 
   const register = async (email: string, username: string, password: string) => {
@@ -115,7 +119,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: "Registration failed" }));
-      throw new Error(error.detail ?? "Registration failed");
+      throw new Error(formatApiError(error.detail, "Registration failed"));
     }
 
     // Auto-login after registration

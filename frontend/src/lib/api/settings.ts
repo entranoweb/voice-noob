@@ -2,13 +2,10 @@
  * API client for user settings
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+import { authFetch, getAuthHeaders } from "@/lib/auth-session";
+import { responseErrorMessage } from "@/lib/api-errors";
 
-function getAuthHeaders(): HeadersInit {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 /**
  * Fetch with timeout to prevent hanging requests
@@ -28,7 +25,7 @@ async function fetchWithTimeout(
   };
 
   try {
-    const response = await fetch(url, {
+    const response = await authFetch(url, {
       ...options,
       headers,
       signal: controller.signal,
@@ -96,8 +93,7 @@ export async function updateSettings(
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to update settings");
+    throw new Error(await responseErrorMessage(response, "Failed to update settings"));
   }
 
   return response.json();

@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import pytz  # type: ignore[import-untyped]
 import structlog
@@ -21,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.settings import get_user_api_keys
+from app.core.call_ref import mint_call_ref
 from app.core.config import settings
 from app.core.log_redaction import log_exception, redact_phone
 from app.db.session import AsyncSessionLocal
@@ -585,6 +587,8 @@ class CampaignWorker:
             return TelnyxService(
                 api_key=user_settings.telnyx_api_key,
                 public_key=user_settings.telnyx_public_key,
+                account_sid=settings.TELNYX_ACCOUNT_SID,
+                texml_application_id=settings.TELNYX_TEXML_APPLICATION_ID,
             )
 
         if user_settings.twilio_account_sid and user_settings.twilio_auth_token:
@@ -646,6 +650,16 @@ class CampaignWorker:
             f"&campaign_id={campaign.id}"
             f"&campaign_contact_id={claim.campaign_contact_id}"
         )
+        # Telnyx's dial response names no call, so the claimed record is found by a
+        # signed call_ref on the answer and status URLs; the first verified
+        # webhook binds the carrier's id to it (agent-scoped, in the API layer).
+        dial_extra: dict[str, Any] = {}
+        if provider == "telnyx":
+            ref = quote(mint_call_ref(claim.record_id), safe="")
+            webhook_url += f"&call_ref={ref}"
+            dial_extra["status_callback_url"] = (
+                f"{self.base_url}/webhooks/telnyx/status?call_ref={ref}"
+            )
         log.info("Initiating campaign call", webhook_url=webhook_url)
 
         still_calling = and_(
@@ -658,6 +672,7 @@ class CampaignWorker:
                 from_number=campaign.from_phone_number,
                 webhook_url=webhook_url,
                 agent_id=str(campaign.agent_id),
+                **dial_extra,
             )
         except Exception as e:
             log_exception(log, "Failed to initiate call", None)

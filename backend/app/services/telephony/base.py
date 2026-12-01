@@ -42,7 +42,7 @@ class PhoneNumber:
 class CallInfo:
     """Call information."""
 
-    call_id: str
+    call_id: str = ""  # empty when the carrier returned none (Telnyx outbound)
     call_control_id: str | None = None
     from_number: str = ""
     to_number: str = ""

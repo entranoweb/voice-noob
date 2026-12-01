@@ -322,7 +322,7 @@ export default function DashboardPage() {
                 </div>
                 <div>
                   <p className="text-sm font-medium">Configure API Keys</p>
-                  <p className="text-xs text-muted-foreground">OpenAI, Deepgram, ElevenLabs</p>
+                  <p className="text-xs text-muted-foreground">OpenAI and telephony keys</p>
                 </div>
               </Link>
             </div>

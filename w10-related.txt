@@ -1,0 +1,88 @@
+
+ RUN  v4.1.12 /tmp/claude-1001/-home-sahil-orca-workspaces-SYNTHIQ-VOICE-V2/7785f00d-d3a5-43b4-90cc-8168c05a1f05/scratchpad/w10-agentui/frontend
+
+·stderr | src/app/dashboard/caller-runs/__tests__/pages.test.tsx > caller runs list > shows an error when the list cannot be loaded
+API error: {
+  endpoint: '/api/v1/caller/runs',
+  method: 'GET',
+  status: 500,
+  message: 'Request failed with status code 500'
+}
+
+··············stderr | src/app/dashboard/caller-runs/__tests__/pages.test.tsx > caller run page > shows an error for a run that cannot be read
+API error: {
+  endpoint: '/api/v1/caller/runs/11111111-1111-1111-1111-111111111111',
+  method: 'GET',
+  status: 404,
+  message: 'Request failed with status code 404'
+}
+
+·······stderr | src/app/dashboard/caller-runs/__tests__/pages.test.tsx > caller call page > shows an error for a call that cannot be read
+API error: {
+  endpoint: '/api/v1/caller/runs/11111111-1111-1111-1111-111111111111/calls/22222222-2222-2222-2222-222222222222',
+  method: 'GET',
+  status: 404,
+  message: 'Request failed with status code 404'
+}
+
+·······································································stderr | src/app/dashboard/caller-runs/__tests__/call-audio.test.tsx > call audio on the call page > says when a recording that should be there cannot be loaded
+API error: {
+  endpoint: '/api/v1/caller/runs/11111111-1111-1111-1111-111111111111/calls/22222222-2222-2222-2222-222222222222/audio/caller',
+  method: 'GET',
+  status: 404,
+  message: 'Request failed with status code 404'
+}
+API error: {
+  endpoint: '/api/v1/caller/runs/11111111-1111-1111-1111-111111111111/calls/22222222-2222-2222-2222-222222222222/audio/agent',
+  method: 'GET',
+  status: 404,
+  message: 'Request failed with status code 404'
+}
+
+············································································································stderr | src/app/dashboard/agents/__tests__/edit-agent-save.test.tsx > a failed save > names the step that failed after the agent itself was saved
+API error: {
+  endpoint: '/api/v1/workspaces/agent/agent-1/workspaces',
+  method: 'PUT',
+  status: 500,
+  message: 'Request failed with status code 500'
+}
+
+···························stderr | src/components/__tests__/compliance-panel-delete.test.tsx > delete all data > reports a failure instead of swallowing it
+`DialogContent` requires a `DialogTitle` for the component to be accessible for screen reader users.
+
+If you want to hide the `DialogTitle`, you can wrap it with our VisuallyHidden component.
+
+For more information, see https://radix-ui.com/primitives/docs/components/dialog
+Warning: Missing `Description` or `aria-describedby={undefined}` for {DialogContent}.
+
+···stderr | src/components/__tests__/compliance-panel-delete.test.tsx > delete all data > reports a failure instead of swallowing it
+API error: {
+  endpoint: '/api/v1/compliance/data',
+  method: 'DELETE',
+  status: 500,
+  message: 'Request failed with status code 500'
+}
+
+stderr | src/components/__tests__/compliance-panel-delete.test.tsx > delete all data > lists what was not erased when the deletion is incomplete
+`DialogContent` requires a `DialogTitle` for the component to be accessible for screen reader users.
+
+If you want to hide the `DialogTitle`, you can wrap it with our VisuallyHidden component.
+
+For more information, see https://radix-ui.com/primitives/docs/components/dialog
+Warning: Missing `Description` or `aria-describedby={undefined}` for {DialogContent}.
+
+·stderr | src/components/__tests__/compliance-panel-delete.test.tsx > delete all data > says so when everything was erased
+`DialogContent` requires a `DialogTitle` for the component to be accessible for screen reader users.
+
+If you want to hide the `DialogTitle`, you can wrap it with our VisuallyHidden component.
+
+For more information, see https://radix-ui.com/primitives/docs/components/dialog
+Warning: Missing `Description` or `aria-describedby={undefined}` for {DialogContent}.
+
+························
+
+ Test Files  24 passed (24)
+      Tests  256 passed (256)
+   Start at  09:58:45
+   Duration  22.09s (transform 1.26s, setup 5.32s, import 7.43s, tests 20.56s, environment 6.76s)
+

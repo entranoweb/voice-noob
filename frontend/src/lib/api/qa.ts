@@ -2,13 +2,10 @@
  * API client for QA evaluation and testing
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+import { authFetch, getAuthHeaders } from "@/lib/auth-session";
+import { responseErrorMessage } from "@/lib/api-errors";
 
-function getAuthHeaders(): HeadersInit {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 // =============================================================================
 // Types
@@ -192,13 +189,12 @@ export interface RunScenarioResponse {
  * Get QA system status
  */
 export async function getQAStatus(): Promise<QAStatus> {
-  const response = await fetch(`${API_BASE}/api/v1/qa/status`, {
+  const response = await authFetch(`${API_BASE}/api/v1/qa/status`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch QA status");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch QA status"));
   }
 
   return response.json();
@@ -237,13 +233,12 @@ export interface WorkspaceQASettingsResponse {
 export async function getWorkspaceQASettings(
   workspaceId: string
 ): Promise<WorkspaceQASettingsResponse> {
-  const response = await fetch(`${API_BASE}/api/v1/qa/workspace/${workspaceId}/settings`, {
+  const response = await authFetch(`${API_BASE}/api/v1/qa/workspace/${workspaceId}/settings`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch workspace QA settings");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch workspace QA settings"));
   }
 
   return response.json();
@@ -256,7 +251,7 @@ export async function updateWorkspaceQASettings(
   workspaceId: string,
   settings: WorkspaceQASettingsUpdate
 ): Promise<WorkspaceQASettingsResponse> {
-  const response = await fetch(`${API_BASE}/api/v1/qa/workspace/${workspaceId}/settings`, {
+  const response = await authFetch(`${API_BASE}/api/v1/qa/workspace/${workspaceId}/settings`, {
     method: "PUT",
     headers: {
       ...getAuthHeaders(),
@@ -266,8 +261,7 @@ export async function updateWorkspaceQASettings(
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to update workspace QA settings");
+    throw new Error(await responseErrorMessage(response, "Failed to update workspace QA settings"));
   }
 
   return response.json();
@@ -290,13 +284,12 @@ export async function listEvaluations(
   if (params.workspace_id) searchParams.set("workspace_id", params.workspace_id);
   if (params.passed !== undefined) searchParams.set("passed", params.passed.toString());
 
-  const response = await fetch(`${API_BASE}/api/v1/qa/evaluations?${searchParams.toString()}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/qa/evaluations?${searchParams.toString()}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch evaluations");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch evaluations"));
   }
 
   return response.json();
@@ -306,13 +299,12 @@ export async function listEvaluations(
  * Get a specific evaluation
  */
 export async function getEvaluation(evaluationId: string): Promise<CallEvaluation> {
-  const response = await fetch(`${API_BASE}/api/v1/qa/evaluations/${evaluationId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/qa/evaluations/${evaluationId}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch evaluation");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch evaluation"));
   }
 
   return response.json();
@@ -322,13 +314,12 @@ export async function getEvaluation(evaluationId: string): Promise<CallEvaluatio
  * Get evaluation for a specific call
  */
 export async function getCallEvaluation(callId: string): Promise<CallEvaluation> {
-  const response = await fetch(`${API_BASE}/api/v1/qa/calls/${callId}/evaluation`, {
+  const response = await authFetch(`${API_BASE}/api/v1/qa/calls/${callId}/evaluation`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch call evaluation");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch call evaluation"));
   }
 
   return response.json();
@@ -340,7 +331,7 @@ export async function getCallEvaluation(callId: string): Promise<CallEvaluation>
 export async function evaluateCall(
   callId: string
 ): Promise<{ message: string; evaluation_id: string | null; queued: boolean }> {
-  const response = await fetch(`${API_BASE}/api/v1/qa/evaluate`, {
+  const response = await authFetch(`${API_BASE}/api/v1/qa/evaluate`, {
     method: "POST",
     headers: {
       ...getAuthHeaders(),
@@ -350,8 +341,7 @@ export async function evaluateCall(
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to trigger evaluation");
+    throw new Error(await responseErrorMessage(response, "Failed to trigger evaluation"));
   }
 
   return response.json();
@@ -372,13 +362,12 @@ export async function getQAMetrics(params: {
   if (params.agent_id) searchParams.set("agent_id", params.agent_id);
   if (params.workspace_id) searchParams.set("workspace_id", params.workspace_id);
 
-  const response = await fetch(`${API_BASE}/api/v1/qa/metrics?${searchParams.toString()}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/qa/metrics?${searchParams.toString()}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch QA metrics");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch QA metrics"));
   }
 
   return response.json();
@@ -401,7 +390,7 @@ export async function getDashboardMetrics(params: {
   if (params.workspace_id) searchParams.set("workspace_id", params.workspace_id);
   if (params.days) searchParams.set("days", params.days.toString());
 
-  const response = await fetch(
+  const response = await authFetch(
     `${API_BASE}/api/v1/qa/dashboard/metrics?${searchParams.toString()}`,
     {
       headers: getAuthHeaders(),
@@ -409,8 +398,7 @@ export async function getDashboardMetrics(params: {
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch dashboard metrics");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch dashboard metrics"));
   }
 
   return response.json();
@@ -431,7 +419,7 @@ export async function getTrends(params: {
   if (params.metric) searchParams.set("metric", params.metric);
   if (params.days) searchParams.set("days", params.days.toString());
 
-  const response = await fetch(
+  const response = await authFetch(
     `${API_BASE}/api/v1/qa/dashboard/trends?${searchParams.toString()}`,
     {
       headers: getAuthHeaders(),
@@ -439,8 +427,7 @@ export async function getTrends(params: {
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch trends");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch trends"));
   }
 
   return response.json();
@@ -461,7 +448,7 @@ export async function getFailureReasons(params: {
   if (params.days) searchParams.set("days", params.days.toString());
   if (params.limit) searchParams.set("limit", params.limit.toString());
 
-  const response = await fetch(
+  const response = await authFetch(
     `${API_BASE}/api/v1/qa/dashboard/failure-reasons?${searchParams.toString()}`,
     {
       headers: getAuthHeaders(),
@@ -469,8 +456,7 @@ export async function getFailureReasons(params: {
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch failure reasons");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch failure reasons"));
   }
 
   return response.json();
@@ -487,7 +473,7 @@ export async function getAgentComparison(params: {
   searchParams.set("workspace_id", params.workspace_id);
   if (params.days) searchParams.set("days", params.days.toString());
 
-  const response = await fetch(
+  const response = await authFetch(
     `${API_BASE}/api/v1/qa/dashboard/agent-comparison?${searchParams.toString()}`,
     {
       headers: getAuthHeaders(),
@@ -495,8 +481,7 @@ export async function getAgentComparison(params: {
   );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch agent comparison");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch agent comparison"));
   }
 
   return response.json();
@@ -558,13 +543,15 @@ export async function listScenarios(params: {
     searchParams.set("built_in_only", params.built_in_only.toString());
   }
 
-  const response = await fetch(`${API_BASE}/api/v1/testing/scenarios?${searchParams.toString()}`, {
-    headers: getAuthHeaders(),
-  });
+  const response = await authFetch(
+    `${API_BASE}/api/v1/testing/scenarios?${searchParams.toString()}`,
+    {
+      headers: getAuthHeaders(),
+    }
+  );
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch scenarios");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch scenarios"));
   }
 
   // Backend returns { scenarios: [...], total, page, ... } - extract scenarios array
@@ -576,13 +563,12 @@ export async function listScenarios(params: {
  * Get a specific test scenario
  */
 export async function getScenario(scenarioId: string): Promise<TestScenario> {
-  const response = await fetch(`${API_BASE}/api/v1/testing/scenarios/${scenarioId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/scenarios/${scenarioId}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch scenario");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch scenario"));
   }
 
   return response.json();
@@ -592,7 +578,7 @@ export async function getScenario(scenarioId: string): Promise<TestScenario> {
  * Create a new test scenario
  */
 export async function createScenario(data: TestScenarioCreate): Promise<TestScenario> {
-  const response = await fetch(`${API_BASE}/api/v1/testing/scenarios`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/scenarios`, {
     method: "POST",
     headers: {
       ...getAuthHeaders(),
@@ -602,8 +588,7 @@ export async function createScenario(data: TestScenarioCreate): Promise<TestScen
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to create scenario");
+    throw new Error(await responseErrorMessage(response, "Failed to create scenario"));
   }
 
   return response.json();
@@ -616,7 +601,7 @@ export async function updateScenario(
   scenarioId: string,
   data: TestScenarioUpdate
 ): Promise<TestScenario> {
-  const response = await fetch(`${API_BASE}/api/v1/testing/scenarios/${scenarioId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/scenarios/${scenarioId}`, {
     method: "PUT",
     headers: {
       ...getAuthHeaders(),
@@ -626,8 +611,7 @@ export async function updateScenario(
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to update scenario");
+    throw new Error(await responseErrorMessage(response, "Failed to update scenario"));
   }
 
   return response.json();
@@ -637,14 +621,13 @@ export async function updateScenario(
  * Delete a test scenario
  */
 export async function deleteScenario(scenarioId: string): Promise<void> {
-  const response = await fetch(`${API_BASE}/api/v1/testing/scenarios/${scenarioId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/scenarios/${scenarioId}`, {
     method: "DELETE",
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to delete scenario");
+    throw new Error(await responseErrorMessage(response, "Failed to delete scenario"));
   }
 }
 
@@ -652,14 +635,13 @@ export async function deleteScenario(scenarioId: string): Promise<void> {
  * Duplicate a test scenario
  */
 export async function duplicateScenario(scenarioId: string): Promise<DuplicateScenarioResponse> {
-  const response = await fetch(`${API_BASE}/api/v1/testing/scenarios/${scenarioId}/duplicate`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/scenarios/${scenarioId}/duplicate`, {
     method: "POST",
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to duplicate scenario");
+    throw new Error(await responseErrorMessage(response, "Failed to duplicate scenario"));
   }
 
   return response.json();
@@ -669,14 +651,13 @@ export async function duplicateScenario(scenarioId: string): Promise<DuplicateSc
  * Seed built-in test scenarios
  */
 export async function seedScenarios(): Promise<SeedScenariosResponse> {
-  const response = await fetch(`${API_BASE}/api/v1/testing/scenarios/seed`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/scenarios/seed`, {
     method: "POST",
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to seed scenarios");
+    throw new Error(await responseErrorMessage(response, "Failed to seed scenarios"));
   }
 
   return response.json();
@@ -691,7 +672,7 @@ export async function seedScenarios(): Promise<SeedScenariosResponse> {
  * finished; fetch the result with `getTestRun(test_run_id)`.
  */
 export async function runScenario(params: RunScenarioParams): Promise<RunScenarioResponse> {
-  const response = await fetch(`${API_BASE}/api/v1/testing/run`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/run`, {
     method: "POST",
     headers: {
       ...getAuthHeaders(),
@@ -701,8 +682,7 @@ export async function runScenario(params: RunScenarioParams): Promise<RunScenari
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to run the scenario");
+    throw new Error(await responseErrorMessage(response, "Failed to run the scenario"));
   }
 
   return response.json();
@@ -719,13 +699,12 @@ export async function listTestRuns(params: {
   if (params.agent_id) searchParams.set("agent_id", params.agent_id);
   if (params.status) searchParams.set("status", params.status);
 
-  const response = await fetch(`${API_BASE}/api/v1/testing/runs?${searchParams.toString()}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/runs?${searchParams.toString()}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch test runs");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch test runs"));
   }
 
   // Backend returns { runs: [...], total, page, ... } - extract runs array
@@ -737,13 +716,12 @@ export async function listTestRuns(params: {
  * Get a specific test run
  */
 export async function getTestRun(runId: string): Promise<ScenarioRun> {
-  const response = await fetch(`${API_BASE}/api/v1/testing/runs/${runId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/testing/runs/${runId}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch test run");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch test run"));
   }
 
   return response.json();

@@ -2,13 +2,10 @@
  * API client for call history
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+import { authFetch, getAuthHeaders } from "@/lib/auth-session";
+import { responseErrorMessage } from "@/lib/api-errors";
 
-function getAuthHeaders(): HeadersInit {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 export interface CallRecord {
   id: string;
@@ -73,13 +70,12 @@ export async function listCalls(params: ListCallsParams = {}): Promise<CallRecor
   if (params.status) searchParams.set("status", params.status);
   if (params.search) searchParams.set("search", params.search);
 
-  const response = await fetch(`${API_BASE}/api/v1/calls?${searchParams.toString()}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/calls?${searchParams.toString()}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch calls");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch calls"));
   }
 
   return response.json();
@@ -89,13 +85,12 @@ export async function listCalls(params: ListCallsParams = {}): Promise<CallRecor
  * Get a specific call record
  */
 export async function getCall(callId: string): Promise<CallRecord> {
-  const response = await fetch(`${API_BASE}/api/v1/calls/${callId}`, {
+  const response = await authFetch(`${API_BASE}/api/v1/calls/${callId}`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch call");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch call"));
   }
 
   return response.json();
@@ -106,13 +101,12 @@ export async function getCall(callId: string): Promise<CallRecord> {
  * server, so it does not depend on how many calls a page happens to hold.
  */
 export async function getCallStats(): Promise<CallStats> {
-  const response = await fetch(`${API_BASE}/api/v1/calls/stats`, {
+  const response = await authFetch(`${API_BASE}/api/v1/calls/stats`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch call stats");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch call stats"));
   }
 
   return response.json();
@@ -122,13 +116,12 @@ export async function getCallStats(): Promise<CallStats> {
  * Get call statistics for an agent
  */
 export async function getAgentCallStats(agentId: string): Promise<CallStats> {
-  const response = await fetch(`${API_BASE}/api/v1/calls/agent/${agentId}/stats`, {
+  const response = await authFetch(`${API_BASE}/api/v1/calls/agent/${agentId}/stats`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch agent call stats");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch agent call stats"));
   }
 
   return response.json();
@@ -162,13 +155,12 @@ export interface CallMetrics {
  * Get what was measured on one real call
  */
 export async function getCallMetrics(callId: string): Promise<CallMetrics> {
-  const response = await fetch(`${API_BASE}/api/v1/calls/${callId}/metrics`, {
+  const response = await authFetch(`${API_BASE}/api/v1/calls/${callId}/metrics`, {
     headers: getAuthHeaders(),
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail ?? "Failed to fetch call metrics");
+    throw new Error(await responseErrorMessage(response, "Failed to fetch call metrics"));
   }
 
   return response.json();

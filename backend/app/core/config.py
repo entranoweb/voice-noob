@@ -253,6 +253,12 @@ class Settings(BaseSettings):
     # which alone would let one address use an agent's whole hour for everyone
     # else.
     EMBED_KEYS_PER_IP_PER_AGENT_PER_HOUR: int = Field(default=10, ge=1)
+    # How many widget sockets may be open at once (app.core.embed_session_limit):
+    # per visitor per agent, and per agent across everyone. Each can run up to
+    # EMBED_SESSION_MAX_SECONDS on the owner's key. The session route's own limit
+    # is per minute and does not bound how many stay open together.
+    EMBED_SESSIONS_PER_IP_PER_AGENT: int = Field(default=3, ge=1)
+    EMBED_SESSIONS_PER_AGENT: int = Field(default=20, ge=1)
     # Dashboard test page keys (authenticated). The page asks for the microphone
     # after it has the key, and a first-time permission prompt can take a while.
     REALTIME_DASHBOARD_KEY_TTL_SECONDS: int = Field(default=300, ge=10, le=7200)
@@ -319,6 +325,11 @@ class Settings(BaseSettings):
     # Telephony
     TELNYX_API_KEY: str | None = None
     TELNYX_PUBLIC_KEY: str | None = None
+    # Outbound dialling only: POST /texml/Accounts/{account_sid}/Calls needs the
+    # UUID of the account that owns the API key and the TeXML application the
+    # call runs under. No default: an unset value fails the dial with its name.
+    TELNYX_ACCOUNT_SID: str | None = None
+    TELNYX_TEXML_APPLICATION_ID: str | None = None
     TWILIO_ACCOUNT_SID: str | None = None
     TWILIO_AUTH_TOKEN: str | None = None
 

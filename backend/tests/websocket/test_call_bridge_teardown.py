@@ -62,6 +62,12 @@ class _LiveConnection:
 
     def __init__(self) -> None:
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        self.truncates: list[dict[str, Any]] = []
+
+        async def truncate(**kwargs: Any) -> None:
+            self.truncates.append(kwargs)
+
+        self.conversation = SimpleNamespace(item=SimpleNamespace(truncate=truncate))
 
     def push(self, type: str, **fields: Any) -> None:  # noqa: A002
         self._queue.put_nowait(SimpleNamespace(type=type, **fields))
@@ -1060,9 +1066,13 @@ class TestEndCallLetsTheGoodbyePlay:
 
     @pytest.mark.asyncio
     async def test_the_caller_cutting_in_over_the_goodbye_ends_it_at_once(
-        self, open_call: Any
+        self, open_call: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _LiveSession.goodbye_audio_ms = 6000
+        # The clear flushes what the carrier had queued, so nothing is left to wait
+        # for: the drain must not sit out the fallback tail. Made long here so that
+        # waiting it out cannot pass for a prompt hang-up, whatever the machine's load.
+        monkeypatch.setattr(telephony_ws, "FAREWELL_TAIL_S", 30.0)
         async with open_call.call() as call:
             session = _session()
             _end_the_call(session)
@@ -1070,10 +1080,11 @@ class TestEndCallLetsTheGoodbyePlay:
             session.connection.push("input_audio_buffer.speech_started")
             session.connection.push("response.done", response=SimpleNamespace(status="cancelled"))
 
-            frames = await _timed_frames(call, deadline_s=3.0)
+            frames = await _timed_frames(call, deadline_s=10.0)
 
             assert frames[-1][1] == "close", frames
-            assert frames[-1][0] < 1.5, f"held the line for the whole goodbye: {frames}"
+            assert frames[-1][0] < 5.0, f"held the line for the whole goodbye: {frames}"
+            assert session.connection.truncates, "the model was never told where it was cut"
 
     @pytest.mark.asyncio
     async def test_the_caller_hanging_up_during_the_goodbye_ends_at_once(
