@@ -24,6 +24,7 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Separator } from "@/components/ui/separator";
 import Link from "next/link";
+import { authFetch } from "@/lib/auth-session";
 
 interface Workspace {
   id: string;
@@ -523,13 +524,11 @@ export default function TestAgentPage() {
 
     try {
       const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-      const authToken = localStorage.getItem("access_token");
 
-      const response = await fetch(`${apiBase}/api/v1/realtime/transcript/${agentId}`, {
+      const response = await authFetch(`${apiBase}/api/v1/realtime/transcript/${agentId}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(authToken && { Authorization: `Bearer ${authToken}` }),
         },
         body: JSON.stringify({
           session_id: sessionIdRef.current,
@@ -620,13 +619,10 @@ export default function TestAgentPage() {
       // - For specific workspace: include workspace_id to use workspace API keys
       // - For "all" (admin mode): no workspace_id, uses user-level API keys
       const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-      const authToken = localStorage.getItem("access_token");
       const tokenUrl = isAdminMode
         ? `${apiBase}/api/v1/realtime/token/${selectedAgentId}`
         : `${apiBase}/api/v1/realtime/token/${selectedAgentId}?workspace_id=${selectedWorkspaceId}`;
-      const tokenResponse = await fetch(tokenUrl, {
-        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
-      });
+      const tokenResponse = await authFetch(tokenUrl);
 
       if (!tokenResponse.ok) {
         const errorText = await tokenResponse.text();
@@ -800,11 +796,10 @@ export default function TestAgentPage() {
 
             try {
               // Execute tool via backend API
-              const toolResponse = await fetch(`${apiBase}/api/v1/tools/execute`, {
+              const toolResponse = await authFetch(`${apiBase}/api/v1/tools/execute`, {
                 method: "POST",
                 headers: {
                   "Content-Type": "application/json",
-                  ...(authToken && { Authorization: `Bearer ${authToken}` }),
                 },
                 body: JSON.stringify({
                   tool_name: name,

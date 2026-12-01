@@ -755,6 +755,9 @@ curl -X POST https://api.YOUR-DOMAIN/api/v1/auth/users/42/enable  -H "Authorizat
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `ALLOW_PUBLIC_SIGNUP` | follows `DEBUG` | Whether anyone may create an account |
+| `COOKIE_DOMAIN` | unset | Parent domain of the dashboard and API hosts (`.example.com`). Required when they are different hosts: the session marker cookie must be visible to the dashboard server, which redirects `/dashboard/*` to login without it. The dashboard and API must be the same site (same registrable domain) |
+| `COOKIE_SECURE` | on unless `DEBUG` | Secure flag of the session cookies. Leave on behind HTTPS |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` / `REFRESH_TOKEN_EXPIRE_DAYS` | 15 / 7 | Access token and refresh-cookie lifetimes |
 | `ENABLE_API_DOCS` | follows `DEBUG` | Serve the interactive API documentation |
 | `METRICS_TOKEN` | unset | Bearer token required to read `/metrics` |
 | `TELNYX_WEBHOOK_MAX_AGE_SECONDS` | `300` | Oldest signed Telnyx webhook accepted |

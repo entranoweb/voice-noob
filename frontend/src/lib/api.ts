@@ -1,5 +1,5 @@
 import axios from "axios";
-import { handleUnauthorized } from "@/lib/auth-session";
+import { handleUnauthorized, refreshAccessToken, revokeServerSession } from "@/lib/auth-session";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -32,6 +32,7 @@ function safeRemoveItem(key: string): void {
 // Logout function - clears auth token and redirects to login
 export function logout(): void {
   safeRemoveItem("access_token");
+  revokeServerSession();
   try {
     // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- a full page load is the point: it drops every piece of client state along with the token. router.push() would keep a logged-out SPA alive.
     window.location.href = "/login";
@@ -59,7 +60,23 @@ api.interceptors.response.use(
   (response) => response,
   async (error) => {
     // Log authentication failures
-    if (error.response?.status === 401) {
+    const original: { _retried?: boolean; url?: string } | undefined = error.config;
+    if (
+      error.response?.status === 401 &&
+      original &&
+      !original._retried &&
+      !original.url?.includes("/auth/")
+    ) {
+      // The access token is short-lived: refresh once and repeat the request. The
+      // request interceptor attaches the new token.
+      const refreshed = await refreshAccessToken();
+      if (refreshed === "ok") {
+        original._retried = true;
+        return api(original);
+      }
+      if (refreshed === "unavailable") return Promise.reject(error);
+      handleUnauthorized();
+    } else if (error.response?.status === 401) {
       console.error("Authentication failed - redirecting to login", {
         endpoint: error.config?.url,
         status: error.response.status,

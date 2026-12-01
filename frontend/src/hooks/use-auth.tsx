@@ -3,7 +3,14 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { formatApiError } from "@/lib/api-errors";
-import { postLoginPath } from "@/lib/auth-session";
+import {
+  clearAccessToken,
+  hasSessionMarker,
+  postLoginPath,
+  refreshAccessToken,
+  revokeServerSession,
+  setAccessToken,
+} from "@/lib/auth-session";
 
 interface User {
   id: number;
@@ -38,9 +45,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setToken(storedToken);
       // Validate token by fetching user info
       void fetchUser(storedToken);
+    } else if (hasSessionMarker()) {
+      // Signed in before but the access token is gone (cleared storage, new browser
+      // profile sharing cookies): the refresh cookie can still bring the session back.
+      void restoreSession();
     } else {
       setIsLoading(false);
     }
+    // Runs once, on mount: the helpers below only close over stable setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Redirect logic
@@ -58,7 +71,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [token, isLoading, pathname, router]);
 
-  const fetchUser = async (accessToken: string) => {
+  const restoreSession = async () => {
+    if ((await refreshAccessToken()) === "ok") {
+      const restored = localStorage.getItem("access_token");
+      if (restored) {
+        setToken(restored);
+        await fetchUser(restored);
+        return;
+      }
+    }
+    setIsLoading(false);
+  };
+
+  const fetchUser = async (accessToken: string, retried = false): Promise<void> => {
     try {
       const response = await fetch(`${API_BASE}/api/v1/auth/me`, {
         headers: {
@@ -70,8 +95,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const userData = await response.json();
         setUser(userData);
       } else if (response.status === 401) {
-        // The server refused the token (expired or invalid): sign out.
-        localStorage.removeItem("access_token");
+        // The access token expired: one refresh, then ask again. Only a refused
+        // refresh signs the user out.
+        if (!retried) {
+          const refreshed = await refreshAccessToken();
+          const next = localStorage.getItem("access_token");
+          if (refreshed === "ok" && next) {
+            setToken(next);
+            return await fetchUser(next, true);
+          }
+          if (refreshed === "unavailable") return;
+        }
+        clearAccessToken();
         setToken(null);
       }
       // Any other failure (5xx, network) says nothing about the token. Keep it, so a
@@ -90,6 +125,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const response = await fetch(`${API_BASE}/api/v1/auth/login`, {
       method: "POST",
+      credentials: "include", // lets the API set the refresh cookie
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
       },
@@ -102,7 +138,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     const data = await response.json();
-    localStorage.setItem("access_token", data.access_token);
+    setAccessToken(data.access_token);
     setToken(data.access_token);
     await fetchUser(data.access_token);
     router.push(postLoginPath());
@@ -127,7 +163,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = () => {
-    localStorage.removeItem("access_token");
+    clearAccessToken();
+    revokeServerSession();
     setToken(null);
     setUser(null);
     router.push("/login");
