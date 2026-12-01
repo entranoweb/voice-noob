@@ -61,8 +61,10 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
   const queryClient = useQueryClient();
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedIframe, setCopiedIframe] = useState(false);
-  const [position, setPosition] = useState("bottom-right");
-  const [theme, setTheme] = useState("auto");
+  // null means "not overridden here": the saved value applies, and the script tag
+  // leaves the attribute out so the widget can use it.
+  const [positionOverride, setPositionOverride] = useState<string | null>(null);
+  const [themeOverride, setThemeOverride] = useState<string | null>(null);
   const [buttonText, setButtonText] = useState("Talk to us");
   const [isSaving, setIsSaving] = useState(false);
   const [productionUrl, setProductionUrl] = useState("");
@@ -79,6 +81,10 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
     },
     enabled: open,
   });
+
+  const saved = (embedSettings?.embed_settings ?? {}) as { position?: string; theme?: string };
+  const position = positionOverride ?? saved.position ?? "bottom-right";
+  const theme = themeOverride ?? saved.theme ?? "auto";
 
   // Initialize settings from embed settings
   useEffect(() => {
@@ -184,9 +190,7 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
 <script src="${baseUrl}/widget/v1/widget.js" defer></script>
 <voice-agent
   agent-id="${embedSettings.public_id}"
-  position="${position}"
-  theme="${theme}"
-></voice-agent>`;
+${positionOverride ? `  position="${positionOverride}"\n` : ""}${themeOverride ? `  theme="${themeOverride}"\n` : ""}></voice-agent>`;
   };
 
   const getIframeCode = () => {
@@ -238,7 +242,7 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label htmlFor="position">Position</Label>
-                <Select value={position} onValueChange={setPosition}>
+                <Select value={position} onValueChange={setPositionOverride}>
                   <SelectTrigger id="position">
                     <SelectValue placeholder="Select position" />
                   </SelectTrigger>
@@ -253,7 +257,7 @@ export function EmbedAgentDialog({ open, onOpenChange, agent }: EmbedAgentDialog
               </div>
               <div className="space-y-2">
                 <Label htmlFor="theme">Theme</Label>
-                <Select value={theme} onValueChange={setTheme}>
+                <Select value={theme} onValueChange={setThemeOverride}>
                   <SelectTrigger id="theme">
                     <SelectValue placeholder="Select theme" />
                   </SelectTrigger>

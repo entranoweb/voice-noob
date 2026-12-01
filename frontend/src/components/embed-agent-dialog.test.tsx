@@ -87,3 +87,14 @@ describe("EmbedAgentDialog allowed domains", () => {
     );
   });
 });
+
+describe("EmbedAgentDialog script tag", () => {
+  it("leaves out position and theme unless the user overrides them", async () => {
+    await openDialog([]);
+
+    const tag = await screen.findByText(/<voice-agent/);
+    expect(tag.textContent).toContain('agent-id="ag_test123"');
+    expect(tag.textContent).not.toContain("position=");
+    expect(tag.textContent).not.toContain("theme=");
+  });
+});
