@@ -34,7 +34,7 @@ def _int_env(name: str, default: int, minimum: int) -> int:
 # Rule of thumb: (2 x $num_cores) + 1 for I/O bound apps
 # For voice agents, we use fewer workers since each handles async I/O well
 workers = _int_env("GUNICORN_WORKERS", min(multiprocessing.cpu_count() * 2 + 1, 8), minimum=1)
-worker_class = "uvicorn.workers.UvicornWorker"
+worker_class = "uvicorn_worker.UvicornWorker"
 worker_connections = 1000
 
 
