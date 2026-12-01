@@ -33,6 +33,7 @@ from app.models.call_record import CallRecord
 from app.models.user import User
 
 AGENT_NUMBER = "+447700900123"
+ACTIVE_NUMBER = "+447700900789"
 CALLER_NUMBER = "+447700900456"
 TWILIO_TOKEN = "twilio-auth-token-for-inactive-tests"
 BASE = "https://voice.example.com"
@@ -72,6 +73,24 @@ async def env(test_engine: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         )
         await session.commit()
 
+    async with session_maker() as session:
+        session.add(
+            Agent(
+                id=uuid.uuid4(),
+                user_id=user.id,
+                name="Switched On",
+                system_prompt="You are a receptionist.",
+                is_active=True,
+                voice="shimmer",
+                language="en",
+                enabled_tools=[],
+                enable_transcript=True,
+                pricing_tier="starter",
+                phone_number_id=ACTIVE_NUMBER,
+            )
+        )
+        await session.commit()
+
     key = Ed25519PrivateKey.generate()
     public = base64.b64encode(
         key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
@@ -105,11 +124,11 @@ async def _rows(env: dict[str, Any]) -> int:
         return int(await session.scalar(select(func.count()).select_from(CallRecord)) or 0)
 
 
-def _params(call_id: str) -> dict[str, str]:
+def _params(call_id: str, to: str = AGENT_NUMBER) -> dict[str, str]:
     return {
         "CallSid": call_id,
         "From": CALLER_NUMBER,
-        "To": AGENT_NUMBER,
+        "To": to,
         "CallStatus": "ringing",
         "Direction": "inbound",
     }
@@ -157,3 +176,44 @@ async def test_twilio_inactive_agent_gets_spoken_hangup_and_no_row(env: dict[str
     assert response.status_code == 200
     _assert_spoken_hangup(response.text)
     assert await _rows(env) == 0
+
+
+def _telnyx_headers(env: dict[str, Any], body: bytes, ts: str) -> dict[str, str]:
+    sig = env["key"].sign(f"{ts}|".encode() + body)
+    return {
+        "content-type": "application/x-www-form-urlencoded",
+        "telnyx-signature-ed25519": base64.b64encode(sig).decode(),
+        "telnyx-timestamp": ts,
+    }
+
+
+@pytest.mark.asyncio
+async def test_telnyx_retry_of_the_refusal_gets_the_same_spoken_document(
+    env: dict[str, Any],
+) -> None:
+    """A lost response is retried by the carrier with the identical request; the
+    retry must hear the message too, not a 503 for lack of a stored document."""
+    body = _form(_params("v3:inactive-agent-retry"))
+    headers = _telnyx_headers(env, body, str(int(time.time())))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=BASE) as client:
+        first = await client.post("/webhooks/telnyx/voice", content=body, headers=headers)
+        second = await client.post("/webhooks/telnyx/voice", content=body, headers=headers)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    _assert_spoken_hangup(second.text)
+    assert second.text == first.text
+    assert await _rows(env) == 0
+
+
+@pytest.mark.asyncio
+async def test_telnyx_active_agent_still_gets_a_stream_and_a_row(env: dict[str, Any]) -> None:
+    body = _form(_params("v3:active-agent-call", to=ACTIVE_NUMBER))
+    headers = _telnyx_headers(env, body, str(int(time.time())))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=BASE) as client:
+        response = await client.post("/webhooks/telnyx/voice", content=body, headers=headers)
+
+    assert response.status_code == 200
+    assert "<Stream" in response.text
+    assert "token=" in response.text
+    assert await _rows(env) == 1
