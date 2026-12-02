@@ -76,6 +76,18 @@ class UserSettings(Base):
     telnyx_public_key: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="Telnyx public key"
     )
+    telnyx_account_sid: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Telnyx account UUID that owns the API key (outbound dialling); "
+        "falls back to TELNYX_ACCOUNT_SID",
+    )
+    telnyx_texml_application_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="TeXML application outbound calls run under; "
+        "falls back to TELNYX_TEXML_APPLICATION_ID",
+    )
     twilio_account_sid: Mapped[str | None] = mapped_column(
         String(255), nullable=True, comment="Twilio Account SID"
     )

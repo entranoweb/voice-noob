@@ -175,6 +175,18 @@ const API_KEY_PROVIDERS: ApiKeyProvider[] = [
         placeholder: "KEY...",
         settingsKey: "telnyx_api_key_set",
       },
+      {
+        name: "telnyx_account_sid",
+        label: "Account SID (outbound calls)",
+        placeholder: "Account UUID that owns the API key; blank uses the server default",
+        settingsKey: "telnyx_account_sid_set",
+      },
+      {
+        name: "telnyx_texml_application_id",
+        label: "TeXML Application ID (outbound calls)",
+        placeholder: "TeXML application id; blank uses the server default",
+        settingsKey: "telnyx_texml_application_id_set",
+      },
     ],
   },
   {
