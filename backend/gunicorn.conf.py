@@ -7,7 +7,7 @@ import multiprocessing
 import os
 from pathlib import Path
 
-from app.core.config import GUNICORN_GRACEFUL_TIMEOUT_S
+from app.core.config import gunicorn_graceful_timeout_s, settings
 from app.core.proxy import SETTING_NAME, trusted_proxy_ips
 
 # Server socket
@@ -34,7 +34,8 @@ def _int_env(name: str, default: int, minimum: int) -> int:
 # Rule of thumb: (2 x $num_cores) + 1 for I/O bound apps
 # For voice agents, we use fewer workers since each handles async I/O well
 workers = _int_env("GUNICORN_WORKERS", min(multiprocessing.cpu_count() * 2 + 1, 8), minimum=1)
-worker_class = "uvicorn_worker.UvicornWorker"
+# Same worker, but SIGTERM first drains live calls (app/core/drain_worker.py).
+worker_class = "app.core.drain_worker.DrainingUvicornWorker"
 worker_connections = 1000
 
 
@@ -48,13 +49,15 @@ max_requests_jitter = _int_env("GUNICORN_MAX_REQUESTS_JITTER", 1000, minimum=0)
 
 # Timeout configuration
 timeout = 120  # Longer timeout for voice WebSocket connections
-# Time a worker has to finish on shutdown, then it is killed. It covers, in
-# order, each live call's tool grace and database writes (CALL_TOOL_GRACE_S, 10 s
-# plus a few) and the registry drain (SHUTDOWN_DRAIN_TIMEOUT, 15 s). Settings
+# Time a worker has to finish on SIGTERM, then it is killed. It covers, in order,
+# the call drain (CALL_DRAIN_TIMEOUT_S: new calls refused, live calls left to
+# finish), then each live call's tool grace and database writes (CALL_TOOL_GRACE_S,
+# 10 s plus a few) and the registry drain (SHUTDOWN_DRAIN_TIMEOUT, 15 s). Settings
 # refuses a CALL_TOOL_GRACE_S / SHUTDOWN_DRAIN_TIMEOUT pair that does not fit in
-# it (app/core/config.py). The container's stop_grace_period in
-# docker-compose.prod.yml must exceed it.
-graceful_timeout = GUNICORN_GRACEFUL_TIMEOUT_S
+# the 40 s after the drain, and a drain above CALL_DRAIN_TIMEOUT_MAX_S
+# (app/core/config.py). The container's stop_grace_period in
+# docker-compose.prod.yml must exceed the largest value this can take.
+graceful_timeout = gunicorn_graceful_timeout_s(settings.CALL_DRAIN_TIMEOUT_S)
 keepalive = 5  # Keep connections alive for reuse
 
 # Reverse proxy. Which peers may say who the real client is (X-Forwarded-For),

@@ -61,7 +61,7 @@ from app.core.embed_session_limit import (
     release_session_slot,
     release_session_slot_by_id,
 )
-from app.core.limiter import limiter
+from app.core.limiter import limiter, require_rate_limit_store
 from app.core.limits import (
     MAX_DURATION_SECONDS,
     SHORT_TEXT_MAX_CHARS,
@@ -271,7 +271,11 @@ async def get_embed_frame_policy(
     return EmbedFramePolicyResponse(frame_ancestors=frame_ancestors(agent.allowed_domains))
 
 
-@router.post("/{public_id}/session", response_model=EmbedSessionResponse)
+@router.post(
+    "/{public_id}/session",
+    response_model=EmbedSessionResponse,
+    dependencies=[Depends(require_rate_limit_store)],
+)
 @limiter.limit("10/minute")
 async def create_embed_session(
     public_id: str,
@@ -697,7 +701,7 @@ async def end_embed_session(
     return Response(status_code=204)
 
 
-@router.post("/{public_id}/token")
+@router.post("/{public_id}/token", dependencies=[Depends(require_rate_limit_store)])
 @limiter.limit("10/minute")
 async def get_embed_ephemeral_token(  # noqa: PLR0912, PLR0915
     public_id: str,
@@ -956,7 +960,7 @@ class SaveTranscriptRequest(BaseModel):
     duration_seconds: int = Field(default=0, ge=0, le=MAX_DURATION_SECONDS)
 
 
-@router.post("/{public_id}/tool-call")
+@router.post("/{public_id}/tool-call", dependencies=[Depends(require_rate_limit_store)])
 @limiter.limit("120/minute")
 @limiter.limit("30/minute", key_func=_session_key)
 async def execute_embed_tool_call(
