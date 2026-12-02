@@ -71,7 +71,7 @@ from app.core.limits import (
 )
 from app.core.log_redaction import log_exception
 from app.core.ownership import agent_workspace_id
-from app.core.safe_errors import provider_failure_text, tool_failure
+from app.core.safe_errors import tool_failure
 from app.core.stream_token_use import claim_stream_token
 from app.db.session import DbScope, get_db, get_db_scope
 from app.models.agent import Agent
@@ -87,6 +87,11 @@ from app.services.realtime_models import (
 from app.services.tool_answers import ToolAnswers
 
 router = APIRouter(prefix="/api/public/embed", tags=["public-embed"])
+# What an anonymous visitor is told when the model cannot be reached. The
+# specific cause (a refused key, a spent quota) is the owner's to read on the
+# call record, not a stranger's to learn from the widget.
+EMBED_UNAVAILABLE_TEXT = "This assistant is unavailable right now. Please try again later."
+
 ws_router = APIRouter(prefix="/ws/public/embed", tags=["public-embed-ws"])
 logger = structlog.get_logger()
 
@@ -524,7 +529,7 @@ async def _serve_embed_socket(
     except RealtimeConnectError as e:
         log.error("embed_realtime_unavailable", error_code=e.code, status=e.status)  # noqa: TRY400
         with contextlib.suppress(Exception):
-            await websocket.send_json({"type": "error", "error": provider_failure_text(e.status)})
+            await websocket.send_json({"type": "error", "error": EMBED_UNAVAILABLE_TEXT})
     except Exception as e:
         log.exception("websocket_error", error=str(e))
         with contextlib.suppress(Exception):

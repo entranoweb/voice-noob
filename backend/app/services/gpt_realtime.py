@@ -69,6 +69,11 @@ class RealtimeConnectError(Exception):
         """The provider refused the workspace's credentials (401 or 403)."""
         return self.status in (401, 403)
 
+    @property
+    def account_error(self) -> bool:
+        """The account, not the key or the moment: quota, billing, termination."""
+        return self.code in _NON_RETRYABLE_RATE_LIMIT_CODES
+
 
 def _handshake_status(exc: BaseException) -> int | None:
     """HTTP status of a rejected handshake, or None for any other error.
@@ -95,18 +100,50 @@ def _handshake_error_code(exc: InvalidStatus) -> str:
     return f"handshake_http_{exc.response.status_code}"
 
 
-def _closed_during_setup(exc: ConnectionClosed) -> RealtimeConnectError:
-    """A socket the provider closed while the session was being configured.
+# Close reasons that are the provider being busy or down, not the account.
+_TRANSIENT_CLOSE_CODES = frozenset(
+    {"overloaded", "server_error", "rate_limit_exceeded", "service_unavailable"}
+)
 
-    The reason is the provider's own short word (``invalid_request_error.
-    invalid_api_key``); only its last dotted part, restricted to word
-    characters, is kept as the code. A refused key is a 401 for everything
-    downstream; any other close is a connection that did not hold.
+
+def _close_code(exc: ConnectionClosed) -> str | None:
+    """The provider's short word from a close reason, or None if there is none.
+
+    OpenAI closes with ``invalid_request_error.invalid_api_key``: only the last
+    dotted part, restricted to word characters, is kept, so nothing else the
+    provider put in the reason can reach a log, a row or a browser.
     """
     reason = exc.rcvd.reason if exc.rcvd is not None else ""
     word = reason.rsplit(".", 1)[-1]
-    code = word[:64] if re.fullmatch(r"\w+", word) else "ws_closed_during_setup"
-    return RealtimeConnectError(code, 401 if code == "invalid_api_key" else None)
+    return word[:64] if re.fullmatch(r"\w+", word) else None
+
+
+def provider_close_error(exc: ConnectionClosed) -> RealtimeConnectError | None:
+    """The connect error a provider's close stands for, if it names one.
+
+    A refused key is a 401; an account-level code (quota, billing) is a 429 that
+    ``account_error`` recognises; a busy or failing provider has no status.
+    A close that names none of these is not ours to classify: None.
+    """
+    code = _close_code(exc)
+    if code == "invalid_api_key":
+        return RealtimeConnectError(code, 401)
+    if code in _NON_RETRYABLE_RATE_LIMIT_CODES:
+        return RealtimeConnectError(code, 429)
+    if code in _TRANSIENT_CLOSE_CODES:
+        return RealtimeConnectError(code, None)
+    return None
+
+
+def _closed_during_setup(exc: ConnectionClosed) -> RealtimeConnectError:
+    """A socket the provider closed while the session was being configured.
+
+    Any close here is a connection that did not hold, so an unrecognised one is
+    still an error of ours to report, under the provider's word if it sent one.
+    """
+    return provider_close_error(exc) or RealtimeConnectError(
+        _close_code(exc) or "ws_closed_during_setup"
+    )
 
 
 def _is_retryable_handshake_error(exc: BaseException) -> bool:

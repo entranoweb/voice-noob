@@ -79,6 +79,10 @@ class _LiveConnection:
     def close(self) -> None:
         self._queue.put_nowait(_EOF)
 
+    def fail(self, error: BaseException) -> None:
+        """Raise ``error`` out of the receive loop, as a dropped socket does."""
+        self._queue.put_nowait(error)
+
     def __aiter__(self) -> Self:
         return self
 
@@ -86,6 +90,8 @@ class _LiveConnection:
         item = await self._queue.get()
         if item is _EOF:
             raise StopAsyncIteration
+        if isinstance(item, BaseException):
+            raise item
         return item
 
 

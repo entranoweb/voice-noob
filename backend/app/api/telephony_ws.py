@@ -55,6 +55,7 @@ import structlog
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from websockets.exceptions import ConnectionClosed
 
 from app.api.telephony import finish_call_from_stream
 from app.core.config import settings
@@ -90,6 +91,7 @@ from app.services.call_registry import (
 from app.services.gpt_realtime import (
     GPTRealtimeSession,
     RealtimeConnectError,
+    provider_close_error,
     provider_error_fields,
 )
 
@@ -403,6 +405,17 @@ def _carrier_disconnect_reason(disconnect: WebSocketDisconnect) -> TerminationRe
     return TerminationReason.CALLER_HANGUP
 
 
+# Ends that are a fault of ours or our provider's, not a conversation.
+_FAILURE_REASONS = frozenset(
+    {
+        TerminationReason.PIPELINE_ERROR,
+        TerminationReason.PROVIDER_AUTH_FAILED,
+        TerminationReason.PROVIDER_ACCOUNT_ERROR,
+        TerminationReason.PROVIDER_UNAVAILABLE,
+    }
+)
+
+
 def _our_side_failed(call_failed: bool, termination: TerminationReason) -> bool:
     """Whether the call ended through a fault of ours, as opposed to a conversation.
 
@@ -410,7 +423,7 @@ def _our_side_failed(call_failed: bool, termination: TerminationReason) -> bool:
     ``PIPELINE_ERROR`` (the model never became ready, a provider error, a server
     restart). Those are failed calls for the metrics and for the call's row.
     """
-    return call_failed or termination is TerminationReason.PIPELINE_ERROR
+    return call_failed or termination in _FAILURE_REASONS
 
 
 async def _close_call_record(
@@ -776,7 +789,11 @@ def _emit_call_trace(
                 )
             emitter.end(
                 status=TraceCallStatus.FAILED if failed else TraceCallStatus.COMPLETED,
-                termination_reason=(TerminationReason.PIPELINE_ERROR if failed else termination),
+                termination_reason=(
+                    termination
+                    if not failed or termination in _FAILURE_REASONS
+                    else TerminationReason.PIPELINE_ERROR
+                ),
                 duration_ms=call_duration_s * 1000.0,
                 end_time_ns=base_time_ns + int(call_duration_s * 1_000_000_000),
             )
@@ -825,10 +842,30 @@ def _record_transcript_event(
     return False
 
 
+def _receive_failure_reason(
+    error: Exception, log: Any, *, model_responded: bool
+) -> TerminationReason:
+    """Why the receive loop ended on an exception.
+
+    A provider close that names a refused key, the account or an outage, before
+    the model has said anything, is the same failure as a refused connect that
+    landed a moment later than the setup send. After the conversation is under
+    way every exception stays ``PIPELINE_ERROR``.
+    """
+    if isinstance(error, ConnectionClosed) and not model_responded:
+        classified = provider_close_error(error)
+        if classified is not None:
+            log.error("realtime_closed_before_response", error_code=classified.code)
+            return _connect_failure_reason(classified)
+    return TerminationReason.PIPELINE_ERROR
+
+
 def _connect_failure_reason(error: RealtimeConnectError) -> TerminationReason:
     """The fixed reason a refused Realtime handshake is recorded under."""
     if error.key_refused:
         return TerminationReason.PROVIDER_AUTH_FAILED
+    if error.account_error:
+        return TerminationReason.PROVIDER_ACCOUNT_ERROR
     return TerminationReason.PROVIDER_UNAVAILABLE
 
 
@@ -1922,6 +1959,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
     async def realtime_to_twilio() -> None:  # noqa: PLR0912, PLR0915
         """Forward audio from GPT Realtime to Twilio."""
+        model_responded = False
 
         try:
             if not realtime_session.connection:
@@ -1934,6 +1972,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
             async for event in realtime_session.connection:
                 event_type = event.type
+                model_responded = model_responded or event_type.startswith("response.")
                 event_count += 1
                 if event_type in ACTIVITY_EVENTS:
                     state.touch()
@@ -2082,7 +2121,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
         except Exception as e:
             log_exception(log, "realtime_to_twilio_error", e)
-            state.end(TerminationReason.PIPELINE_ERROR)
+            state.end(_receive_failure_reason(e, log, model_responded=model_responded))
         finally:
             await tools.cancel()
 
@@ -2508,6 +2547,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
     async def realtime_to_telnyx() -> None:  # noqa: PLR0912, PLR0915
         """Forward audio from GPT Realtime to Telnyx."""
+        model_responded = False
 
         try:
             if not realtime_session.connection:
@@ -2519,6 +2559,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
             async for event in realtime_session.connection:
                 event_type = event.type
+                model_responded = model_responded or event_type.startswith("response.")
                 if event_type in ACTIVITY_EVENTS:
                     state.touch()
 
@@ -2626,7 +2667,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
         except Exception as e:
             log_exception(log, "realtime_to_telnyx_error", e)
-            state.end(TerminationReason.PIPELINE_ERROR)
+            state.end(_receive_failure_reason(e, log, model_responded=model_responded))
         finally:
             await tools.cancel()
 
