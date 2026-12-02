@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import AuditAction, record_audit
 from app.core.config import (
@@ -68,17 +69,26 @@ async def ensure_first_admin(db: AsyncSession) -> None:
             is_superuser=True,
         )
         db.add(admin_user)
-        await db.flush()
-        await record_audit(
-            db,
-            AuditAction.ADMIN_BOOTSTRAP,
-            target_type="user",
-            target_id=str(admin_user.id),
-            details={"reason": "first start with no users"},
-        )
-        await db.commit()
-        logger.info("Created default admin user", name=settings.ADMIN_NAME)
-        return
+        try:
+            await db.flush()
+            await record_audit(
+                db,
+                AuditAction.ADMIN_BOOTSTRAP,
+                target_type="user",
+                target_id=str(admin_user.id),
+                details={"reason": "first start with no users"},
+            )
+            await db.commit()
+        except IntegrityError:
+            # Several workers start together and each saw an empty table. The
+            # unique index on users.email lets exactly one insert win; this is
+            # the loser. Nothing is wrong: the account exists. Carry on to the
+            # shipped-password check below, which reads the winner's row.
+            await db.rollback()
+            logger.info("First administrator already created by another worker")
+        else:
+            logger.info("Created default admin user", name=settings.ADMIN_NAME)
+            return
 
     if not production:
         return
