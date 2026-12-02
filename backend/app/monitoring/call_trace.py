@@ -83,6 +83,7 @@ class TerminationReason(StrEnum):
     SILENCE_TIMEOUT = "silence_timeout"
     MAX_DURATION = "max_duration"
     PIPELINE_ERROR = "pipeline_error"
+    AGENT_INACTIVE = "agent_inactive"
     UNKNOWN = "unknown"
 
 
