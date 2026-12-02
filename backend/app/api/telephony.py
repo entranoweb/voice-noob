@@ -60,6 +60,7 @@ from app.models.phone_number import PhoneNumber as PhoneNumberRecord
 from app.models.phone_number import PhoneNumberStatus
 from app.models.privacy_settings import PrivacySettings
 from app.models.workspace import AgentWorkspace
+from app.monitoring.call_trace import TerminationReason
 from app.monitoring.metrics import record_call_refused, record_redis_refusal
 from app.services import outbound_limits
 from app.services.call_admission import BUSY_DOCUMENT, webhook_at_capacity
@@ -1041,6 +1042,28 @@ async def _reserve_workspace_line(db: AsyncSession, workspace_id: uuid.UUID) -> 
         )
 
 
+async def _require_dialable_agent(db: AsyncSession, agent_id: str, user_id: int) -> None:
+    """404 for an agent the user does not own, 409 for one that is switched off.
+
+    Runs before any provider lookup, line reservation or row, so a refused dial
+    leaves nothing behind. An inactive agent would otherwise be dialled, and its
+    answer would only be closed 4003: the person called hears silence.
+    """
+    result = await db.execute(
+        select(Agent).where(
+            Agent.id == parse_uuid(agent_id, "Agent"),
+            Agent.user_id == user_id,  # Ensure user owns the agent
+        )
+    )
+    agent = result.scalar_one_or_none()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    if not agent.is_active:
+        raise HTTPException(
+            status_code=409, detail="This agent is inactive. Activate it before placing a call."
+        )
+
+
 @router.post(
     "/calls", response_model=CallResponse, dependencies=[Depends(require_rate_limit_store)]
 )
@@ -1079,17 +1102,7 @@ async def initiate_call(
     except ValueError as e:
         raise HTTPException(status_code=400, detail="Invalid workspace_id format") from e
 
-    # Load agent to get provider preference (verify user owns agent)
-    result = await db.execute(
-        select(Agent).where(
-            Agent.id == parse_uuid(call_request.agent_id, "Agent"),
-            Agent.user_id == current_user.id,  # Ensure user owns the agent
-        )
-    )
-    agent = result.scalar_one_or_none()
-
-    if not agent:
-        raise HTTPException(status_code=404, detail="Agent not found")
+    await _require_dialable_agent(db, call_request.agent_id, current_user.id)
 
     # Determine provider from agent's phone number configuration
     # Default to Telnyx if not specified
@@ -1639,6 +1652,41 @@ async def _claim_outbound_answer(
     return claim is not ReplayClaim.DUPLICATE, None
 
 
+INACTIVE_AGENT_DOCUMENT = """<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say>Sorry, this call cannot be taken right now. Goodbye.</Say>
+    <Hangup/>
+</Response>"""
+
+
+async def _refuse_inactive_outbound(
+    request: Request, provider: str, provider_call_id: str, db: AsyncSession
+) -> Response:
+    """An outbound call answered after its agent was switched off: say goodbye,
+    hang up, and end the row, which the stream door would otherwise leave
+    ``ringing`` (it closes 4003). Ending is idempotent: a retry finds the row
+    already ended and gets the same document."""
+    if provider_call_id:
+        await db.execute(
+            update(CallRecord)
+            .where(
+                CallRecord.provider == provider,
+                CallRecord.provider_call_id == provider_call_id,
+                CallRecord.direction == CallDirection.OUTBOUND.value,
+                CallRecord.ended_at.is_(None),
+            )
+            .values(
+                status=CallStatus.FAILED.value,
+                ended_at=datetime.now(UTC),
+                termination_reason=TerminationReason.AGENT_INACTIVE.value,
+            )
+        )
+        await db.commit()
+        mark_committed(request)
+    logger.warning("outbound_answer_for_inactive_agent", provider=provider)
+    return await _answer_response(request, INACTIVE_AGENT_DOCUMENT)
+
+
 @webhook_router.post(
     "/twilio/voice", dependencies=[Depends(release_claim_on_error)], response_class=HTMLResponse
 )
@@ -1883,6 +1931,8 @@ async def twilio_answer_webhook(
 
     log = logger.bind(webhook="twilio_answer", agent_id=agent_id, call_sid=call_sid)
     await _bind_campaign_record(request, "twilio", call_sid, db, owner.id if owner else None)
+    if owner is not None and not owner.is_active:
+        return await _refuse_inactive_outbound(request, "twilio", call_sid, db)
     won, lost_age = await _claim_outbound_answer(request, "twilio", call_sid, db)
     if not won:
         log.warning("outbound_answer_already_claimed")
@@ -2027,6 +2077,8 @@ async def telnyx_answer_webhook(
         call_control_id=event.call_id,
         wire_format=event.wire_format.value,
     )
+    if owner is not None and not owner.is_active:
+        return await _refuse_inactive_outbound(request, "telnyx", event.call_id, db)
     won, lost_age = await _claim_outbound_answer(request, "telnyx", event.call_id, db)
     if not won:
         log.warning("outbound_answer_already_claimed")
