@@ -826,6 +826,12 @@ async def start_campaign(
     if campaign.total_contacts == 0:
         raise HTTPException(status_code=400, detail="Cannot start campaign with no contacts")
 
+    if not campaign.agent.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail="This campaign's agent is inactive. Activate it before starting the campaign.",
+        )
+
     campaign.status = CampaignStatus.RUNNING.value
     if not campaign.started_at:
         campaign.started_at = datetime.now(UTC)
