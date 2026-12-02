@@ -253,11 +253,17 @@ class TestHealthEndpointIntegration:
     async def test_health_detailed_with_active_calls(
         self,
         authenticated_test_client: tuple[AsyncClient, User],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Test detailed health endpoint shows active call count."""
+        from app.core.config import settings
+
+        monkeypatch.setattr(settings, "METRICS_TOKEN", "scrape-secret")
         client, _user = authenticated_test_client
 
-        response = await client.get("/health/detailed")
+        response = await client.get(
+            "/health/detailed", headers={"Authorization": "Bearer scrape-secret"}
+        )
 
         # Accept 200 (healthy) or 503 (degraded - e.g., Redis unavailable in test env)
         assert response.status_code in (200, 503)
