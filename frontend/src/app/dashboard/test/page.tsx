@@ -25,6 +25,7 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Separator } from "@/components/ui/separator";
 import Link from "next/link";
+import { CompletedToolCalls, type HeldCall } from "@/lib/completed-tool-calls";
 
 interface Workspace {
   id: string;
@@ -282,6 +283,7 @@ export default function TestAgentPage() {
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   // Waits for the agent's goodbye after end_call, then ends the call.
   const farewellRef = useRef<FarewellEnder | null>(null);
+  const toolCallsRef = useRef(new CompletedToolCalls());
   const callTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // WebRTC resource refs for proper cleanup
@@ -427,6 +429,7 @@ export default function TestAgentPage() {
 
   const cleanup = useCallback(() => {
     farewellRef.current?.cancel();
+    toolCallsRef.current.clear();
     farewellRef.current = null;
     // Clear call timer
     if (callTimerRef.current) {
@@ -768,6 +771,74 @@ export default function TestAgentPage() {
         }
       };
 
+      const runToolCall = async (held: HeldCall) => {
+        const { call_id, name, arguments: argsJson } = held;
+        console.log("[WebRTC] Function call:", name, argsJson);
+
+        try {
+          // Execute tool via backend API
+          const toolResponse = await fetch(`${apiBase}/api/v1/tools/execute`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(authToken && { Authorization: `Bearer ${authToken}` }),
+            },
+            body: JSON.stringify({
+              tool_name: name,
+              arguments: JSON.parse(argsJson),
+              agent_id: selectedAgentId,
+            }),
+          });
+
+          const toolResult = await toolResponse.json();
+          console.log("[WebRTC] Tool result:", toolResult);
+
+          // end_call: the answer to this output is the goodbye. Watch for it
+          // before asking, so its response.created is not missed.
+          if (toolResult.action === "end_call") {
+            farewellRef.current?.cancel();
+            farewellRef.current = createFarewellEnder({
+              onEnd: () => {
+                void saveTranscript();
+                cleanup();
+                setConnectionStatus("idle");
+                setAudioStream(null);
+                setCallDuration(0);
+              },
+            });
+            farewellRef.current.start();
+          }
+
+          // Send function call output back to the model
+          const outputEvent = {
+            type: "conversation.item.create",
+            item: {
+              type: "function_call_output",
+              call_id: call_id,
+              output: JSON.stringify(toolResult),
+            },
+          };
+          dataChannel.send(JSON.stringify(outputEvent));
+
+          // Trigger response generation
+          const responseCreate = { type: "response.create" };
+          dataChannel.send(JSON.stringify(responseCreate));
+        } catch (toolError) {
+          console.error("[WebRTC] Tool execution error:", toolError);
+          // Send error output
+          const errorOutput = {
+            type: "conversation.item.create",
+            item: {
+              type: "function_call_output",
+              call_id: call_id,
+              output: JSON.stringify({ success: false, error: String(toolError) }),
+            },
+          };
+          dataChannel.send(JSON.stringify(errorOutput));
+          dataChannel.send(JSON.stringify({ type: "response.create" }));
+        }
+      };
+
       dataChannel.onmessage = async (event) => {
         try {
           const data = JSON.parse(event.data);
@@ -800,72 +871,16 @@ export default function TestAgentPage() {
               });
             }
           } else if (data.type === "response.function_call_arguments.done") {
-            // Handle function/tool call
-            const { call_id, name, arguments: argsJson } = data;
-            console.log("[WebRTC] Function call:", name, argsJson);
-
-            try {
-              // Execute tool via backend API
-              const toolResponse = await fetch(`${apiBase}/api/v1/tools/execute`, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  ...(authToken && { Authorization: `Bearer ${authToken}` }),
-                },
-                body: JSON.stringify({
-                  tool_name: name,
-                  arguments: JSON.parse(argsJson),
-                  agent_id: selectedAgentId,
-                }),
-              });
-
-              const toolResult = await toolResponse.json();
-              console.log("[WebRTC] Tool result:", toolResult);
-
-              // end_call: the answer to this output is the goodbye. Watch for it
-              // before asking, so its response.created is not missed.
-              if (toolResult.action === "end_call") {
-                farewellRef.current?.cancel();
-                farewellRef.current = createFarewellEnder({
-                  onEnd: () => {
-                    void saveTranscript();
-                    cleanup();
-                    setConnectionStatus("idle");
-                    setAudioStream(null);
-                    setCallDuration(0);
-                  },
-                });
-                farewellRef.current.start();
-              }
-
-              // Send function call output back to the model
-              const outputEvent = {
-                type: "conversation.item.create",
-                item: {
-                  type: "function_call_output",
-                  call_id: call_id,
-                  output: JSON.stringify(toolResult),
-                },
-              };
-              dataChannel.send(JSON.stringify(outputEvent));
-
-              // Trigger response generation
-              const responseCreate = { type: "response.create" };
-              dataChannel.send(JSON.stringify(responseCreate));
-            } catch (toolError) {
-              console.error("[WebRTC] Tool execution error:", toolError);
-              // Send error output
-              const errorOutput = {
-                type: "conversation.item.create",
-                item: {
-                  type: "function_call_output",
-                  call_id: call_id,
-                  output: JSON.stringify({ success: false, error: String(toolError) }),
-                },
-              };
-              dataChannel.send(JSON.stringify(errorOutput));
-              dataChannel.send(JSON.stringify({ type: "response.create" }));
+            // Held until its response completes: this event is also sent for an
+            // interrupted or cancelled response (see lib/completed-tool-calls).
+            const direct = toolCallsRef.current.hold(data);
+            if (direct) await runToolCall(direct);
+          } else if (data.type === "response.done") {
+            const { run, dropped } = toolCallsRef.current.settle(data);
+            for (const { call, reason } of dropped) {
+              console.warn("[WebRTC] tool_call_dropped_incomplete_response", call.name, reason);
             }
+            for (const call of run) await runToolCall(call);
           } else if (data.type === "error") {
             console.error("[WebRTC] Error event:", data);
             addTranscript("system", `Error: ${data.error?.message ?? "Unknown error"}`);

@@ -83,6 +83,7 @@ from app.services.realtime_models import (
     input_transcription,
     parse_client_secret,
     post_client_secret,
+    provider_error_message,
     realtime_model_for_tier,
 )
 from app.services.tool_answers import ToolAnswers
@@ -164,7 +165,7 @@ def embed_model_session_config(
             "silence_duration_ms": 200,
         },
     }
-    if (transcription := input_transcription()) is not None:
+    if (transcription := input_transcription(webrtc=True)) is not None:
         audio_input["transcription"] = transcription
     # The GA session shape, as `/v1/realtime/client_secrets` takes it: audio
     # settings under `audio.input` / `audio.output`, and `type` required.
@@ -906,6 +907,7 @@ async def get_embed_ephemeral_token(  # noqa: PLR0912, PLR0915
             "openai_token_error",
             status_code=response.status_code,
             response_length=len(response.text),
+            provider_message=provider_error_message(response),
         )
         # The provider's own words stay in the log. Its error can quote the
         # request back, and the request now carries the agent's instructions.

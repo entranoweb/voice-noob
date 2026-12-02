@@ -169,7 +169,7 @@ class TestMintedRequestIsGa:
         assert session["model"] == "gpt-realtime-2.1"
         assert session["audio"]["output"]["voice"] == "marin"
         assert session["audio"]["input"]["turn_detection"]["type"] == "server_vad"
-        assert session["audio"]["input"]["transcription"] == {"model": "gpt-transcribe"}
+        assert session["audio"]["input"]["transcription"] == {"model": "gpt-live-transcribe"}
         assert session["output_modalities"] == ["audio"]
 
     def test_the_dashboard_session_is_ga(self) -> None:
@@ -186,7 +186,7 @@ class TestMintedRequestIsGa:
     def test_no_transcription_block_when_none_is_configured(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(settings, "OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL", "")
+        monkeypatch.setattr(settings, "OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL", "")
         session = embed_model_session_config(model="m", voice="marin", instructions="x", tools=[])
         assert "transcription" not in session["audio"]["input"]
         _assert_valid_ga_body(build_client_secret_body(session))

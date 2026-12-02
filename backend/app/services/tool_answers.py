@@ -58,16 +58,20 @@ class ToolAnswers:
         self._answer_due = False
         self._answered_calls: list[str] = []
         self._user_speaking = False
+        # Calls whose arguments are done but whose response has not ended yet,
+        # by call_id; and every call_id ever started, so no call runs twice.
+        self._held: dict[str, Any] = {}
+        self._started_calls: set[str] = set()
 
     async def handle(self, event: Any) -> None:
         """Take what a server event means for tools and answers; ignore the rest."""
         event_type = getattr(event, "type", None)
         if event_type == "response.function_call_arguments.done":
-            self.start(event)
+            self.hold(event)
         elif event_type == "response.created":
             self.response_created()
         elif event_type == "response.done":
-            await self.response_done()
+            await self.response_done(event)
         elif event_type == "input_audio_buffer.speech_started":
             await self.speech_started()
         elif event_type == "input_audio_buffer.speech_stopped":
@@ -76,6 +80,76 @@ class ToolAnswers:
             error = getattr(event, "error", None)
             await self.provider_error(
                 getattr(error, "event_id", None), getattr(error, "code", None)
+            )
+
+    def hold(self, event: Any) -> None:
+        """Take a finished-arguments event; the tool runs only if its response completes.
+
+        ``response.function_call_arguments.done`` "also [is] emitted when a
+        Response is interrupted, incomplete, or cancelled" (OpenAI server-events
+        reference), so a caller's barge-in can produce one for a call the model
+        never finished deciding on. The call is held by ``call_id`` and released
+        by the ``response.done`` of ``event.response_id`` (``response_done``).
+
+        An event with no ``response_id`` cannot be tied to a response. The SDK
+        types it as required (``ResponseFunctionCallArgumentsDoneEvent``), so
+        this is not expected from the provider; it is logged and run as before.
+        """
+        call_id = str(getattr(event, "call_id", "") or "")
+        if call_id and (call_id in self._held or call_id in self._started_calls):
+            return  # the same call twice: it runs once
+        if not getattr(event, "response_id", None):
+            self._log.warning("tool_call_without_response_id", tool_call_id=call_id)
+            self.start(event)
+            return
+        self._held[call_id] = event
+
+    def _release_held(self, response_event: Any) -> None:
+        """Run the held calls of a finished response if it completed; drop them if not."""
+        response = getattr(response_event, "response", None)
+        if response is None or not self._held:
+            return
+        response_id = getattr(response, "id", None)
+        output = list(getattr(response, "output", None) or [])
+        item_status = {
+            str(getattr(item, "call_id", "")): getattr(item, "status", None)
+            for item in output
+            if getattr(item, "call_id", None)
+        }
+        status = getattr(response, "status", None)
+        for call_id, held in list(self._held.items()):
+            if response_id is not None:
+                mine = getattr(held, "response_id", None) == response_id
+            else:
+                mine = call_id in item_status
+            if not mine:
+                continue
+            del self._held[call_id]
+            item = item_status.get(call_id)
+            if status == "completed" and item in (None, "completed"):
+                self._started_calls.add(call_id)
+                self.start(held)
+                continue
+            reason = status if status != "completed" else f"item_{item}"
+            details = getattr(response, "status_details", None)
+            self._log.warning(
+                "tool_call_dropped_incomplete_response",
+                tool_call_id=call_id,
+                name=str(getattr(held, "name", "") or ""),
+                reason=reason,
+                detail=str(getattr(details, "reason", None) or ""),
+            )
+
+    def _drop_held(self, why: str) -> None:
+        """Teardown: nothing held is ever run, and nothing is left behind."""
+        held, self._held = self._held, {}
+        for call_id, event in held.items():
+            self._log.warning(
+                "tool_call_dropped_incomplete_response",
+                tool_call_id=call_id,
+                name=str(getattr(event, "name", "") or ""),
+                reason=why,
+                detail="",
             )
 
     def start(self, event: Any) -> None:
@@ -128,7 +202,10 @@ class ToolAnswers:
         self._stop_timer()
         self._on_response_created()
 
-    async def response_done(self) -> None:
+    async def response_done(self, event: Any = None) -> None:
+        # Released first: a tool counted as outstanding keeps the settle below
+        # from asking for an answer before it has finished.
+        self._release_held(event)
         self._response_active = False
         self._pending_id = None
         self._stop_timer()
@@ -298,6 +375,7 @@ class ToolAnswers:
         await self._cancel_tasks([])
 
     async def _cancel_tasks(self, extra: list[asyncio.Task[None]]) -> None:
+        self._drop_held("session_closed")
         tasks = [*self._tasks, *extra]
         if self._pending_timer is not None:
             tasks.append(self._pending_timer)

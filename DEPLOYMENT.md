@@ -235,6 +235,21 @@ Three things follow that are not settings.
 - **Deploy the frontend with the backend.** The widget page must send the
   signed session the backend now requires; an older page gets no tools and no
   transcript.
+- **Caller transcription model for browser and embed sessions.**
+  `OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL` (default
+  `gpt-live-transcribe`; empty: no caller transcript) is used for every session
+  the browser connects to over WebRTC: the dashboard test page, the embed widget
+  and `/api/v1/realtime/calls`. The phone bridge (WebSocket) keeps
+  `OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL` (default `gpt-transcribe`, which
+  OpenAI documents for Realtime sessions over WebSocket only). **Neither value
+  has been verified against a live session.** `gpt-live-transcribe` is the model
+  OpenAI's browser transcription example uses, but that example is a
+  transcription-only session, and the guide says the model does not support
+  `server_vad`, which these conversation sessions set; the model pages also list
+  the plain Realtime endpoint as not supported. If the test page or widget
+  fails to start after a deploy, the backend log carries `openai_token_error`
+  with the provider's own message. To switch, set the one variable to another
+  transcription model (or empty for none) and redeploy; nothing else changes.
 
 ### Credential encryption key
 
