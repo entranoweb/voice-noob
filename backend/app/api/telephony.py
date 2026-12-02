@@ -1374,6 +1374,13 @@ def _is_terminal(call_record: CallRecord) -> bool:
     return call_record.status in _TERMINAL_STATUSES or call_record.ended_at is not None
 
 
+NO_AGENT_DOCUMENT = """<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say>Sorry, no agent is configured for this number. Goodbye.</Say>
+    <Hangup/>
+</Response>"""
+
+
 async def _duplicate_answer(request: Request) -> Response:
     """An identical request inside the token lifetime gets the first document
     (a genuine retry whose first response was lost). With no stored document it
@@ -1688,17 +1695,12 @@ async def twilio_voice_webhook(
 
     agent_id = str(agent.id) if agent else None
 
-    if not agent:
+    # An inactive agent is answered like no agent: its stream would only be
+    # closed 4003, leaving the caller in silence and a row stuck in ringing.
+    if not agent or not agent.is_active:
         log.warning("no_agent_for_number", to_number=redact_phone(to_number))
         # Return TwiML that says no agent is available
-        return Response(
-            content="""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-    <Say>Sorry, no agent is configured for this number. Goodbye.</Say>
-    <Hangup/>
-</Response>""",
-            media_type="application/xml",
-        )
+        return await _answer_response(request, NO_AGENT_DOCUMENT)
 
     existing_age = await _existing_call_age("twilio", call_sid, db)
     if existing_age is not None:
@@ -1958,16 +1960,10 @@ async def telnyx_voice_webhook(
 
     agent_id = str(agent.id) if agent else None
 
-    if not agent:
+    # An inactive agent is answered like no agent (see twilio_voice_webhook).
+    if not agent or not agent.is_active:
         log.warning("no_agent_for_number", to_number=redact_phone(event.to_number))
-        return Response(
-            content="""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-    <Say>Sorry, no agent is configured for this number. Goodbye.</Say>
-    <Hangup/>
-</Response>""",
-            media_type="application/xml",
-        )
+        return await _answer_response(request, NO_AGENT_DOCUMENT)
 
     existing_age = await _existing_call_age("telnyx", event.call_id, db)
     if existing_age is not None:
