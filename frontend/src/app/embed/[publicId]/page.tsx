@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { Mic, MicOff, X, Phone } from "lucide-react";
 import { useParams, useSearchParams } from "next/navigation";
+import { createFarewellEnder, type FarewellEnder } from "@/lib/end-call-farewell";
 import { embedTokenHeaders, endEmbedLease } from "@/lib/embed-token-request";
 
 interface AgentConfig {
@@ -115,6 +116,9 @@ export default function EmbedPage() {
     audioStream: null,
     audioElement: null,
   });
+
+  // Waits for the agent's goodbye after end_call, then ends the session.
+  const farewellRef = useRef<FarewellEnder | null>(null);
 
   // Audio analysis refs
   const audioRef = useRef<AudioResources>({
@@ -356,6 +360,8 @@ export default function EmbedPage() {
 
   // Cleanup function
   const cleanup = useCallback(() => {
+    farewellRef.current?.cancel();
+    farewellRef.current = null;
     // A session that ends without going through saveTranscript (connection lost,
     // start failed) still frees its slot; the server treats a repeat as a no-op.
     endEmbedLease(publicId, sessionTokenRef.current, embedParentHeaders());
@@ -650,6 +656,14 @@ export default function EmbedPage() {
 
           const result = (await response.json()) as Record<string, unknown>;
 
+          // end_call: the answer to this output is the goodbye. Watch for it
+          // before asking, so its response.created is not missed.
+          if (result.action === "end_call") {
+            farewellRef.current?.cancel();
+            farewellRef.current = createFarewellEnder({ onEnd: () => endSession() });
+            farewellRef.current.start();
+          }
+
           // Send tool result back to OpenAI
           if (dataChannel.readyState === "open") {
             dataChannel.send(
@@ -665,14 +679,6 @@ export default function EmbedPage() {
 
             // Trigger response generation after tool result
             dataChannel.send(JSON.stringify({ type: "response.create" }));
-          }
-
-          // Handle call control actions (matching test page behavior)
-          if (result.action === "end_call") {
-            // Wait for the AI to finish its farewell, then end the session
-            setTimeout(() => {
-              endSession();
-            }, 3000); // 3 second delay for farewell
           }
         } catch (err) {
           // Send error result back to OpenAI
@@ -698,6 +704,7 @@ export default function EmbedPage() {
       dataChannel.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
+          farewellRef.current?.handleEvent(data.type as string);
 
           // Track agent state based on events
           if (data.type === "input_audio_buffer.speech_started") {
