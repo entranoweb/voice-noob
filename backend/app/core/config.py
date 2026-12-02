@@ -190,8 +190,17 @@ class Settings(BaseSettings):
     # Security
     SECRET_KEY: str = INSECURE_DEFAULT_SECRET_KEY
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    # Short on purpose: the access token is a bearer credential the browser
+    # keeps in localStorage. The refresh cookie (below) is what keeps a session
+    # signed in across it.
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    # Cookies set at login. COOKIE_SECURE unset follows DEBUG (Secure whenever
+    # DEBUG is off). COOKIE_DOMAIN is needed when the dashboard and the API are
+    # on sibling hosts (app.example.com / api.example.com): set it to the shared
+    # parent (".example.com") so the frontend server can see the session marker.
+    COOKIE_SECURE: bool | None = None
+    COOKIE_DOMAIN: str | None = None
     # Accept carrier webhooks that carry no verifiable signature. Off by default
     # and meant to stay off: it exists so a local rehearsal without a carrier key
     # is a deliberate, named choice instead of a side effect of DEBUG. With it on,
@@ -568,6 +577,13 @@ class Settings(BaseSettings):
         if self.ALLOW_PUBLIC_SIGNUP is None:
             return self.DEBUG
         return self.ALLOW_PUBLIC_SIGNUP
+
+    @property
+    def cookie_secure(self) -> bool:
+        """Whether session cookies carry the Secure flag."""
+        if self.COOKIE_SECURE is None:
+            return not self.DEBUG
+        return self.COOKIE_SECURE
 
     @property
     def webhook_replay_fail_closed(self) -> bool:

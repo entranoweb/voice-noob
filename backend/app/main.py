@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from app.api import (
@@ -35,7 +34,7 @@ from app.api import settings as settings_api
 from app.api.telephony import twilio_timeout_handler
 from app.core.config import InsecureDefaultCredentialsError, settings
 from app.core.first_admin import ensure_first_admin
-from app.core.limiter import limiter
+from app.core.limiter import limiter, rate_limit_exceeded_handler
 from app.core.log_redaction import install_stdlib_redaction
 from app.core.logging_setup import configure_logging
 from app.core.proxy import SETTING_NAME as PROXY_SETTING_NAME
@@ -225,7 +224,7 @@ app = FastAPI(
 
 # Add rate limiting
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
+app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)  # type: ignore[arg-type]
 app.add_exception_handler(TwilioTimeoutError, twilio_timeout_handler)
 
 # Add request tracing middleware (runs first, wraps everything)

@@ -26,6 +26,7 @@ from app.core.call_ref import mint_call_ref
 from app.core.config import settings
 from app.core.log_redaction import log_exception, redact_phone
 from app.db.session import AsyncSessionLocal
+from app.models.agent import Agent
 from app.models.call_record import CallDirection, CallRecord, CallStatus
 from app.models.campaign import (
     Campaign,
@@ -538,6 +539,9 @@ class CampaignWorker:
             campaign_name=campaign.name,
         )
 
+        if not await self._agent_can_take_calls(campaign, db, log):
+            return
+
         # Check if within calling hours
         if not self._is_within_calling_hours(campaign):
             log.debug("Outside calling hours")
@@ -596,6 +600,35 @@ class CampaignWorker:
             if hasattr(telephony_service, "close"):
                 await telephony_service.close()
 
+    async def _agent_can_take_calls(
+        self, campaign: Campaign, db: AsyncSession, log: structlog.stdlib.BoundLogger
+    ) -> bool:
+        """False, with the campaign paused, when its agent is inactive or gone.
+
+        Checked before anything is claimed or dialled. An inactive agent's calls
+        are answered with a goodbye and hung up (its stream door closes 4003), so
+        dialling on would ring real people and spend each contact's attempts.
+        Contacts stay pending and untouched; an operator reactivates the agent and
+        starts the campaign again. Only a still-running campaign is paused, so a
+        concurrent stop is not overwritten.
+        """
+        agent = await db.get(Agent, campaign.agent_id)
+        if agent is not None and agent.is_active:
+            return True
+        reason = "agent is missing" if agent is None else "agent is inactive"
+        await db.execute(
+            update(Campaign)
+            .where(Campaign.id == campaign.id, Campaign.status == CampaignStatus.RUNNING.value)
+            .values(
+                status=CampaignStatus.PAUSED.value,
+                last_error=f"Paused: the campaign's {reason}. Activate it, then start the campaign.",
+                last_error_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+        log.warning("campaign_paused_agent_inactive", campaign_id=str(campaign.id), reason=reason)
+        return False
+
     def _is_within_calling_hours(self, campaign: Campaign) -> bool:
         """Check if current time is within campaign calling hours.
 
@@ -605,17 +638,18 @@ class CampaignWorker:
         Returns:
             True if within calling hours, False otherwise
         """
-        # If no calling hours configured, always allow
-        if not campaign.calling_hours_start or not campaign.calling_hours_end:
-            return True
-
         # Get current time in campaign timezone
         tz = pytz.timezone(campaign.timezone or "UTC")
         now = datetime.now(tz)
 
-        # Check day of week (0=Monday, 6=Sunday)
+        # Day restriction (0=Monday, 6=Sunday) applies whether or not hours are set.
+        # None and [] both mean every day.
         if campaign.calling_days and now.weekday() not in campaign.calling_days:
             return False
+
+        # If no calling hours configured, any time of an allowed day is fine
+        if not campaign.calling_hours_start or not campaign.calling_hours_end:
+            return True
 
         # Check time
         current_time = now.time()

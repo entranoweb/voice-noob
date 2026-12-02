@@ -255,7 +255,9 @@ real deployment. Telnyx must be able to POST *into* it.
 | `DEBUG=false` | See above |
 | `TELNYX_API_KEY` | Only needed for outbound calls and the number-purchase flow. The inbound path does not use it |
 
-Health: `/health`, `/health/db`, `/health/redis`, `/health/ready`, `/health/live`.
+Health, public: `/health`, `/health/db`, `/health/redis`, `/health/ready`, `/health/live`
+(`db` and `redis` return a status only). `/health/detailed` and `/health/loop-lag`
+need `Authorization: Bearer $METRICS_TOKEN` and answer 404 without it.
 Check `/health/ready` before dialling — a failed Redis or Postgres shows up
 there rather than in the middle of a call.
 

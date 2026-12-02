@@ -17,6 +17,7 @@ from app.core.limiter import limiter
 from app.core.limits import NOTES_MAX_CHARS, enforce_caps_on_update
 from app.core.log_redaction import redact_phone
 from app.core.ownership import get_owned_agent, number_variants, parse_uuid
+from app.core.phone import E164Number
 from app.db.session import get_db
 from app.models.phone_number import PhoneNumber, PhoneNumberStatus
 from app.models.workspace import Workspace
@@ -98,7 +99,7 @@ class PhoneNumberListResponse(BaseModel):
 class CreatePhoneNumberRequest(BaseModel):
     """Request to register a phone number."""
 
-    phone_number: str
+    phone_number: E164Number
     friendly_name: str | None = None
     provider: str = "telnyx"
     provider_id: str

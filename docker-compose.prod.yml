@@ -138,6 +138,9 @@ services:
       # Whether strangers may create accounts. Closed unless set to true; the
       # administrator creates accounts at POST /api/v1/auth/users.
       ALLOW_PUBLIC_SIGNUP: ${ALLOW_PUBLIC_SIGNUP:-false}
+      # Session cookies. COOKIE_DOMAIN must be the parent domain shared by the dashboard
+      # and API hosts (for example .example.com) or the dashboard gate never sees a session.
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
       # /docs, /redoc and /openapi.json. Off unless set to true.
       ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
       # Bearer token a scraper presents to read /metrics. Empty: /metrics

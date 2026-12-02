@@ -248,6 +248,10 @@ class TestingSummaryResponse(BaseModel):
     last_run_at: datetime | None
 
 
+# test_scenarios.tags is varchar(50)[]; a longer tag would be a 500 from the database.
+TAG_MAX_CHARS = 50
+
+
 class TestScenarioCreate(BaseModel):
     """Create test scenario request."""
 
@@ -263,7 +267,7 @@ class TestScenarioCreate(BaseModel):
     expected_tool_calls: BoundedDictList | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     success_criteria: BoundedDict
     workspace_id: str | None = None
-    tags: list[Annotated[str, StringConstraints(max_length=SHORT_TEXT_MAX_CHARS)]] | None = Field(
+    tags: list[Annotated[str, StringConstraints(max_length=TAG_MAX_CHARS)]] | None = Field(
         default=None, max_length=MAX_LIST_ITEMS
     )
 
@@ -300,7 +304,7 @@ UPDATE_SCENARIO_CAPS: dict[str, Any] = {
     "expected_tool_calls": Annotated[BoundedDictList, Field(max_length=MAX_LIST_ITEMS)],
     "success_criteria": BoundedDict,
     "tags": Annotated[
-        list[Annotated[str, StringConstraints(max_length=SHORT_TEXT_MAX_CHARS)]],
+        list[Annotated[str, StringConstraints(max_length=TAG_MAX_CHARS)]],
         Field(max_length=MAX_LIST_ITEMS),
     ],
 }

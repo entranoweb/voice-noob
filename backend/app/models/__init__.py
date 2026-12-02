@@ -14,6 +14,7 @@ from app.models.compliance_run import ComplianceRun
 from app.models.contact import Contact
 from app.models.phone_number import PhoneNumber
 from app.models.privacy_settings import ConsentRecord, PrivacySettings
+from app.models.refresh_token import RefreshToken
 from app.models.test_scenario import TestRun, TestScenario
 from app.models.user import User
 from app.models.user_integration import UserIntegration
@@ -38,6 +39,7 @@ __all__ = [
     "Contact",
     "PhoneNumber",
     "PrivacySettings",
+    "RefreshToken",
     "TestRun",
     "TestScenario",
     "User",

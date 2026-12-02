@@ -10,6 +10,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.limits import (
     DESCRIPTION_MAX_CHARS,
@@ -18,6 +19,7 @@ from app.core.limits import (
     enforce_caps_on_update,
 )
 from app.core.ownership import get_owned_agent, get_owned_workspace
+from app.core.phone import validate_e164
 from app.db.session import get_db
 from app.models.campaign import (
     CallDisposition,
@@ -110,6 +112,20 @@ class CampaignResponse(BaseModel):
     updated_at: datetime
 
 
+def _validate_calling_days(v: list[int] | None) -> list[int] | None:
+    """Days must be 0-6 (Monday=0); returned sorted and without duplicates.
+
+    Shared by create and update: a day outside 0-6 never matches a weekday, so a
+    campaign holding one would silently never dial.
+    """
+    if v is None:
+        return v
+    for day in v:
+        if not (MIN_CALLING_DAY <= day <= MAX_CALLING_DAY):
+            raise ValueError("Calling days must be 0-6 (Monday=0, Sunday=6)")
+    return sorted(set(v))
+
+
 class CampaignCreate(BaseModel):
     """Campaign creation schema."""
 
@@ -157,10 +173,7 @@ class CampaignCreate(BaseModel):
     @classmethod
     def validate_phone(cls, v: str) -> str:
         """Validate phone number format."""
-        v = v.strip()
-        if not v:
-            raise ValueError("Phone number cannot be empty")
-        return v
+        return validate_e164(v)
 
     @field_validator("calls_per_minute")
     @classmethod
@@ -199,12 +212,7 @@ class CampaignCreate(BaseModel):
     @classmethod
     def validate_calling_days(cls, v: list[int] | None) -> list[int] | None:
         """Validate calling days (0-6 for Mon-Sun)."""
-        if v is None:
-            return v
-        for day in v:
-            if not (MIN_CALLING_DAY <= day <= MAX_CALLING_DAY):
-                raise ValueError("Calling days must be 0-6 (Monday=0, Sunday=6)")
-        return sorted(set(v))  # Remove duplicates and sort
+        return _validate_calling_days(v)
 
 
 class CampaignUpdate(BaseModel):
@@ -225,6 +233,18 @@ class CampaignUpdate(BaseModel):
     max_concurrent_calls: int | None = None
     max_attempts_per_contact: int | None = None
     retry_delay_minutes: int | None = None
+
+    @field_validator("from_phone_number")
+    @classmethod
+    def validate_from_phone(cls, v: str | None) -> str | None:
+        """Validate the caller id as E.164 when it is being changed."""
+        return None if v is None else validate_e164(v)
+
+    @field_validator("calling_days")
+    @classmethod
+    def validate_calling_days(cls, v: list[int] | None) -> list[int] | None:
+        """Validate calling days (0-6 for Mon-Sun), as on create."""
+        return _validate_calling_days(v)
 
 
 class AddContactsRequest(BaseModel):
@@ -808,6 +828,25 @@ async def remove_contact_from_campaign(
 # =============================================================================
 
 
+async def require_telephony(campaign: Campaign, db: AsyncSession) -> None:
+    """Refuse (400) when the campaign's workspace has nothing to dial with.
+
+    The worker dials with the campaign's own workspace credentials and has no
+    one to tell if there are none: refuse here, where the operator is looking.
+    """
+    keys = await get_user_api_keys(campaign.user_id, db, workspace_id=campaign.workspace_id)
+    has_telnyx = bool(keys and keys.telnyx_api_key)
+    has_twilio = bool(keys and keys.twilio_account_sid and keys.twilio_auth_token)
+    if not (has_telnyx or has_twilio):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This workspace has no telephony credentials. Add Telnyx or Twilio "
+                "credentials in Settings, then start the campaign."
+            ),
+        )
+
+
 @router.post("/{campaign_id}/start", response_model=CampaignResponse)
 async def start_campaign(
     campaign_id: str,
@@ -825,6 +864,14 @@ async def start_campaign(
 
     if campaign.total_contacts == 0:
         raise HTTPException(status_code=400, detail="Cannot start campaign with no contacts")
+
+    if not campaign.agent.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail="This campaign's agent is inactive. Activate it before starting the campaign.",
+        )
+
+    await require_telephony(campaign, db)
 
     campaign.status = CampaignStatus.RUNNING.value
     if not campaign.started_at:
@@ -893,6 +940,8 @@ async def restart_campaign(
             status_code=400,
             detail=f"Can only restart completed or canceled campaigns (current: {campaign.status})",
         )
+
+    await require_telephony(campaign, db)
 
     # Reset contacts that weren't successfully completed back to pending
     # This includes: failed, no_answer, busy, skipped, and calling (stuck) statuses

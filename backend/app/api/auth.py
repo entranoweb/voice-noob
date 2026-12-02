@@ -6,7 +6,8 @@ from typing import Self
 import bcrypt
 import jwt
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, model_validator
 from pydantic_core import PydanticCustomError
@@ -20,6 +21,14 @@ from app.core.limiter import limiter, require_rate_limit_store
 from app.core.password_policy import password_problem
 from app.db.session import get_db
 from app.models.user import User
+from app.services.refresh_tokens import (
+    ConcurrentRefreshError,
+    InvalidRefreshTokenError,
+    issue_refresh_token,
+    purge_expired_refresh_tokens,
+    revoke_refresh_family,
+    rotate_refresh_token,
+)
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 logger = structlog.get_logger()
@@ -123,6 +132,42 @@ def create_access_token(subject: str | int, expires_delta: timedelta | None = No
 
 
 # =============================================================================
+# Session cookies
+# =============================================================================
+
+REFRESH_COOKIE = "synthiq_refresh"
+# Not a credential: it only says "this browser has a session", so the frontend
+# server can send a signed-out visitor to /login. The API stays the authority.
+SESSION_MARKER_COOKIE = "synthiq_session"
+REFRESH_COOKIE_PATH = "/api/v1/auth"
+
+
+def _set_session_cookies(response: Response, refresh_token: str) -> None:
+    max_age = settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400
+    common = {
+        "max_age": max_age,
+        "secure": settings.cookie_secure,
+        "samesite": "lax",
+        "domain": settings.COOKIE_DOMAIN or None,
+    }
+    response.set_cookie(
+        REFRESH_COOKIE,
+        refresh_token,
+        httponly=True,
+        path=REFRESH_COOKIE_PATH,
+        **common,  # type: ignore[arg-type]
+    )
+    response.set_cookie(SESSION_MARKER_COOKIE, "1", httponly=False, path="/", **common)  # type: ignore[arg-type]
+
+
+def _clear_session_cookies(response: Response) -> None:
+    response.delete_cookie(
+        REFRESH_COOKIE, path=REFRESH_COOKIE_PATH, domain=settings.COOKIE_DOMAIN or None
+    )
+    response.delete_cookie(SESSION_MARKER_COOKIE, path="/", domain=settings.COOKIE_DOMAIN or None)
+
+
+# =============================================================================
 # Auth Endpoints
 # =============================================================================
 
@@ -212,6 +257,7 @@ async def _create_user(
 @limiter.limit("10/minute")  # Strict rate limit to prevent brute force attacks
 async def login(
     request: Request,  # Required for rate limiter
+    response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
@@ -258,6 +304,8 @@ async def login(
         )
 
     access_token = create_access_token(user.id)
+    await purge_expired_refresh_tokens(db, user.id)
+    _set_session_cookies(response, await issue_refresh_token(db, user.id))
     await record_audit(
         db,
         AuditAction.LOGIN_SUCCESS,
@@ -270,6 +318,61 @@ async def login(
     log.info("login_success", user_id=user.id)
 
     return TokenResponse(access_token=access_token)
+
+
+def _session_expired() -> JSONResponse:
+    """401 that also drops the browser's session cookies."""
+    expired = JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": "Session expired"}
+    )
+    _clear_session_cookies(expired)
+    return expired
+
+
+@router.post(
+    "/refresh", response_model=TokenResponse, dependencies=[Depends(require_rate_limit_store)]
+)
+@limiter.limit("30/minute")  # Generous: one call per tab per 15 minutes is normal
+async def refresh(
+    request: Request,  # Required for rate limiter
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
+) -> TokenResponse | JSONResponse:
+    """Trade the refresh cookie for a new access token and a new refresh cookie.
+
+    The cookie is single-use: replaying a spent one revokes the whole login.
+    """
+    if not refresh_token:
+        return _session_expired()
+    try:
+        user_id, next_token = await rotate_refresh_token(db, refresh_token)
+    except ConcurrentRefreshError:
+        # Another tab spent this cookie a moment ago; its response carries the new one.
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT, content={"detail": "Refresh in progress"}
+        )
+    except InvalidRefreshTokenError:
+        return _session_expired()
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if user is None or not user.is_active:
+        await revoke_refresh_family(db, next_token)
+        return _session_expired()
+    await db.commit()
+    _set_session_cookies(response, next_token)
+    return TokenResponse(access_token=create_access_token(user.id))
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
+) -> None:
+    """End this browser's session: revoke its refresh family and clear the cookies."""
+    if refresh_token:
+        await revoke_refresh_family(db, refresh_token)
+    _clear_session_cookies(response)
 
 
 @router.get("/me", response_model=UserResponse)
