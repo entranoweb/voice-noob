@@ -22,6 +22,7 @@ from app.api.embed import EMBED_UNAVAILABLE_TEXT
 from app.core.embed_session import DIRECT, mint_embed_session
 from app.main import app
 from app.models.call_record import CallStatus
+from app.monitoring.call_trace import CallStatus as TraceCallStatus
 from app.monitoring.call_trace import TerminationReason
 from app.monitoring.call_trace_emitter import CallTraceEmitter
 from app.services.gpt_realtime import RealtimeConnectError
@@ -140,6 +141,35 @@ class TestACloseAfterTheSetupSendIsClassifiedToo:
         assert record.status == CallStatus.FAILED.value
         assert record.termination_reason == "pipeline_error"
 
+    @pytest.mark.parametrize(
+        "caller_event",
+        [
+            "input_audio_buffer.speech_started",
+            "input_audio_buffer.speech_stopped",
+            "conversation.item.created",
+            "conversation.item.input_audio_transcription.completed",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_caller_who_spoke_first_is_not_a_provider_failure(
+        self,
+        open_call: Any,  # noqa: F811
+        caller_event: str,
+    ) -> None:
+        """The caller talked, then the provider dropped: the call had connected."""
+        async with open_call.call() as call:
+            session = _session()
+            await asyncio.sleep(0.2)
+            session.connection.push("session.updated")
+            session.connection.push(caller_event)
+            session.connection.fail(_close("server_error.overloaded"))
+            await _carrier_closed(call, deadline_s=3.0)
+        await asyncio.sleep(0.2)
+
+        record = await open_call.record()
+        assert record.status == CallStatus.FAILED.value
+        assert record.termination_reason == "pipeline_error"
+
 
 @pytest.mark.parametrize("open_call", ["telnyx"], indirect=True)
 class TestTheTraceSpanAgreesWithTheRow:
@@ -169,6 +199,36 @@ class TestTheTraceSpanAgreesWithTheRow:
         record = await open_call.record()
         assert record.termination_reason == "provider_auth_failed"
         assert ended == [TerminationReason.PROVIDER_AUTH_FAILED]
+
+    @pytest.mark.asyncio
+    async def test_a_close_in_the_receive_loop_is_a_failed_span_too(
+        self,
+        open_call: Any,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        ended: list[dict[str, Any]] = []
+
+        class _Recording(CallTraceEmitter):
+            def end(self, **kwargs: Any) -> None:
+                if "termination_reason" in kwargs:
+                    ended.append(kwargs)
+                super().end(**kwargs)
+
+        monkeypatch.setattr(telephony_ws, "CallTraceEmitter", _Recording)
+        async with open_call.call() as call:
+            session = _session()
+            await asyncio.sleep(0.2)
+            session.connection.push("session.updated")
+            session.connection.fail(_close("invalid_request_error.invalid_api_key"))
+            await _carrier_closed(call, deadline_s=3.0)
+        await asyncio.sleep(0.2)
+
+        record = await open_call.record()
+        assert record.status == CallStatus.FAILED.value
+        assert record.termination_reason == "provider_auth_failed"
+        assert len(ended) == 1
+        assert ended[0]["status"] == TraceCallStatus.FAILED
+        assert ended[0]["termination_reason"] == TerminationReason.PROVIDER_AUTH_FAILED
 
 
 class _RejectingSession:

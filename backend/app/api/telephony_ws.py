@@ -842,17 +842,35 @@ def _record_transcript_event(
     return False
 
 
+_CALLER_SIDE_EVENT_PREFIXES = (
+    "response.",
+    "conversation.item.",
+    "input_audio_buffer.speech_",
+)
+
+
+def _is_conversational(event_type: str) -> bool:
+    """True for an event that only exists once the conversation has started.
+
+    Either side counts: a model response, an item added to the conversation, a
+    transcription, or the caller starting or stopping speaking. A caller who
+    talks first sends the last three well before any ``response.*``.
+    """
+    return event_type.startswith(_CALLER_SIDE_EVENT_PREFIXES)
+
+
 def _receive_failure_reason(
-    error: Exception, log: Any, *, model_responded: bool
+    error: Exception, log: Any, *, conversation_started: bool
 ) -> TerminationReason:
     """Why the receive loop ended on an exception.
 
     A provider close that names a refused key, the account or an outage, before
-    the model has said anything, is the same failure as a refused connect that
-    landed a moment later than the setup send. After the conversation is under
-    way every exception stays ``PIPELINE_ERROR``.
+    anything conversational has been seen from either side, is the same failure
+    as a refused connect that landed a moment later than the setup send. Once the
+    conversation has started (the caller spoke or the model answered) every
+    exception stays ``PIPELINE_ERROR``: the provider did connect.
     """
-    if isinstance(error, ConnectionClosed) and not model_responded:
+    if isinstance(error, ConnectionClosed) and not conversation_started:
         classified = provider_close_error(error)
         if classified is not None:
             log.error("realtime_closed_before_response", error_code=classified.code)
@@ -1959,7 +1977,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
     async def realtime_to_twilio() -> None:  # noqa: PLR0912, PLR0915
         """Forward audio from GPT Realtime to Twilio."""
-        model_responded = False
+        conversation_started = False
 
         try:
             if not realtime_session.connection:
@@ -1972,7 +1990,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
             async for event in realtime_session.connection:
                 event_type = event.type
-                model_responded = model_responded or event_type.startswith("response.")
+                conversation_started = conversation_started or _is_conversational(event_type)
                 event_count += 1
                 if event_type in ACTIVITY_EVENTS:
                     state.touch()
@@ -2121,7 +2139,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
         except Exception as e:
             log_exception(log, "realtime_to_twilio_error", e)
-            state.end(_receive_failure_reason(e, log, model_responded=model_responded))
+            state.end(_receive_failure_reason(e, log, conversation_started=conversation_started))
         finally:
             await tools.cancel()
 
@@ -2432,7 +2450,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 # so it runs to the end of the handler; the billed duration on
                 # the row and the metrics is from the start frame.
                 call_duration_s=max(0.0, time.time() - call_start_time),
-                failed=call_failed,
+                failed=_our_side_failed(call_failed, termination),
                 termination=termination,
                 direction=direction,
             )
@@ -2547,7 +2565,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
     async def realtime_to_telnyx() -> None:  # noqa: PLR0912, PLR0915
         """Forward audio from GPT Realtime to Telnyx."""
-        model_responded = False
+        conversation_started = False
 
         try:
             if not realtime_session.connection:
@@ -2559,7 +2577,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
             async for event in realtime_session.connection:
                 event_type = event.type
-                model_responded = model_responded or event_type.startswith("response.")
+                conversation_started = conversation_started or _is_conversational(event_type)
                 if event_type in ACTIVITY_EVENTS:
                     state.touch()
 
@@ -2667,7 +2685,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
         except Exception as e:
             log_exception(log, "realtime_to_telnyx_error", e)
-            state.end(_receive_failure_reason(e, log, model_responded=model_responded))
+            state.end(_receive_failure_reason(e, log, conversation_started=conversation_started))
         finally:
             await tools.cancel()
 
