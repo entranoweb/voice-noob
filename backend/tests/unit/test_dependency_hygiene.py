@@ -6,6 +6,7 @@ removes or changes, so the cap is tested against the behaviour, not just the tex
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import runpy
 import subprocess
@@ -109,8 +110,15 @@ def test_telnyx_floor_is_the_api_in_use() -> None:
 
 
 def test_gunicorn_worker_is_not_the_deprecated_uvicorn_path() -> None:
+    """The worker is uvicorn-worker's class (or the drain subclass of it), never uvicorn.workers."""
+    from uvicorn_worker import UvicornWorker  # type: ignore[import-untyped]
+
     conf = runpy.run_path(str(BACKEND / "gunicorn.conf.py"))
-    assert conf["worker_class"] == "uvicorn_worker.UvicornWorker"
+    module, _, name = conf["worker_class"].rpartition(".")
+    assert not module.startswith("uvicorn.workers")
+    worker = getattr(importlib.import_module(module), name)
+    assert issubclass(worker, UvicornWorker)
+    assert all(not c.__module__.startswith("uvicorn.workers") for c in worker.__mro__)
     assert _requirement("uvicorn-worker") is not None
 
 
