@@ -470,7 +470,7 @@ async def test_free_capacity_counts_calls_that_have_no_stream_yet(
     async def none_live() -> int:
         return 0
 
-    monkeypatch.setattr(call_registry, "get_call_count", none_live)
+    monkeypatch.setattr(call_registry, "get_call_count_strict", none_live)
     first = await _seed(factory, contacts=2)
     service = FakeTelephony()
     await _pass(factory, first, service)
@@ -492,7 +492,7 @@ async def test_a_pass_claims_no_more_contacts_than_there_are_free_lines(
     async def one_live() -> int:
         return 1
 
-    monkeypatch.setattr(call_registry, "get_call_count", one_live)
+    monkeypatch.setattr(call_registry, "get_call_count_strict", one_live)
     campaign_id = await _seed(factory, contacts=6, max_concurrent=6)
     service = FakeTelephony()
     await _pass(factory, campaign_id, service)

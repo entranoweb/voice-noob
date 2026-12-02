@@ -80,13 +80,14 @@ def test_the_engine_is_built_from_the_pool_settings() -> None:
 
 @pytest.fixture
 def restore_structlog() -> Any:
+    # Put back exactly what app.main configured, the same objects and not a fresh
+    # configure_logging() call: other tests (test_log_pii.py) assert the redaction
+    # processor is in the live pipeline, and loggers that an earlier test already
+    # cached hold the original processor list. capture_logs edits that list in
+    # place, so a new list would leave those loggers invisible to it.
+    saved = structlog.get_config()
     yield
-    # Put back what app.main configured, not structlog's defaults: other tests
-    # (test_log_pii.py) assert the redaction processor is in the live pipeline.
-    from app.core.config import settings
-    from app.core.logging_setup import configure_logging
-
-    configure_logging(settings.effective_log_level)
+    structlog.configure(**saved)
 
 
 def test_configured_level_decides_what_is_printed(

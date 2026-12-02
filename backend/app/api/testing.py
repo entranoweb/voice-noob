@@ -17,6 +17,7 @@ from app.core.auth import CurrentUser
 from app.core.config import settings
 from app.core.limiter import (
     limiter,
+    require_rate_limit_store,
     testing_check_limit,
     testing_run_all_limit,
     testing_run_limit,
@@ -731,7 +732,9 @@ async def duplicate_scenario(
 # =============================================================================
 
 
-@router.post("/run", response_model=RunTestResponse)
+@router.post(
+    "/run", response_model=RunTestResponse, dependencies=[Depends(require_rate_limit_store)]
+)
 @limiter.limit(testing_run_limit, key_func=user_or_ip_key)
 async def run_test(
     body: RunTestRequest,
@@ -830,7 +833,9 @@ async def _run_all_scenarios_background(
         log.exception("background_test_run_failed")
 
 
-@router.post("/check", response_model=InlineCheckResponse)
+@router.post(
+    "/check", response_model=InlineCheckResponse, dependencies=[Depends(require_rate_limit_store)]
+)
 @limiter.limit(testing_check_limit, key_func=user_or_ip_key)
 async def check_inline(
     body: InlineCheckRequest,
@@ -903,7 +908,9 @@ async def check_inline(
     )
 
 
-@router.post("/run-all", response_model=RunAllTestsResponse)
+@router.post(
+    "/run-all", response_model=RunAllTestsResponse, dependencies=[Depends(require_rate_limit_store)]
+)
 @limiter.limit(testing_run_all_limit, key_func=user_or_ip_key)
 async def run_all_tests(
     body: RunAllTestsRequest,
