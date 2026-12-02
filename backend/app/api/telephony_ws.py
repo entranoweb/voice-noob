@@ -56,7 +56,9 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.settings import get_user_api_keys
 from app.api.telephony import finish_call_from_stream
+from app.core.auth import user_id_to_uuid
 from app.core.config import settings
 from app.core.limits import TRANSCRIPT_MAX_CHARS, truncate_with_marker
 from app.core.log_redaction import log_exception
@@ -76,9 +78,11 @@ from app.monitoring.metrics import (
     record_call_failed,
     record_call_initiated,
     record_call_refused,
+    record_carrier_hangup,
     record_fatal_provider_error,
     record_first_audio,
 )
+from app.services import tool_answers as _tool_answers
 from app.services.call_admission import SOCKET_CAPACITY_CLOSE, SocketSlot
 from app.services.call_context import load_call_context
 from app.services.call_registry import (
@@ -92,6 +96,8 @@ from app.services.gpt_realtime import (
     RealtimeConnectError,
     provider_error_fields,
 )
+from app.services.telephony.telnyx_service import HangupResult, TelnyxService
+from app.services.tool_answers import ToolAnswers
 
 router = APIRouter(prefix="/ws/telephony", tags=["telephony-ws"])
 logger = structlog.get_logger()
@@ -411,6 +417,63 @@ def _our_side_failed(call_failed: bool, termination: TerminationReason) -> bool:
     restart). Those are failed calls for the metrics and for the call's row.
     """
     return call_failed or termination is TerminationReason.PIPELINE_ERROR
+
+
+# Longest a hang-up request may hold the teardown.
+CARRIER_HANGUP_TIMEOUT_S = 10.0
+
+
+def _outbound_needs_carrier_hangup(
+    direction: Direction, call_failed: bool, termination: TerminationReason
+) -> bool:
+    """Whether the carrier still has a leg up that only we can end.
+
+    Only a call we dialled (the answer document of an inbound one ends with its
+    own ``<Hangup/>``, and the carrier owns that leg), and not when the callee
+    was the one who hung up.
+    """
+    if direction is not Direction.OUTBOUND:
+        return False
+    return call_failed or termination is not TerminationReason.CALLER_HANGUP
+
+
+async def _end_outbound_telnyx_call(
+    *,
+    db_scope: DbScope,
+    user_id: int,
+    workspace_id: uuid.UUID | None,
+    call_sid: str,
+    log: Any,
+) -> None:
+    """Tell Telnyx to hang up an outbound call. Never raises, never blocks long.
+
+    Closing our media websocket ends the ``<Connect>``; it does not by itself
+    end the PSTN leg. This does, through the same API the call was dialled with.
+    Every outcome is logged and counted, a failure included.
+    """
+    result = HangupResult.FAILED
+    service: TelnyxService | None = None
+    try:
+        async with db_scope() as db:
+            user_settings = await get_user_api_keys(
+                user_id_to_uuid(user_id), db, workspace_id=workspace_id
+            )
+        if user_settings is None or not user_settings.telnyx_api_key:
+            log.error("carrier_hangup_no_telnyx_credentials")
+        else:
+            service = TelnyxService.from_user_settings(user_settings)
+            result = await asyncio.wait_for(
+                service.end_texml_call(call_sid), timeout=CARRIER_HANGUP_TIMEOUT_S
+            )
+    except Exception as err:
+        log_exception(log, "carrier_hangup_failed", err)
+    finally:
+        if service is not None:
+            with contextlib.suppress(Exception):
+                await service.close()
+    record_carrier_hangup("telnyx", result.value)
+    if result is HangupResult.FAILED:
+        log.error("carrier_hangup_not_confirmed", call_sid=call_sid)
 
 
 async def _close_call_record(
@@ -860,37 +923,28 @@ async def _run_tool_call(
     return False
 
 
-# A create we sent that the provider neither starts (response.created) nor
-# rejects (an error event naming it) within this long is treated as lost.
-PENDING_RESPONSE_TIMEOUT_S = 5.0
-# After the first bound only a warning is logged: the create may well have been
-# accepted with response.created merely late, and a second create would make the
-# model give the tool result twice. Only when neither response.created nor
-# response.done nor a rejection has come this much later (15 s in all) is the
-# create treated as lost and the answer asked for again.
-PENDING_RESPONSE_HARD_TIMEOUT_S = 10.0
-SENT_CREATES_KEPT = 8
-ACTIVE_RESPONSE_CODE = "conversation_already_has_active_response"
+# The timeouts, SENT_CREATES_KEPT and ACTIVE_RESPONSE_CODE are ToolAnswers': one
+# definition for the phone and the browser loops. The names stay importable from
+# here, and ``_pending_timeouts`` reads these module attributes at call time.
+PENDING_RESPONSE_TIMEOUT_S = _tool_answers.PENDING_RESPONSE_TIMEOUT_S
+PENDING_RESPONSE_HARD_TIMEOUT_S = _tool_answers.PENDING_RESPONSE_HARD_TIMEOUT_S
+SENT_CREATES_KEPT = _tool_answers.SENT_CREATES_KEPT
+ACTIVE_RESPONSE_CODE = _tool_answers.ACTIVE_RESPONSE_CODE
 # How long an end_call answer waits for a caller who started speaking and never
 # stopped (a lost speech_stopped, a line that is just noisy) before it goes out.
 SPEECH_HOLD_MAX_S = 5.0
 
 
-class _ToolCalls:
-    """Runs a call's tools beside the event loop and sequences the model's answer.
+class _ToolCalls(ToolAnswers):
+    """A phone call's tools: ``ToolAnswers`` plus ending the call after the goodbye.
 
-    A tool can take 15 s. Run inline it stops the loop that reads the model's
-    events, so the caller's audio, a barge-in and the provider's errors all wait
-    behind a CRM request. Here each call is a task and the loop keeps reading.
-
-    Realtime holds one active response. A response can carry several function
-    calls; answering each as it finishes (``response.create`` per call) has the
-    second rejected with "conversation already has an active response", so the
-    model replies without that result. The pattern the API documents is: let the
-    response finish, send every call's ``function_call_output``, then send one
-    ``response.create``. So the model is asked to speak only when no call is
-    outstanding AND no response is active; the outputs themselves go out as
-    each tool finishes.
+    Subclassed rather than wrapped because the goodbye is threaded through the
+    middle of the shared sequencing (what settling does, how a create is sent,
+    how a rejected or lost one is handled), which ``ToolAnswers`` exposes as
+    hooks. What ``ToolAnswers`` owns: the tasks, the one ``response.create``,
+    rejected and lost creates, dropping an answer when the caller speaks. What
+    is here: the bridge's tool accounting (``_BridgeState``), recording a tool
+    for the trace, and ``end_call``.
 
     ``end_call`` is not a hang-up. The model's answer to its output is the
     goodbye, so the call ends only after that response is generated, sent, and
@@ -908,9 +962,8 @@ class _ToolCalls:
         playback: _Playback,
         send_mark: Callable[[str], Awaitable[None]],
     ) -> None:
-        self._session = realtime_session
+        super().__init__(realtime_session=realtime_session, log=log)
         self._state = state
-        self._log = log
         self._run_tool = run_tool
         self._on_end = on_end
         self._playback = playback
@@ -925,71 +978,30 @@ class _ToolCalls:
         self._farewell_flushed = False
         self._farewell_deadline_task: asyncio.Task[None] | None = None
         self._farewell_tasks: list[asyncio.Task[None]] = []
-        self._tasks: dict[asyncio.Task[None], str] = {}
-        self._outstanding = 0
-        # A response is active from the moment we ask for one, not from the
-        # provider's ``response.created``: a second tool finishing inside that
-        # window must not send a second create.
-        self._response_active = False
-        # The event_id of our response.create until the provider starts a
-        # response (or rejects it), so an error event can be matched to it.
-        self._pending_id: str | None = None
-        # What each create of ours carried, by event_id, for matching an error
-        # to it later (bounded: an accepted create is never heard of again).
-        self._sent: dict[str, list[str]] = {}
-        self._timers: dict[str, asyncio.Task[None]] = {}
-        self._answer_due = False
-        self._answered_calls: list[str] = []
-        self._user_speaking = False
+        self._speech_hold: asyncio.Task[None] | None = None
         self._end_requested = False
 
-    def _start_timer(self, key: str, coro: Awaitable[None]) -> None:
-        self._stop_timer(key)
-        self._timers[key] = asyncio.create_task(coro, name=key)  # type: ignore[arg-type]
+    def _pending_timeouts(self) -> tuple[float, float]:
+        return PENDING_RESPONSE_TIMEOUT_S, PENDING_RESPONSE_HARD_TIMEOUT_S
 
-    def _stop_timer(self, key: str) -> None:
-        timer = self._timers.pop(key, None)
+    def _start_speech_hold(self) -> None:
+        self._stop_speech_hold()
+        self._speech_hold = asyncio.create_task(self._speech_hold_expired(), name="speech_hold")
+
+    def _stop_speech_hold(self) -> None:
+        timer, self._speech_hold = self._speech_hold, None
         if timer is not None and timer is not asyncio.current_task():
             timer.cancel()
 
-    def response_created(self) -> None:
-        self._response_active = True
-        self._pending_id = None
-        self._stop_timer("pending_response")
+    def _on_response_created(self) -> None:
         if self._farewell_requested:
             self._farewell_seen = True
 
-    async def response_done(self) -> None:
-        self._response_active = False
-        self._pending_id = None
-        self._stop_timer("pending_response")
-        await self._settle()
-
-    async def provider_error(self, event_id: str | None = None, code: str | None = None) -> None:
-        """A non-fatal provider error.
-
-        Only one that names a ``response.create`` of ours matters: it was
-        rejected, so the answer it carried is still owed. Any other error is
-        somebody else's. The id is looked up in what we sent, not only in the
-        pending create: the other response's ``response.created`` usually arrives
-        first, and that is no reason to forget what we asked.
-        """
-        if event_id is None or event_id not in self._sent:
-            return
-        self._log.warning("tool_response_rejected", event_id=event_id, code=code)
+    async def _rejected_create(self, event_id: str, code: str | None) -> bool:
         if event_id == self._farewell_id:
             await self._farewell_rejected(event_id, code)
-            return
-        call_ids = self._sent.pop(event_id)
-        self._owe(call_ids)
-        if self._pending_id == event_id:
-            self._pending_id = None
-            self._stop_timer("pending_response")
-            # "Already has an active response": a real one is running, and its
-            # response.done re-settles. Any other rejection: nothing is running.
-            if code != ACTIVE_RESPONSE_CODE:
-                self._response_active = False
-        await self._settle()
+            return True
+        return False
 
     async def _farewell_rejected(self, event_id: str, code: str | None) -> None:
         call_ids = self._sent.pop(event_id)
@@ -998,7 +1010,7 @@ class _ToolCalls:
         self._farewell_seen = False
         if self._pending_id == event_id:
             self._pending_id = None
-            self._stop_timer("pending_response")
+            self._stop_timer()
             if code != ACTIVE_RESPONSE_CODE:
                 self._response_active = False
         if code == ACTIVE_RESPONSE_CODE and not self._farewell_retried:
@@ -1012,35 +1024,12 @@ class _ToolCalls:
         self._end_requested = False
         self._start_drain("farewell_request_rejected")
 
-    def _owe(self, call_ids: list[str]) -> None:
-        """Put an answer we asked for, and that did not happen, back to be asked again."""
-        self._answer_due = True
-        self._answered_calls = [*call_ids, *self._answered_calls]
-
-    def _clear_pending(self) -> None:
-        self._pending_id = None
-        self._response_active = False
-        self._stop_timer("pending_response")
-
-    async def _pending_expired(self, event_id: str) -> None:
-        await asyncio.sleep(PENDING_RESPONSE_TIMEOUT_S)
-        if self._pending_id != event_id:
-            return
-        # Possibly just slow: keep treating the response as active.
-        self._log.warning("tool_response_slow", event_id=event_id)
-        await asyncio.sleep(PENDING_RESPONSE_HARD_TIMEOUT_S)
-        if self._pending_id == event_id:
-            self._log.warning("tool_response_never_started", event_id=event_id)
-            await self._pending_lost(event_id)
-
     async def _pending_lost(self, event_id: str) -> None:
         if event_id == self._farewell_id:
             self._clear_pending()
             await self._farewell_rejected(event_id, None)
             return
-        self._clear_pending()
-        self._owe(self._sent.pop(event_id, []))
-        await self._settle()
+        await super()._pending_lost(event_id)
 
     async def _speech_hold_expired(self) -> None:
         await asyncio.sleep(SPEECH_HOLD_MAX_S)
@@ -1048,141 +1037,77 @@ class _ToolCalls:
         self._user_speaking = False
         await self._settle()
 
-    async def speech_started(self) -> None:
-        """The caller began a turn.
+    # What ``speech_started`` decides is ToolAnswers': an answer not yet asked
+    # for is dropped, the server's own response to the caller's turn will see
+    # the outputs. ``end_call`` is the exception: its answer is the goodbye and
+    # the call must still end, so it is held until the caller stops.
+    def _answer_survives_speech(self) -> bool:
+        return self._end_requested
 
-        Decision: a tool answer that has not been asked for yet is dropped, not
-        held. The caller's turn will be answered by the server's own response
-        (server VAD creates one when they stop), and by then the tool outputs
-        are in the conversation, so it sees them. Sending ours as well either
-        talks over the caller or is rejected as a second active response.
-        ``end_call`` is the exception: its answer is the goodbye and the call
-        must still end, so it is held until the caller stops.
-        """
-        self._user_speaking = True
-        if self._answer_due and not self._end_requested:
-            self._drop_answer("caller_spoke_before_answer")
+    def _on_speech_stopped(self) -> None:
+        self._stop_speech_hold()
 
-    async def speech_stopped(self) -> None:
-        self._user_speaking = False
-        self._stop_timer("speech_hold")
-        await self._settle()
+    def _on_settled_while_speaking(self) -> None:
+        if self._end_requested and self._speech_hold is None:
+            # end_call waits for the caller to stop, but not for ever.
+            self._start_speech_hold()
 
-    def _drop_answer(self, why: str) -> None:
-        self._answer_due = False
-        self._log.info("tool_answer_dropped", why=why, tool_call_ids=self._answered_calls)
-        self._answered_calls = []
-
-    def start(self, event: Any) -> None:
-        """Begin a tool without waiting for it."""
-        name = str(getattr(event, "name", "") or "")
+    def _on_tool_started(self, name: str) -> None:
         # Counted now, not when the task first runs: a hang-up in between must
         # still find a tool in flight and give it its grace.
-        self._outstanding += 1
         self._state.begin_tool(name)
-        task = asyncio.create_task(self._run(event), name="tool_call")
-        self._tasks[task] = name
-        # Whatever way the task ends, including cancelled before it ever ran,
-        # the count comes back down exactly once.
-        task.add_done_callback(self._release)
 
-    def _release(self, task: asyncio.Task[None]) -> None:
-        name = self._tasks.pop(task, None)
-        if name is None:
-            return
-        self._outstanding -= 1
+    def _on_tool_released(self, name: str) -> None:
         self._state.end_tool(name)
 
-    async def _run(self, event: Any) -> None:
-        call_id = str(getattr(event, "call_id", ""))
-        try:
-            if await self._run_tool(event):
-                self._end_requested = True
-            self._answer_due = True
-            self._answered_calls.append(call_id)
-        except Exception as err:
-            # The session turns a failing tool into an output; this is what is
-            # left (the output could not be sent). The call carries on, and the
-            # model is not asked to answer for a result it was never given.
-            log_exception(self._log, "tool_call_task_failed", err, tool_call_id=call_id)
-        finally:
-            self._release(asyncio.current_task())  # type: ignore[arg-type]
-        await self._settle()
+    async def _execute(self, event: Any) -> None:
+        if await self._run_tool(event):
+            self._end_requested = True
 
-    async def _settle(self) -> None:
-        try:
-            await self._settle_unsafe()
-        except Exception as err:
-            log_exception(self._log, "tool_settle_failed", err)
-
-    async def _settle_unsafe(self) -> None:
-        if self._outstanding or self._response_active:
-            return
-        if self._user_speaking:
-            if self._answer_due and not self._end_requested:
-                self._drop_answer("caller_speaking")
-            if self._end_requested and "speech_hold" not in self._timers:
-                # end_call waits for the caller to stop, but not for ever.
-                self._start_timer("speech_hold", self._speech_hold_expired())
-            return
+    def _before_ask(self) -> None:
         if self._answer_due and self._farewell_requested:
             # The goodbye has been asked for. A tool its response called gets
             # its output sent (that already happened) but no further response:
             # that would be a third one cutting the goodbye off, and the call
             # is ending.
             self._drop_answer("farewell_already_requested")
-        if self._answer_due and await self._ask_for_answer():
-            return
+
+    def _on_settled(self) -> None:
         if self._end_requested:
             if self._farewell_requested and not self._farewell_seen:
                 return  # the goodbye has not started: this was another response's end
             self._end_requested = False
             self._start_drain("farewell_played")
 
-    async def _ask_for_answer(self) -> bool:
-        """Send the one ``response.create``. True when the goodbye is now awaited."""
-        self._answer_due = False
-        call_ids, self._answered_calls = self._answered_calls, []
-        self._response_active = True
-        event_id = f"tool-answer-{uuid.uuid4().hex}"
-        self._pending_id = event_id
-        self._sent[event_id] = call_ids
-        while len(self._sent) > SENT_CREATES_KEPT:
-            del self._sent[next(iter(self._sent))]
+    def _before_create(self, event_id: str) -> None:
         if self._end_requested:
             # Before the await: the provider's response.created can be
             # handled while request_response is still sending.
             self._farewell_requested = True
             self._farewell_seen = False
             self._farewell_id = event_id
-        try:
-            await self._session.request_response(event_id=event_id)
-        except Exception as err:
-            self._clear_pending()
-            self._sent.pop(event_id, None)
-            log_exception(self._log, "tool_response_request_failed", err, tool_call_ids=call_ids)
-            if self._farewell_requested and not self._farewell_seen:
-                self._farewell_id = None
-                # No goodbye is coming: undo, and let the call end below.
-                self._farewell_requested = False
-        else:
-            if (
-                self._farewell_requested
-                and self._farewell_deadline_task is None
-                and not (self._draining or self._hung_up)
-            ):
-                # Bound the wait for the goodbye: if it never comes, or
-                # never finishes playing, the call still ends. (Not if
-                # response.created and response.done were both handled
-                # while the request was being sent: the drain is running.)
-                self._farewell_deadline_task = asyncio.create_task(
-                    self._farewell_deadline(), name="farewell_deadline"
-                )
-                self._farewell_tasks.append(self._farewell_deadline_task)
-            if self._pending_id == event_id:
-                self._start_timer("pending_response", self._pending_expired(event_id))
-            return self._farewell_requested
-        return False
+
+    def _on_create_failed(self) -> None:
+        if self._farewell_requested and not self._farewell_seen:
+            self._farewell_id = None
+            # No goodbye is coming: undo, and let the call end below.
+            self._farewell_requested = False
+
+    def _on_create_sent(self) -> bool:
+        if (
+            self._farewell_requested
+            and self._farewell_deadline_task is None
+            and not (self._draining or self._hung_up)
+        ):
+            # Bound the wait for the goodbye: if it never comes, or
+            # never finishes playing, the call still ends. (Not if
+            # response.created and response.done were both handled
+            # while the request was being sent: the drain is running.)
+            self._farewell_deadline_task = asyncio.create_task(
+                self._farewell_deadline(), name="farewell_deadline"
+            )
+            self._farewell_tasks.append(self._farewell_deadline_task)
+        return self._farewell_requested
 
     def _start_drain(self, why: str) -> None:
         if self._draining or self._hung_up:
@@ -1262,11 +1187,11 @@ class _ToolCalls:
 
     async def cancel(self) -> None:
         """Cancel what is still running and wait for it: nothing outlives the call."""
-        tasks = [*self._tasks, *self._timers.values(), *self._farewell_tasks]
-        self._timers.clear()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        speech_hold, self._speech_hold = self._speech_hold, None
+        extra = [*self._farewell_tasks]
+        if speech_hold is not None:
+            extra.append(speech_hold)
+        await self._cancel_tasks(extra)
 
 
 def _record_tool_call(
@@ -2176,6 +2101,8 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     # ended. Guessing here would put an invented reason into the trace that a
     # dashboard would then group and count.
     termination = TerminationReason.UNKNOWN
+    # Set once the agent is known: whose Telnyx credentials can end this call.
+    hangup_owner: tuple[int, uuid.UUID | None] | None = None
 
     try:
         # Load agent configuration
@@ -2185,6 +2112,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
             log.error("agent_not_found")
             await websocket.close(code=4004, reason="Agent not found")
             return
+        hangup_owner = (agent.user_id, workspace_id)
 
         if not agent.is_active:
             log.error("agent_not_active")
@@ -2309,6 +2237,21 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     finally:
         slot.release()
         await registration.stop_heartbeat()
+        # Ending our websocket is not ending the call. An outbound call that our
+        # side ended is hung up at the carrier, once, here, whichever way the
+        # handler got here (including the early refusals above).
+        if (
+            hangup_owner is not None
+            and webhook_call_id
+            and _outbound_needs_carrier_hangup(direction, call_failed, termination)
+        ):
+            await _end_outbound_telnyx_call(
+                db_scope=db_scope,
+                user_id=hangup_owner[0],
+                workspace_id=hangup_owner[1],
+                call_sid=webhook_call_id,
+                log=log,
+            )
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():

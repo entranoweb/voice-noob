@@ -654,10 +654,10 @@ class GPTRealtimeSession:
                     "format": {"type": "audio/pcmu"},
                     **({"transcription": transcription} if transcription else {}),
                     # create_response is left at its default (true): the server
-                    # starts a response when the caller stops talking. _ToolCalls
-                    # (telephony_ws.py) depends on that: it drops a pending tool
+                    # starts a response when the caller stops talking. ToolAnswers
+                    # (tool_answers.py) depends on that: it drops a pending tool
                     # answer when the caller speaks, because that response will
-                    # see the outputs. Changing this needs _ToolCalls revisited.
+                    # see the outputs. Changing this needs ToolAnswers revisited.
                     "turn_detection": {
                         "type": "server_vad",
                         "threshold": 0.5,
@@ -808,20 +808,6 @@ class GPTRealtimeSession:
                 "realtime_api_error",
                 **provider_error_fields(event, self.openai_session_id),
             )
-
-    async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
-        """Run a function call, send its output, and ask the model to answer.
-
-        For a loop that handles one call at a time. A loop that can see several
-        calls in one response, or that must keep reading events while a tool
-        runs (the phone bridges), uses ``execute_function_call`` and asks for the
-        answer itself with ``request_response``: Realtime allows one active
-        response, so a ``response.create`` after each of two calls loses the
-        second.
-        """
-        result = await self.execute_function_call(event)
-        await self.request_response()
-        return result
 
     async def request_response(self, event_id: str | None = None) -> None:
         """Ask the model to speak, once the outputs it is waiting for are in.

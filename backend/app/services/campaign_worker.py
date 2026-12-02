@@ -38,7 +38,8 @@ from app.monitoring.metrics import (
     record_redis_refusal,
 )
 from app.services import call_admission, call_registry, outbound_limits
-from app.services.telephony.telnyx_service import TelnyxService
+from app.services.drain import is_draining
+from app.services.telephony.telnyx_service import TelnyxConfigError, TelnyxService
 from app.services.telephony.twilio_service import TwilioService, is_ambiguous_send_failure
 
 logger = structlog.get_logger()
@@ -116,6 +117,8 @@ class CampaignWorker:
 
     async def _process_campaigns(self) -> None:
         """Sweep stale contacts, then process every running campaign."""
+        if is_draining():
+            return  # no new calls while the deploy drain runs; the sweep can wait
         try:
             async with AsyncSessionLocal() as db:
                 await self._sweep_stale_calling(db)
@@ -550,8 +553,14 @@ class CampaignWorker:
 
         telephony_service = await self._get_telephony_service(campaign, db)
         if not telephony_service:
-            log.warning("No telephony service configured for campaign")
+            campaign_id = campaign.id
             await db.rollback()
+            await self._pause_for_configuration_error(
+                db,
+                campaign_id,
+                "No telephony credentials: add Telnyx or Twilio credentials for this "
+                "workspace in Settings, then resume the campaign.",
+            )
             return
 
         try:
@@ -559,7 +568,11 @@ class CampaignWorker:
             claims = await self._claim_contacts(campaign, db, log, provider)
             for index, claim in enumerate(claims):
                 try:
-                    await self._dial(campaign, claim, telephony_service, db)
+                    if not await self._dial(campaign, claim, telephony_service, db):
+                        # A configuration error: every remaining claim would meet
+                        # it too. Give them back unspent.
+                        await self._release_undialled(db, claims[index + 1 :])
+                        break
                 except asyncio.CancelledError:
                     # Shutdown mid-pass: the claim being dialled may have gone out
                     # and stays CALLING; the ones not yet tried never did, so
@@ -632,12 +645,7 @@ class CampaignWorker:
 
         # Prefer Telnyx, fall back to Twilio
         if user_settings.telnyx_api_key:
-            return TelnyxService(
-                api_key=user_settings.telnyx_api_key,
-                public_key=user_settings.telnyx_public_key,
-                account_sid=settings.TELNYX_ACCOUNT_SID,
-                texml_application_id=settings.TELNYX_TEXML_APPLICATION_ID,
-            )
+            return TelnyxService.from_user_settings(user_settings)
 
         if user_settings.twilio_account_sid and user_settings.twilio_auth_token:
             return TwilioService(
@@ -648,7 +656,9 @@ class CampaignWorker:
         return None
 
     @staticmethod
-    async def _release_undialled(db: AsyncSession, claims: list[_Claim]) -> None:
+    async def _release_undialled(
+        db: AsyncSession, claims: list[_Claim], outcome: str = "released_undialled"
+    ) -> None:
         """Return claimed-but-never-dialled contacts to PENDING, attempt refunded."""
         if not claims:
             return
@@ -661,7 +671,7 @@ class CampaignWorker:
             .values(
                 status=CampaignContactStatus.PENDING.value,
                 attempts=CampaignContact.attempts - 1,
-                last_call_outcome="released_undialled",
+                last_call_outcome=outcome,
             )
         )
         await db.execute(
@@ -672,19 +682,49 @@ class CampaignWorker:
         )
         await db.commit()
 
+    async def _pause_for_configuration_error(
+        self, db: AsyncSession, campaign_id: uuid.UUID, message: str
+    ) -> None:
+        """Stop a campaign that cannot dial because of its configuration.
+
+        Retrying cannot fix a missing id or credential, so nothing is retried and
+        no attempt is spent: the campaign is paused with the reason on
+        ``last_error`` (shown by the campaigns API), and a person resumes it once
+        the setting is fixed.
+        """
+        self.logger.error(
+            "Campaign paused: configuration error",
+            campaign_id=str(campaign_id),
+            reason=message,
+        )
+        await db.execute(
+            update(Campaign)
+            .where(Campaign.id == campaign_id, Campaign.status == CampaignStatus.RUNNING.value)
+            .values(
+                status=CampaignStatus.PAUSED.value,
+                last_error=message,
+                last_error_at=datetime.now(UTC),
+                error_count=Campaign.error_count + 1,
+            )
+        )
+        await db.commit()
+
     async def _dial(
         self,
         campaign: Campaign,
         claim: _Claim,
         telephony_service: TelnyxService | TwilioService,
         db: AsyncSession,
-    ) -> None:
+    ) -> bool:
         """Place the carrier call for a contact already committed as CALLING.
 
         The carrier request runs with no transaction open. Afterwards the carrier
         call id is recorded; a failure moves the contact to a retryable state.
         Whatever happens here, the contact is never left PENDING while a call may
         have been placed, so a crash cannot cause a silent re-dial.
+
+        Returns False when the dial hit a configuration error (the campaign has
+        been paused and this claim given back unspent), True otherwise.
         """
         log = self.logger.bind(
             campaign_id=str(campaign.id),
@@ -722,6 +762,12 @@ class CampaignWorker:
                 agent_id=str(campaign.agent_id),
                 **dial_extra,
             )
+        except TelnyxConfigError as e:
+            campaign_id = campaign.id
+            await db.rollback()
+            await self._release_undialled(db, [claim], outcome="configuration_error")
+            await self._pause_for_configuration_error(db, campaign_id, str(e))
+            return False
         except Exception as e:
             log_exception(log, "Failed to initiate call", None)
             values: dict[str, Any]
@@ -761,7 +807,7 @@ class CampaignWorker:
                     .values(contacts_failed=Campaign.contacts_failed + 1)
                 )
             await db.commit()
-            return
+            return True
 
         # An id in the dial response is a convenience, not the correlation: the
         # carrier's documented Telnyx dial response has none. The call record's
@@ -783,6 +829,7 @@ class CampaignWorker:
             call_id=call_info.call_id or None,
             status=call_info.status.value,
         )
+        return True
 
 
 # Global worker instance

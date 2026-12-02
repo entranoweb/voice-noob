@@ -19,6 +19,8 @@ const emptySettings = {
   deepgram_api_key_set: false,
   elevenlabs_api_key_set: false,
   telnyx_api_key_set: false,
+  telnyx_account_sid_set: false,
+  telnyx_texml_application_id_set: false,
   twilio_account_sid_set: false,
   azure_openai_endpoint_set: false,
   azure_openai_api_key_set: false,

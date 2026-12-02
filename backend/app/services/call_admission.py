@@ -45,6 +45,18 @@ BUSY_DOCUMENT = f"""<?xml version="1.0" encoding="UTF-8"?>
     <Hangup/>
 </Response>"""
 
+# What a caller hears when the worker is draining for a deploy. A 200 with a
+# document the carrier executes, like the busy one: the carrier says the words
+# and hangs up. A 5xx would be read by the carrier as a failed webhook, with
+# whatever its fallback does (an error announcement, or nothing), which this
+# repository cannot test.
+DRAIN_MESSAGE = "We are unable to take your call right now. Please call back in a few minutes."
+DRAIN_DOCUMENT = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say>{DRAIN_MESSAGE}</Say>
+    <Hangup/>
+</Response>"""
+
 # Close code for a socket refused at the cap: RFC 6455 "try again later".
 SOCKET_CAPACITY_CLOSE = 1013
 

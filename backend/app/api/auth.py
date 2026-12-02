@@ -1,6 +1,7 @@
 """Authentication API routes."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Self
 
 import bcrypt
 import jwt
@@ -8,7 +9,8 @@ import structlog
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, model_validator
+from pydantic_core import PydanticCustomError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +18,7 @@ from app.core.audit import AuditAction, record_audit
 from app.core.auth import CurrentUser, SuperUser
 from app.core.config import settings
 from app.core.limiter import limiter, require_rate_limit_store
+from app.core.password_policy import password_problem
 from app.db.session import get_db
 from app.models.user import User
 from app.services.refresh_tokens import (
@@ -48,6 +51,14 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     username: str  # Will be used as full_name
     password: str
+
+    @model_validator(mode="after")
+    def _password_meets_policy(self) -> Self:
+        """422 with the broken rule. Only here: sign-in never checks it."""
+        problem = password_problem(self.password, self.email)
+        if problem:
+            raise PydanticCustomError("password_policy", problem)
+        return self
 
 
 class TokenResponse(BaseModel):

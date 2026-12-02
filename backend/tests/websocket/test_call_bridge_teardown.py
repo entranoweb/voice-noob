@@ -206,12 +206,6 @@ class _LiveSession:
             )
         self.connection.push("response.done", response=SimpleNamespace(status="completed"))
 
-    async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
-        """The real session's tool call: output, then its own response.create."""
-        result = await self.execute_function_call(event)
-        await self.request_response()
-        return result
-
     def add_user_transcript(self, text: str) -> None:
         return None
 

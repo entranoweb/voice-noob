@@ -646,7 +646,11 @@ class TestSignUpAndDisabledAccounts:
 
         response = await world.client.post(
             "/api/v1/auth/register",
-            json={"email": "mallory@example.com", "username": "Mallory", "password": "pw-123456"},
+            json={
+                "email": "mallory@example.com",
+                "username": "Mallory",
+                "password": "pw-123456-long-enough",
+            },
         )
 
         assert response.status_code == 403
@@ -662,7 +666,11 @@ class TestSignUpAndDisabledAccounts:
 
         response = await world.client.post(
             "/api/v1/auth/register",
-            json={"email": "carol@example.com", "username": "Carol", "password": "pw-123456"},
+            json={
+                "email": "carol@example.com",
+                "username": "Carol",
+                "password": "pw-123456-long-enough",
+            },
         )
 
         assert response.status_code == 200
@@ -671,7 +679,11 @@ class TestSignUpAndDisabledAccounts:
     async def test_the_administrator_creates_accounts_while_sign_up_is_closed(
         self, world: World
     ) -> None:
-        body = {"email": "dave@example.com", "username": "Dave", "password": "pw-123456"}
+        body = {
+            "email": "dave@example.com",
+            "username": "Dave",
+            "password": "pw-123456-long-enough",
+        }
 
         as_user = await world.client.post(
             "/api/v1/auth/users", headers=world.alice.headers, json=body

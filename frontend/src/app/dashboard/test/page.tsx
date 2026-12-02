@@ -3,6 +3,7 @@
 /* eslint-disable no-console -- Debug logging is intentional for WebRTC/audio troubleshooting */
 
 import { useState, useRef, useEffect, useCallback } from "react";
+import { createFarewellEnder, type FarewellEnder } from "@/lib/end-call-farewell";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { updateAgent } from "@/lib/api/agents";
@@ -280,6 +281,8 @@ export default function TestAgentPage() {
       : workspaceAgents;
 
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  // Waits for the agent's goodbye after end_call, then ends the call.
+  const farewellRef = useRef<FarewellEnder | null>(null);
   const callTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // WebRTC resource refs for proper cleanup
@@ -424,6 +427,8 @@ export default function TestAgentPage() {
   );
 
   const cleanup = useCallback(() => {
+    farewellRef.current?.cancel();
+    farewellRef.current = null;
     // Clear call timer
     if (callTimerRef.current) {
       clearInterval(callTimerRef.current);
@@ -763,6 +768,7 @@ export default function TestAgentPage() {
         try {
           const data = JSON.parse(event.data);
           console.log("[WebRTC] Event:", data.type, data);
+          farewellRef.current?.handleEvent(data.type as string);
 
           // Handle session.updated confirmation
           if (data.type === "session.updated") {
@@ -811,6 +817,22 @@ export default function TestAgentPage() {
               const toolResult = await toolResponse.json();
               console.log("[WebRTC] Tool result:", toolResult);
 
+              // end_call: the answer to this output is the goodbye. Watch for it
+              // before asking, so its response.created is not missed.
+              if (toolResult.action === "end_call") {
+                farewellRef.current?.cancel();
+                farewellRef.current = createFarewellEnder({
+                  onEnd: () => {
+                    void saveTranscript();
+                    cleanup();
+                    setConnectionStatus("idle");
+                    setAudioStream(null);
+                    setCallDuration(0);
+                  },
+                });
+                farewellRef.current.start();
+              }
+
               // Send function call output back to the model
               const outputEvent = {
                 type: "conversation.item.create",
@@ -825,20 +847,6 @@ export default function TestAgentPage() {
               // Trigger response generation
               const responseCreate = { type: "response.create" };
               dataChannel.send(JSON.stringify(responseCreate));
-
-              // Handle call control actions
-              if (toolResult.action === "end_call") {
-                console.log("[WebRTC] End call action received, scheduling cleanup");
-                // Wait a bit for the AI to finish its farewell, then end the session
-                setTimeout(() => {
-                  console.log("[WebRTC] Executing end_call cleanup");
-                  void saveTranscript();
-                  cleanup();
-                  setConnectionStatus("idle");
-                  setAudioStream(null);
-                  setCallDuration(0);
-                }, 3000); // 3 second delay for farewell
-              }
             } catch (toolError) {
               console.error("[WebRTC] Tool execution error:", toolError);
               // Send error output

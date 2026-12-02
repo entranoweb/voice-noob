@@ -46,6 +46,8 @@ export interface SettingsResponse {
   deepgram_api_key_set: boolean;
   elevenlabs_api_key_set: boolean;
   telnyx_api_key_set: boolean;
+  telnyx_account_sid_set: boolean;
+  telnyx_texml_application_id_set: boolean;
   twilio_account_sid_set: boolean;
   // Azure OpenAI fields
   azure_openai_endpoint_set: boolean;
@@ -61,6 +63,8 @@ export interface UpdateSettingsRequest {
   elevenlabs_api_key?: string;
   telnyx_api_key?: string;
   telnyx_public_key?: string;
+  telnyx_account_sid?: string;
+  telnyx_texml_application_id?: string;
   twilio_account_sid?: string;
   twilio_auth_token?: string;
   // Azure OpenAI fields

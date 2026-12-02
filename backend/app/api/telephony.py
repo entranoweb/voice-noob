@@ -29,7 +29,7 @@ from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.call_ref import mint_call_ref, parse_call_ref
 from app.core.config import settings
-from app.core.limiter import limiter
+from app.core.limiter import limiter, require_rate_limit_store
 from app.core.log_redaction import log_exception, redact_phone
 from app.core.ownership import parse_uuid
 from app.core.public_url import public_base_url, public_ws_base_url
@@ -62,7 +62,8 @@ from app.models.privacy_settings import PrivacySettings
 from app.models.workspace import AgentWorkspace
 from app.monitoring.metrics import record_call_refused, record_redis_refusal
 from app.services import outbound_limits
-from app.services.call_admission import BUSY_DOCUMENT, webhook_at_capacity
+from app.services.call_admission import BUSY_DOCUMENT, DRAIN_DOCUMENT, webhook_at_capacity
+from app.services.drain import is_draining
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
 from app.services.telephony.telnyx_service import TelnyxConfigError, TelnyxService
@@ -238,10 +239,7 @@ async def get_telnyx_service(
     if not user_settings or not user_settings.telnyx_api_key:
         return None
 
-    return TelnyxService(
-        api_key=user_settings.telnyx_api_key,
-        public_key=user_settings.telnyx_public_key,
-    )
+    return TelnyxService.from_user_settings(user_settings)
 
 
 async def get_agent_by_phone_number(phone_number: str, db: AsyncSession) -> Agent | None:
@@ -808,7 +806,11 @@ async def _configure_webhook_for_provider(
     return bool(webhook_success)
 
 
-@router.post("/phone-numbers/purchase", response_model=PhoneNumberResponse)
+@router.post(
+    "/phone-numbers/purchase",
+    response_model=PhoneNumberResponse,
+    dependencies=[Depends(require_rate_limit_store)],
+)
 @limiter.limit("5/minute")  # Strict rate limit for phone number purchases (costs money!)
 async def purchase_phone_number(
     purchase_request: PurchasePhoneNumberRequest,
@@ -1037,7 +1039,19 @@ async def _reserve_workspace_line(db: AsyncSession, workspace_id: uuid.UUID) -> 
         )
 
 
-@router.post("/calls", response_model=CallResponse)
+def _refuse_while_draining() -> None:
+    """503 a new outbound call while this process drains for a restart."""
+    if is_draining():
+        raise HTTPException(
+            status_code=503,
+            detail="The service is restarting and not starting calls. Try again in a minute.",
+            headers={"Retry-After": "60"},
+        )
+
+
+@router.post(
+    "/calls", response_model=CallResponse, dependencies=[Depends(require_rate_limit_store)]
+)
 @limiter.limit("30/minute")  # Rate limit outbound call initiation (costs money!)
 async def initiate_call(
     call_request: InitiateCallRequest,
@@ -1066,6 +1080,8 @@ async def initiate_call(
         to=redact_phone(call_request.to_number),
         from_=redact_phone(call_request.from_number),
     )
+
+    _refuse_while_draining()
 
     # Parse workspace_id
     try:
@@ -1689,6 +1705,13 @@ async def twilio_voice_webhook(
         log.warning("answer_webhook_for_existing_call", call_sid=call_sid)
         return _refuse_answer(existing_age)
 
+    # Draining for a deploy: no new calls. Said and hung up before any row is
+    # written, like the cap below.
+    if is_draining():
+        record_call_refused("twilio", "draining")
+        log.warning("call_refused_draining", call_sid=call_sid)
+        return await _answer_response(request, DRAIN_DOCUMENT)
+
     # At the cap: say so and hang up, before any row is written, so a refused
     # call never looks like a conversation.
     if await webhook_at_capacity():
@@ -1950,6 +1973,13 @@ async def telnyx_voice_webhook(
     if existing_age is not None:
         log.warning("answer_webhook_for_existing_call", call_control_id=event.call_id)
         return _refuse_answer(existing_age)
+
+    # Draining for a deploy: no new calls. Said and hung up before any row is
+    # written, like the cap below.
+    if is_draining():
+        record_call_refused("telnyx", "draining")
+        log.warning("call_refused_draining", call_control_id=event.call_id)
+        return await _answer_response(request, DRAIN_DOCUMENT)
 
     # At the cap: say so and hang up, before any row is written, so a refused
     # call never looks like a conversation.

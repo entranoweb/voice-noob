@@ -163,18 +163,35 @@ Names and defaults are from `backend/app/core/config.py`.
 | `CALL_MAX_DURATION_S` | `1800` | Longest a phone call may run, in seconds. Past it the bridge ends the call and records `max_duration`. Replaces a fixed 300 s cap. The model provider's own limit is 60 minutes |
 | `CALL_IDLE_TIMEOUT_S` | `120` | Seconds of no conversation (nobody speaking, no agent audio, no tool running) before the bridge ends the call and records `silence_timeout`. `0` turns it off |
 | `CALL_TOOL_GRACE_S` | `10` | When a call ends while a tool is running, how long the tool may finish before it is cancelled |
+| `CALL_DRAIN_TIMEOUT_S` | `600` | On SIGTERM, how long live calls may continue before they are cut (0 to 640). Sets gunicorn `graceful_timeout` to this + 40 s; compose `stop_grace_period` is a fixed 700 s |
 | `SHUTDOWN_DRAIN_TIMEOUT` | `15` | On shutdown, seconds the worker waits for call-registry entries to clear, after the tool grace and the call saves |
 | `LOG_LEVEL` | `INFO` (`DEBUG` when `DEBUG` is on) | Level of the application's log lines. Before this setting production logged `WARNING` and up, which dropped the call lifecycle (connected, registered, ended, saved); `INFO` restores it. Per-frame lines (every audio chunk) are `DEBUG`. Gunicorn's own log keeps `GUNICORN_LOG_LEVEL` |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `50` / `50` | Database connections per backend worker (the values that were fixed in code before; now settable). See "Runtime settings" below for the budget |
 | `POSTGRES_MAX_CONNECTIONS` | `850` | Postgres `max_connections` (compose passes it to the database container; restart it to apply). Postgres' own default is 100, which the old fixed pool could already exceed |
 | `GUNICORN_WORKERS` | 2 x CPUs + 1, at most 8 | Backend worker processes. Multiplies the pool |
 | `MAX_ACTIVE_CALLS_PER_WORKER` | `20` | Live calls a worker carries. The answering webhook counts live calls in the call registry against this x the worker count (`GUNICORN_WORKERS`, else `WEB_CONCURRENCY`, which gunicorn sets itself from the number it resolved; neither set means one worker, with a startup warning). Past it the caller hears "All our lines are busy, please call back shortly." and the call hangs up, with no call row. A media socket arriving at a worker already holding this many is closed (code 1013) and its row marked failed. `0` turns the cap off. Counted in `synthiq_calls_refused_total{provider,stage}` and the `call_refused_at_capacity` log line |
+| `CALL_FAREWELL_TIMEOUT_S` / `TOOL_CALL_TIMEOUT_S` / `REALTIME_SESSION_READY_TIMEOUT_S` | `8` / `15` / `5` | Seconds the agent's goodbye may play before the call is ended, one tool call may run, and the Realtime session may take to open. Passed through by compose, so settable from the deploy console |
 | `CALL_REGISTRY_TTL` / `CALL_REGISTRY_HEARTBEAT_S` | `90` / `30` | A live call's registry entry is refreshed every 30 s by its bridge and expires 90 s after the last refresh, so a crashed worker's calls stop counting toward the cap within 90 s (was a fixed 30 minutes). Keep the interval well under the TTL |
 | `CALL_ADMISSION_COUNT_TIMEOUT_S` | `1.5` | How long the webhook waits for the registry count. On a timeout the call is admitted and `call_admission_count_timeout` is logged |
 | `GUNICORN_MAX_REQUESTS` / `GUNICORN_MAX_REQUESTS_JITTER` | `0` / `1000` | Recycle a worker after this many requests (plus a random 0 to jitter). `0` never recycles; gunicorn documents `max_requests = 0` as "automatic worker restarts are disabled" and then ignores the jitter. Was a fixed 10000, which restarted a worker, and ended every live call on it, after about that many requests |
 | `SENTRY_TRACES_SAMPLE_RATE` | `0.1` | Fraction of requests traced by Sentry, 0 to 1 (was 1.0). Errors are always reported. Reports never carry request bodies, cookies, query strings, local variables, the user's address or any header outside a short allowlist (so no `Authorization`, `Cookie`, `X-Twilio-Signature` or `telnyx-signature-ed25519`), and phone numbers and emails in what remains are masked |
 
-On shutdown a worker has 40 s (gunicorn `graceful_timeout`; the container's `stop_grace_period` is 50 s) to spend on, in order, `CALL_TOOL_GRACE_S`, about 5 s of database writes that save each call, and `SHUTDOWN_DRAIN_TIMEOUT`. The app checks this at start: `CALL_TOOL_GRACE_S + 5 + SHUTDOWN_DRAIN_TIMEOUT` must be at most 40, or it refuses to boot naming both variables. With the default drain the largest grace is 20 s. A worker killed mid-save loses the call record without any error, which is why this is refused at boot instead.
+**Deploy drain.** On SIGTERM (a deploy, `docker stop`) a worker stops taking new calls and lets the live ones finish, for up to `CALL_DRAIN_TIMEOUT_S` (default `600`, 10 minutes; a call that is still going at the cap is cut, logged as `drain_calls_cut` and counted in `synthiq_drain_calls_cut_total`). While draining:
+
+- the answering webhook refuses a new call with a spoken "We are unable to take your call right now. Please call back in a few minutes." and a hangup (HTTP 200 and a TeXML document, the same shape as the at-capacity refusal; it is counted as `synthiq_calls_refused_total{stage="draining"}`), and an outbound dial through the API gets 503 with `Retry-After`;
+- a call the carrier already answered before the SIGTERM may still open its media socket;
+- `GET /health/ready` returns 503 `{"status":"not_ready","reason":"draining"}`; `GET /health` (liveness) stays 200 so the container is not killed for draining;
+- the campaign worker starts no new dial;
+- a log line `drain_waiting` every 30 s gives the live call count, and `synthiq_draining` / `synthiq_drain_active_calls` expose it;
+- a second SIGTERM skips the wait and shuts down at once.
+
+**Trade-off: how your platform deploys decides what callers hear.** If the platform starts the new container before it stops the old one (a rolling or blue-green deploy), the new container takes new calls while the old one drains, and callers notice nothing. If it stops the old container first and only then starts the new one, there is nothing to take new calls: every new inbound call is refused with the drain message for as long as the old container drains, up to `CALL_DRAIN_TIMEOUT_S` (10 minutes by default). So a deploy that starts while a call is live can mean up to that long of refused inbound calls (and a new container that starts only afterwards). Which one you get is the platform's behaviour, which this repository cannot see, and it has not been verified for Coolify here. Check it by watching one deploy with no calls live: from a second terminal run `docker ps --filter name=backend` repeatedly during the deploy, and see whether two backend containers are up at once (rolling: the new one takes calls) or the old one is the only one up until it exits (stop-then-start). Check Coolify's own deployment settings for the resource too, but trust what you see. Until you know, the safe choice for a busy line is a short `CALL_DRAIN_TIMEOUT_S`.
+
+**Skipping the drain for an urgent deploy.** Set `CALL_DRAIN_TIMEOUT_S=0`. With `0` the worker does not wait: SIGTERM closes live calls at once (the behaviour before the drain existed) and the drain refusal is never switched on, so there is no window of refused calls and a call live on the old container is cut. This is covered by `test_a_zero_drain_is_todays_behaviour_and_exits_at_once`. The value is read when a container starts, so it governs the container it is set on: setting it and deploying makes the new container skip the drain at the deploy after, not the old one that is stopping now. For a deploy that must not wait right now, with the old container still running the default, stop that container yourself first (`docker stop -t 0 <old backend container>`, which cuts its live calls), then deploy. Neither route has been run against Coolify.
+
+Point the proxy or load balancer health check (Traefik / Coolify) at `/health/ready`, so a draining instance leaves rotation. Browser embed and realtime sessions are not tracked by the drain; they end with the worker.
+
+Time budget. After the drain a worker has 40 s (`SHUTDOWN_BUDGET_S`) for, in order, `CALL_TOOL_GRACE_S`, about 5 s of database writes that save each call, and `SHUTDOWN_DRAIN_TIMEOUT`. gunicorn's `graceful_timeout` is `CALL_DRAIN_TIMEOUT_S + 40` (640 s at the default), and the container's `stop_grace_period` is 700 s, which is above the largest allowed `graceful_timeout`. The app refuses to boot if `CALL_TOOL_GRACE_S + 5 + SHUTDOWN_DRAIN_TIMEOUT` is more than 40, or if `CALL_DRAIN_TIMEOUT_S` is outside 0 to 640 (`0` means no waiting: live calls are cut at SIGTERM, the old behaviour). A worker killed mid-save loses the call record without any error, which is why this is refused at boot instead. A deploy now takes up to 10 minutes longer when calls are live; **Coolify must honour `stop_grace_period`** (or its own stop timeout must be at least 700 s), otherwise it kills the container early and the drain is cut short.
 
 ### Runtime settings
 
@@ -470,7 +487,7 @@ credentials. One local Docker volume (`postgres_data`) is all there is by
 default, and nothing schedules a backup: **you** decide when, and copy the
 result off the server.
 
-`backend/scripts/db_backup.py` does two things. It reads the connection from
+`backend/scripts/db_backup.py` does three things (`backup`, `restore-check`, `restore`). It reads the connection from
 the environment only (`DATABASE_URL`, which the backend container already has,
 or the libpq variables `PGHOST`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`); the
 password never appears on a command line or in output.
@@ -485,7 +502,7 @@ It writes a `pg_dump` custom-format file, checks it (non-empty, readable by
 `pg_restore --list`, taken from the database that was asked for, contains tables
 including `alembic_version`, and the database has rows besides the one in
 `alembic_version`), and only then renames it into place and deletes all but the newest `--keep` dumps of that
-database. A migrated but empty database is refused (the usual cause is pointing
+database. With `--keep-days N` it instead deletes every dump older than N days (the newest is always kept, however old). A migrated but empty database is refused (the usual cause is pointing
 at the wrong database); `--allow-empty` keeps it anyway. Two backups started at
 once each write their own temporary file; the one that finds its final name
 taken fails and removes only its own. Any failure, including an empty dump, exits non-zero and leaves no
@@ -517,24 +534,54 @@ another name than the live one, and a dump with no rows besides `alembic_version
 (even with `--allow-drift`; `--allow-empty` overrides, for a database that was
 empty on purpose): an empty restore must never read as a pass.
 
-**To restore for real** (after loss), onto an empty database of the same major
-Postgres version, with the application stopped:
+**To restore for real** (after loss), with the application stopped, onto a Postgres of the same major version or newer:
 
 ```bash
-pg_restore --no-owner --no-privileges --exit-on-error --dbname=<empty database> <file>.dump
+docker compose -f docker-compose.prod.yml exec backend \
+  python scripts/db_backup.py restore /app/data/backups/<file>.dump --into <database>
 ```
 
-then start the application; `alembic upgrade head` at start-up applies any
-newer migration. The Postgres client tools must be the same major version as the
-server or newer (the backend image installs the Debian package, which is 17 on
-the current base image): an older `pg_dump` refuses a newer server.
+`restore` creates `<database>` if it does not exist (the user needs `CREATEDB`), or uses an existing one that has no tables. It refuses a database that already holds tables: it never restores over data, so drop a damaged database yourself first, deliberately. It runs `pg_restore --no-owner --no-privileges --exit-on-error`, drops the database it created if the restore fails, and then reports the alembic revision, table count and row count it found; it exits 2 if the restored copy has no rows besides `alembic_version` (`--allow-empty` overrides). Start the application against the restored database; `alembic upgrade head` at start-up applies any newer migration. The Postgres client tools must be the same major version as the server or newer (the backend image installs the Debian package, which is 17 on the current base image): an older `pg_dump` refuses a newer server.
+
+**Off-box copy (upload hook).** The script ships no uploader and no destination. If `BACKUP_UPLOAD_HOOK` is set, it is run after the dump is verified, with the dump's path as its last argument (also `BACKUP_FILE`; `BACKUP_DATABASE` names the database; the database password is not passed to it). Write the hook yourself, for example a small shell script that calls your storage tool, and have it exit non-zero on any failure. A hook that exits non-zero, is missing, or runs longer than `BACKUP_UPLOAD_TIMEOUT_S` (default 1800) makes the backup exit 2 and prunes nothing. A zero exit is all the script can know: it prints "upload hook exited 0", not "uploaded", so check the destination during the drill.
+
+**Schedule.** Nothing is scheduled for you. Example host cron, daily at 02:30 (set the variables in the crontab or an env file, not in the repo):
+
+```cron
+30 2 * * * cd /srv/synthiq && docker compose -f docker-compose.prod.yml exec -T -e BACKUP_UPLOAD_HOOK=/app/data/hooks/offsite-copy backend python scripts/db_backup.py backup --keep-days 14 >> /var/log/synthiq-backup.log 2>&1
+```
+
+A systemd timer works the same way: a oneshot service running that command, and a timer with `OnCalendar=*-*-* 02:30:00` and `Persistent=true`. Alert on the job's non-zero exit (cron mail, `OnFailure=` on the unit, or Coolify's scheduled-task failure notice); no metric covers backups.
+
+**Restore drill.** Do this once after setting up, and then every quarter. A backup you have not restored is a hope.
+
+1. Take a backup and note the file name. Fetch it from the off-box destination, not from the server, so the hook is tested too.
+2. On a scratch Postgres (never the production database; a throwaway container is enough: `docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=<scratch> postgres:17`), set `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` to it and run `python scripts/db_backup.py restore <file> --into drill`.
+3. Confirm the printed revision matches `alembic current` on production and that the row counts are plausible; query a few recent rows you know.
+4. Record the date and the time it took. Remove the scratch database.
+
+The same command run with the production server's connection and a fresh `--into` name is the real recovery; the drill proves you can.
 
 Not in the dump: the Redis volume (rate-limit counts and single-use stream
 tokens; nothing to restore) and the `caller_audio` volume (call audio files).
 Back up the audio volume alongside the database.
 
-To run it on a schedule, use the host's cron or a Coolify scheduled task that
-runs the first command; nothing is scheduled for you.
+To run it on a schedule, use the host's cron, a systemd timer or a Coolify scheduled task (see "Schedule" above).
+
+## Monitoring and alerts
+
+`ops/monitoring/synthiq-alerts.rules.yml` holds the Prometheus alert rules; every series they use is exported by the backend (`backend/tests/unit/test_alert_rules.py` fails if a rule names one that is not). `ops/monitoring/synthiq-alerts.test.yml` holds `promtool` unit tests for the rules.
+
+What you must provide: a Prometheus that scrapes the backend's `/metrics` with `Authorization: Bearer <METRICS_TOKEN>` (with no `METRICS_TOKEN` set, nobody may read it), in a scrape job named exactly `synthiq-voice-api` (the "metrics down" rule keys on it); that file loaded under `rule_files:`; and an Alertmanager whose routes match on the `severity` label, `page` (wake someone) and `warn` (look in office hours). Neither Prometheus nor Alertmanager is part of this repository's compose files.
+
+Check the rules before loading them (no server needed):
+
+```bash
+docker run --rm --entrypoint sh -v "$PWD/ops/monitoring:/rules:ro" prom/prometheus:v2.55.1 \
+  -c "promtool check rules /rules/synthiq-alerts.rules.yml && promtool test rules /rules/synthiq-alerts.test.yml"
+```
+
+Not alertable today, because the backend exports no metric for them: HTTP 5xx rate, webhook signature failures, tool timeouts, and webhook arrivals (so "no calls arriving" cannot be detected). Add the metric first, then the rule. The header of the rules file repeats this.
 
 ## Troubleshooting
 

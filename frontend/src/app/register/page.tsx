@@ -16,6 +16,10 @@ import {
 } from "@/components/ui/card";
 import { Loader2 } from "lucide-react";
 
+const PASSWORD_MIN_CHARS = 12;
+const PASSWORD_RULE =
+  "At least 12 characters (72 at most), not a common password, and not your email name.";
+
 export default function RegisterPage() {
   const { register } = useAuth();
   const [email, setEmail] = useState("");
@@ -34,8 +38,10 @@ export default function RegisterPage() {
       return;
     }
 
-    if (password.length < 8) {
-      setError("Password must be at least 8 characters");
+    // The server is the authority on the full policy (length, common passwords,
+    // email name) and its message is shown if it refuses. This only saves a trip.
+    if (password.length < PASSWORD_MIN_CHARS) {
+      setError(`Password must be at least ${PASSWORD_MIN_CHARS} characters.`);
       return;
     }
 
@@ -96,8 +102,13 @@ export default function RegisterPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
+                aria-describedby="password-rules"
+                autoComplete="new-password"
                 disabled={isLoading}
               />
+              <p id="password-rules" className="text-xs text-muted-foreground">
+                {PASSWORD_RULE}
+              </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="confirmPassword">Confirm Password</Label>
