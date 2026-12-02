@@ -70,11 +70,6 @@ class _Session:
     async def request_response(self, event_id: str | None = None) -> None:
         self.sent.append(("create", event_id or ""))
 
-    async def handle_function_call_event(self, event: Any) -> dict[str, Any]:
-        result = await self.execute_function_call(event)
-        await self.request_response()
-        return result
-
     def creates(self) -> list[str]:
         return [value for kind, value in self.sent if kind == "create"]
 

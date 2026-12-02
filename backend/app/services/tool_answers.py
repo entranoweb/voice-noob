@@ -6,8 +6,9 @@ model's events, so the caller's speech events, the audio and the provider's
 errors all queue behind a CRM request, and several calls in one response run one
 after the other.
 
-Here each call is a task and the loop keeps reading. The sequencing is the phone
-bridge's (``_ToolCalls`` in ``telephony_ws``): Realtime holds one active
+Here each call is a task and the loop keeps reading. The phone bridge
+(``_ToolCalls`` in ``telephony_ws``) subclasses this and adds ending the call;
+the sequencing is shared. Realtime holds one active
 response, so the model is asked to speak (one ``response.create``, tagged with an
 ``event_id``) only when no tool is outstanding and no response is active; the
 outputs themselves go out as each tool finishes; a create the provider rejects
@@ -47,7 +48,7 @@ class ToolAnswers:
     def __init__(self, *, realtime_session: GPTRealtimeSession, log: Any) -> None:
         self._session = realtime_session
         self._log = log
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: dict[asyncio.Task[None], str] = {}
         self._outstanding = 0
         # Active from the moment we ask, not from ``response.created``.
         self._response_active = False
@@ -79,21 +80,37 @@ class ToolAnswers:
 
     def start(self, event: Any) -> None:
         """Begin a tool without waiting for it."""
+        name = str(getattr(event, "name", "") or "")
+        # Counted now, not when the task first runs: a hang-up in between must
+        # still find a tool in flight.
         self._outstanding += 1
+        self._on_tool_started(name)
         task = asyncio.create_task(self._run(event), name="tool_call")
-        self._tasks.add(task)
+        self._tasks[task] = name
+        # Whatever way the task ends, including cancelled before it ever ran,
+        # the count comes back down exactly once.
         task.add_done_callback(self._release)
 
     def _release(self, task: asyncio.Task[None]) -> None:
-        if task in self._tasks:
-            self._tasks.discard(task)
-            self._outstanding -= 1
+        name = self._tasks.pop(task, None)
+        if name is None:
+            return
+        self._outstanding -= 1
+        self._on_tool_released(name)
+
+    async def _execute(self, event: Any) -> None:
+        """Run one tool and send its output. A subclass may wrap or record it."""
+        self._log.info(
+            "handling_function_call",
+            tool_call_id=str(getattr(event, "call_id", "")),
+            name=event.name,
+        )
+        await self._session.execute_function_call(event)
 
     async def _run(self, event: Any) -> None:
         call_id = str(getattr(event, "call_id", ""))
-        self._log.info("handling_function_call", tool_call_id=call_id, name=event.name)
         try:
-            await self._session.execute_function_call(event)
+            await self._execute(event)
             self._answer_due = True
             self._answered_calls.append(call_id)
         except Exception as err:
@@ -109,6 +126,7 @@ class ToolAnswers:
         self._response_active = True
         self._pending_id = None
         self._stop_timer()
+        self._on_response_created()
 
     async def response_done(self) -> None:
         self._response_active = False
@@ -121,6 +139,8 @@ class ToolAnswers:
         if event_id is None or event_id not in self._sent:
             return
         self._log.warning("tool_response_rejected", event_id=event_id, code=code)
+        if await self._rejected_create(event_id, code):
+            return
         self._owe(self._sent.pop(event_id))
         if self._pending_id == event_id:
             self._pending_id = None
@@ -138,11 +158,12 @@ class ToolAnswers:
         sending ours as well talks over them or is rejected.
         """
         self._user_speaking = True
-        if self._answer_due:
+        if self._answer_due and not self._answer_survives_speech():
             self._drop_answer("caller_spoke_before_answer")
 
     async def speech_stopped(self) -> None:
         self._user_speaking = False
+        self._on_speech_stopped()
         await self._settle()
 
     def _drop_answer(self, why: str) -> None:
@@ -154,6 +175,11 @@ class ToolAnswers:
         self._answer_due = True
         self._answered_calls = [*call_ids, *self._answered_calls]
 
+    def _clear_pending(self) -> None:
+        self._pending_id = None
+        self._response_active = False
+        self._stop_timer()
+
     def _stop_timer(self) -> None:
         timer, self._pending_timer = self._pending_timer, None
         if timer is not None and timer is not asyncio.current_task():
@@ -161,18 +187,70 @@ class ToolAnswers:
 
     async def _settle(self) -> None:
         try:
-            if self._outstanding or self._response_active:
-                return
-            if self._user_speaking:
-                if self._answer_due:
-                    self._drop_answer("caller_speaking")
-                return
-            if self._answer_due:
-                await self._ask_for_answer()
+            await self._settle_unsafe()
         except Exception as err:
             log_exception(self._log, "tool_settle_failed", err)
 
-    async def _ask_for_answer(self) -> None:
+    async def _settle_unsafe(self) -> None:
+        if self._outstanding or self._response_active:
+            return
+        if self._user_speaking:
+            if self._answer_due and not self._answer_survives_speech():
+                self._drop_answer("caller_speaking")
+            self._on_settled_while_speaking()
+            return
+        self._before_ask()
+        if self._answer_due and await self._ask_for_answer():
+            return
+        self._on_settled()
+
+    # Hooks. Nothing here does anything: a session with more to sequence than
+    # an answer (the phone bridge's goodbye and hang-up) overrides them.
+
+    def _pending_timeouts(self) -> tuple[float, float]:
+        """Seconds before a create that has not started is warned about, then lost."""
+        return PENDING_RESPONSE_TIMEOUT_S, PENDING_RESPONSE_HARD_TIMEOUT_S
+
+    def _on_tool_started(self, name: str) -> None:
+        """A tool was counted as outstanding."""
+
+    def _on_tool_released(self, name: str) -> None:
+        """A tool is no longer outstanding."""
+
+    def _on_response_created(self) -> None:
+        """The provider started a response."""
+
+    def _on_speech_stopped(self) -> None:
+        """The caller's turn ended (before settling)."""
+
+    def _answer_survives_speech(self) -> bool:
+        """Whether an answer not yet asked for is kept when the caller speaks."""
+        return False
+
+    def _on_settled_while_speaking(self) -> None:
+        """Settling found the caller speaking and nothing outstanding."""
+
+    def _before_ask(self) -> None:
+        """Settling found nothing outstanding or active and the caller silent."""
+
+    def _on_settled(self) -> None:
+        """Settling ended with no ``response.create`` sent."""
+
+    async def _rejected_create(self, event_id: str, code: str | None) -> bool:  # noqa: ARG002
+        """Handle a rejected create specially; True when it has been dealt with."""
+        return False
+
+    def _before_create(self, event_id: str) -> None:
+        """A ``response.create`` is about to be sent (before the await)."""
+
+    def _on_create_failed(self) -> None:
+        """Sending the create raised; the pending state is already cleared."""
+
+    def _on_create_sent(self) -> bool:
+        """The create was sent. True when what it asks for is still awaited."""
+        return False
+
+    async def _ask_for_answer(self) -> bool:
         self._answer_due = False
         call_ids, self._answered_calls = self._answered_calls, []
         self._response_active = True
@@ -181,38 +259,46 @@ class ToolAnswers:
         self._sent[event_id] = call_ids
         while len(self._sent) > SENT_CREATES_KEPT:
             del self._sent[next(iter(self._sent))]
+        self._before_create(event_id)
         try:
             await self._session.request_response(event_id=event_id)
         except Exception as err:
-            self._pending_id = None
-            self._response_active = False
-            self._stop_timer()
+            self._clear_pending()
             self._sent.pop(event_id, None)
             log_exception(self._log, "tool_response_request_failed", err, tool_call_ids=call_ids)
+            self._on_create_failed()
         else:
+            awaited = self._on_create_sent()
             if self._pending_id == event_id:
                 self._stop_timer()
                 self._pending_timer = asyncio.create_task(
                     self._pending_expired(event_id), name="pending_response"
                 )
+            return awaited
+        return False
 
     async def _pending_expired(self, event_id: str) -> None:
-        await asyncio.sleep(PENDING_RESPONSE_TIMEOUT_S)
+        warn_s, lost_s = self._pending_timeouts()
+        await asyncio.sleep(warn_s)
         if self._pending_id != event_id:
             return
         self._log.warning("tool_response_slow", event_id=event_id)
-        await asyncio.sleep(PENDING_RESPONSE_HARD_TIMEOUT_S)
+        await asyncio.sleep(lost_s)
         if self._pending_id == event_id:
             self._log.warning("tool_response_never_started", event_id=event_id)
-            self._pending_id = None
-            self._response_active = False
-            self._pending_timer = None
-            self._owe(self._sent.pop(event_id, []))
-            await self._settle()
+            await self._pending_lost(event_id)
+
+    async def _pending_lost(self, event_id: str) -> None:
+        self._clear_pending()
+        self._owe(self._sent.pop(event_id, []))
+        await self._settle()
 
     async def cancel(self) -> None:
         """Cancel what is still running and wait for it: nothing outlives the session."""
-        tasks = [*self._tasks]
+        await self._cancel_tasks([])
+
+    async def _cancel_tasks(self, extra: list[asyncio.Task[None]]) -> None:
+        tasks = [*self._tasks, *extra]
         if self._pending_timer is not None:
             tasks.append(self._pending_timer)
             self._pending_timer = None
