@@ -16,8 +16,11 @@ from fastapi import HTTPException
 from sqlalchemy import func, select, update
 
 from app.api import telephony
+from app.core.call_ref import mint_call_ref
 from app.models.agent import Agent
 from app.models.call_record import CallDirection, CallRecord
+from app.models.campaign import Campaign, CampaignContact
+from app.models.contact import Contact
 from app.models.workspace import Workspace
 from app.services.telephony.base import CallInfo
 from app.services.telephony.base import CallStatus as CarrierStatus
@@ -157,3 +160,119 @@ async def test_twilio_answer_for_deactivated_agent_says_goodbye_and_ends_row(
     assert row.status == "failed"
     assert row.ended_at is not None
     assert row.termination_reason == "agent_inactive"
+
+
+@pytest.mark.asyncio
+async def test_answer_for_deactivated_agent_releases_the_campaign_contact(
+    env: dict[str, Any],
+) -> None:
+    """A campaign contact must leave CALLING when its call is refused here, not
+    wait for the stale sweeper."""
+    async with env["session_maker"]() as session:
+        user_id = (await session.get(Agent, uuid.UUID(env["agent_id"]))).user_id  # type: ignore[union-attr]
+        workspace = Workspace(id=uuid.uuid4(), name="w", user_id=user_id, settings={})
+        session.add(workspace)
+        await session.flush()
+        campaign = Campaign(
+            id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            workspace_id=workspace.id,
+            agent_id=uuid.UUID(env["agent_id"]),
+            name="c",
+            status="running",
+            from_phone_number=AGENT_NUMBER,
+            max_attempts_per_contact=1,
+        )
+        contact = Contact(user_id=user_id, first_name="n", phone_number=CALLER_NUMBER)
+        session.add_all([campaign, contact])
+        await session.flush()
+        cc = CampaignContact(
+            campaign_id=campaign.id, contact_id=contact.id, status="calling", attempts=1
+        )
+        session.add(cc)
+        await session.flush()
+        record = CallRecord(
+            user_id=uuid.uuid4(),
+            provider="telnyx",
+            provider_call_id=SID,
+            agent_id=uuid.UUID(env["agent_id"]),
+            campaign_contact_id=cc.id,
+            direction=CallDirection.OUTBOUND.value,
+            status="ringing",
+            from_number=AGENT_NUMBER,
+            to_number=CALLER_NUMBER,
+        )
+        session.add(record)
+        await session.commit()
+        cc_id, record_id = cc.id, record.id
+    await _deactivate(env)
+
+    body = _form({"CallSid": SID})
+    async with _client() as client:
+        response = await client.post(
+            f"/webhooks/telnyx/answer?agent_id={env['agent_id']}",
+            content=body,
+            headers=_telnyx_headers(env, body),
+        )
+
+    assert response.status_code == 200
+    _assert_spoken_hangup(response.text)
+    async with env["session_maker"]() as session:
+        refreshed = await session.get(CampaignContact, cc_id)
+    assert refreshed is not None
+    assert refreshed.status == "failed"
+    assert refreshed.last_call_id == record_id
+
+
+@pytest.mark.asyncio
+async def test_telnyx_answer_binds_the_carrier_id_then_refuses(env: dict[str, Any]) -> None:
+    """The row is written with no carrier id and a call_ref; the refusal must
+    find it by the id the answer just bound, so the row ends rather than stays
+    ``initiated`` with a NULL id."""
+    async with env["session_maker"]() as session:
+        record = CallRecord(
+            user_id=uuid.uuid4(),
+            provider="telnyx",
+            provider_call_id=None,
+            agent_id=uuid.UUID(env["agent_id"]),
+            direction=CallDirection.OUTBOUND.value,
+            status="initiated",
+            from_number=AGENT_NUMBER,
+            to_number=CALLER_NUMBER,
+        )
+        session.add(record)
+        await session.commit()
+        record_id = record.id
+    await _deactivate(env)
+
+    body = _form({"CallSid": SID})
+    async with _client() as client:
+        response = await client.post(
+            f"/webhooks/telnyx/answer?agent_id={env['agent_id']}&call_ref={mint_call_ref(record_id)}",
+            content=body,
+            headers=_telnyx_headers(env, body),
+        )
+
+    _assert_spoken_hangup(response.text)
+    row = await _row(env, record_id)
+    assert row.provider_call_id == SID
+    assert row.status == "failed"
+    assert row.ended_at is not None
+    assert row.termination_reason == "agent_inactive"
+
+
+@pytest.mark.asyncio
+async def test_a_retried_refusal_gets_the_same_goodbye(env: dict[str, Any]) -> None:
+    record_id = await _seed_row(env, "telnyx", SID)
+    await _deactivate(env)
+    body = _form({"CallSid": SID})
+    headers = _telnyx_headers(env, body)  # one signature: a genuine carrier retry
+    url = f"/webhooks/telnyx/answer?agent_id={env['agent_id']}"
+    async with _client() as client:
+        first = await client.post(url, content=body, headers=headers)
+        again = await client.post(url, content=body, headers=headers)
+
+    assert first.status_code == again.status_code == 200
+    _assert_spoken_hangup(first.text)
+    assert again.text == first.text
+    assert (await _row(env, record_id)).status == "failed"

@@ -1666,23 +1666,34 @@ async def _refuse_inactive_outbound(
     hang up, and end the row, which the stream door would otherwise leave
     ``ringing`` (it closes 4003). Ending is idempotent: a retry finds the row
     already ended and gets the same document."""
-    if provider_call_id:
-        await db.execute(
-            update(CallRecord)
-            .where(
+    call_record = (
+        await db.scalar(
+            select(CallRecord).where(
                 CallRecord.provider == provider,
                 CallRecord.provider_call_id == provider_call_id,
                 CallRecord.direction == CallDirection.OUTBOUND.value,
-                CallRecord.ended_at.is_(None),
-            )
-            .values(
-                status=CallStatus.FAILED.value,
-                ended_at=datetime.now(UTC),
-                termination_reason=TerminationReason.AGENT_INACTIVE.value,
             )
         )
+        if provider_call_id
+        else None
+    )
+    # Through _finish_call like every other terminal path: transition-only, and
+    # the campaign contact leaves CALLING instead of waiting for the sweeper.
+    if (
+        call_record is not None
+        and not _is_terminal(call_record)
+        and await _finish_call(db, call_record, CallStatus.FAILED.value, None)
+    ):
+        call_record.termination_reason = TerminationReason.AGENT_INACTIVE.value
         await db.commit()
         mark_committed(request)
+        await update_campaign_contact_from_call(
+            call_record=call_record,
+            call_status=call_record.status,
+            duration_seconds=call_record.duration_seconds or 0,
+            db=db,
+        )
+        await db.commit()
     logger.warning("outbound_answer_for_inactive_agent", provider=provider)
     return await _answer_response(request, INACTIVE_AGENT_DOCUMENT)
 
