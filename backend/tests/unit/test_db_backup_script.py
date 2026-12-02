@@ -70,6 +70,10 @@ if sql.startswith(("CREATE DATABASE", "DROP DATABASE")):
     sys.exit(0)
 key = "FAKE_RESTORED" if db.startswith("restore_check_") else "FAKE_LIVE"
 counts = json.loads(os.environ.get(key, '{{"users": 3, "alembic_version": 1}}'))
+if "pg_database" in sql:
+    if os.environ.get("FAKE_EXISTS"):
+        print("1")
+    sys.exit(0)
 if "count(*)" not in sql:
     print("rev_1")
 else:
@@ -347,3 +351,179 @@ def test_a_losing_backup_does_not_delete_the_winners_file(
     ]
     assert len(files) == 2
     assert files[0] != files[1]  # each run wrote its own partial
+
+
+# --- upload hook, day-based retention, restore ---------------------------------------------
+
+
+def _hook(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "hook.py"
+    path.write_text(f"#!{sys.executable}\n{body}\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def test_upload_hook_gets_the_dump_path_and_no_database_password(
+    script: ModuleType,
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen = tmp_path / "seen.json"
+    hook = _hook(
+        tmp_path,
+        "import json, os, sys\n"
+        f"open({str(seen)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], "
+        "'file': os.environ.get('BACKUP_FILE'), 'db': os.environ.get('BACKUP_DATABASE'), "
+        "'leak': [k for k in ('DATABASE_URL', 'PGPASSWORD') if k in os.environ]}))",
+    )
+    monkeypatch.setenv("BACKUP_UPLOAD_HOOK", f"{hook} --dest placeholder")
+    assert run(script, tmp_path) == 0
+    (name,) = dumps(tmp_path)
+    got = json.loads(seen.read_text())
+    assert got["argv"] == ["--dest", "placeholder", str(tmp_path / "out" / name)]
+    assert got["file"] == str(tmp_path / "out" / name)
+    assert got["db"] == "appdb"
+    assert got["leak"] == []
+    out = capsys.readouterr().out
+    assert "upload hook exited 0" in out
+    assert "uploaded" not in out.replace("upload hook exited 0", "")
+
+
+def test_a_failing_upload_hook_fails_the_backup_and_keeps_every_local_dump(
+    script: ModuleType,
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    older = out_dir / "synthiq-appdb-20200101T000000Z.dump"
+    older.write_text("x")
+    hook = _hook(tmp_path, f"import sys; sys.stderr.write('no route ' + {PASSWORD!r}); sys.exit(7)")
+    monkeypatch.setenv("BACKUP_UPLOAD_HOOK", str(hook))
+    assert run(script, tmp_path, "--keep", "1") == script.EXIT_FAILURE
+    err = capsys.readouterr().err
+    assert "exited 7" in err
+    assert "not copied" in err
+    assert PASSWORD not in err
+    assert older.exists()  # nothing pruned while the off-box copy is unconfirmed
+    assert len(dumps(tmp_path)) == 2
+
+
+def test_a_missing_upload_hook_command_is_a_failure_not_a_skip(
+    script: ModuleType,
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("BACKUP_UPLOAD_HOOK", "/nonexistent/offsite-copy")
+    assert run(script, tmp_path) == script.EXIT_FAILURE
+    assert "not installed" in capsys.readouterr().err
+
+
+def test_a_hanging_upload_hook_times_out(
+    script: ModuleType,
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hook = _hook(tmp_path, "import time; time.sleep(30)")
+    monkeypatch.setenv("BACKUP_UPLOAD_HOOK", str(hook))
+    monkeypatch.setenv("BACKUP_UPLOAD_TIMEOUT_S", "1")
+    assert run(script, tmp_path) == script.EXIT_FAILURE
+    assert "did not finish" in capsys.readouterr().err
+
+
+def test_keep_days_prunes_by_age_and_always_keeps_the_newest(
+    script: ModuleType, fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _freeze_the_clock(script, monkeypatch)  # now = 2026-01-01 12:00
+    out = tmp_path / "out"
+    out.mkdir()
+    for stamp in ("20251201T020000Z", "20251220T020000Z", "20251230T020000Z"):
+        (out / f"synthiq-appdb-{stamp}.dump").write_text("x")
+    (out / "synthiq-otherdb-20200101T020000Z.dump").write_text("x")
+    assert run(script, tmp_path, "--keep-days", "7") == 0
+    names = dumps(tmp_path)
+    assert "synthiq-appdb-20251201T020000Z.dump" not in names
+    assert "synthiq-appdb-20251220T020000Z.dump" not in names
+    assert "synthiq-appdb-20251230T020000Z.dump" in names  # inside 7 days
+    assert "synthiq-otherdb-20200101T020000Z.dump" in names  # another database's: untouched
+    assert "synthiq-appdb-20260101T120000Z.dump" in names
+
+
+def test_keep_days_never_deletes_the_only_old_dump(script: ModuleType, tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    out = tmp_path / "out"
+    out.mkdir()
+    only = out / "synthiq-appdb-20200101T020000Z.dump"
+    only.write_text("x")
+    assert script.stale_dumps(out, "appdb", 14, 7, datetime(2026, 1, 1, tzinfo=UTC)) == []
+
+
+def restore_into(script: ModuleType, dump: Path, *extra: str) -> int:
+    return int(script.main(["restore", str(dump), *extra]))
+
+
+def test_restore_requires_an_explicit_target(
+    script: ModuleType, fakes: Path, tmp_path: Path
+) -> None:
+    assert run(script, tmp_path) == 0
+    (name,) = dumps(tmp_path)
+    with pytest.raises(SystemExit):
+        restore_into(script, tmp_path / "out" / name)
+
+
+def test_restore_refuses_a_database_that_already_has_tables(
+    script: ModuleType,
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert run(script, tmp_path) == 0
+    (name,) = dumps(tmp_path)
+    monkeypatch.setenv("FAKE_EXISTS", "1")
+    monkeypatch.setenv("FAKE_LIVE", json.dumps({"users": 5}))
+    assert restore_into(script, tmp_path / "out" / name, "--into", "appdb") == script.EXIT_FAILURE
+    assert "not restoring over existing data" in capsys.readouterr().err
+    pg_restore_calls = [line for line in fakes.read_text().splitlines() if "pg_restore" in line]
+    assert pg_restore_calls == []
+
+
+def test_restore_into_a_new_database_reports_what_it_restored(
+    script: ModuleType,
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert run(script, tmp_path) == 0
+    (name,) = dumps(tmp_path)
+    monkeypatch.setenv("FAKE_RESTORED", json.dumps({"users": 3, "alembic_version": 1}))
+    monkeypatch.setenv("FAKE_LIVE", json.dumps({"users": 3, "alembic_version": 1}))
+    code = restore_into(script, tmp_path / "out" / name, "--into", "drill_db")
+    assert code == 0
+    assert "restore ok: drill_db" in capsys.readouterr().out
+
+
+def test_restore_of_a_dump_with_no_rows_fails(
+    script: ModuleType,
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert run(script, tmp_path) == 0
+    (name,) = dumps(tmp_path)
+    monkeypatch.setenv("FAKE_LIVE", json.dumps({"alembic_version": 1}))
+    assert (
+        restore_into(script, tmp_path / "out" / name, "--into", "drill_db") == script.EXIT_FAILURE
+    )
+    assert "no rows outside alembic_version" in capsys.readouterr().err

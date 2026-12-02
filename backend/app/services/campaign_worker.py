@@ -38,6 +38,7 @@ from app.monitoring.metrics import (
     record_redis_refusal,
 )
 from app.services import call_admission, call_registry, outbound_limits
+from app.services.drain import is_draining
 from app.services.telephony.telnyx_service import TelnyxConfigError, TelnyxService
 from app.services.telephony.twilio_service import TwilioService, is_ambiguous_send_failure
 
@@ -116,6 +117,8 @@ class CampaignWorker:
 
     async def _process_campaigns(self) -> None:
         """Sweep stale contacts, then process every running campaign."""
+        if is_draining():
+            return  # no new calls while the deploy drain runs; the sweep can wait
         try:
             async with AsyncSessionLocal() as db:
                 await self._sweep_stale_calling(db)

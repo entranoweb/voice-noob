@@ -106,6 +106,12 @@ PROVIDER_ERRORS_FATAL = Counter(
     registry=REGISTRY,
 )
 
+CALLS_CUT_BY_DRAIN = Counter(
+    "synthiq_drain_calls_cut_total",
+    "Live calls still running when the deploy drain ran out and shutdown closed them",
+    registry=REGISTRY,
+)
+
 # Histograms
 CALLS_DURATION = Histogram(
     "synthiq_call_duration_seconds",
@@ -142,6 +148,34 @@ ACTIVE_CALLS = Gauge(
     # share when it dies (its calls died with it) instead of counting them forever.
     multiprocess_mode="livesum",
 )
+
+DRAINING = Gauge(
+    "synthiq_draining",
+    "1 while a worker is draining on SIGTERM (new calls refused, live calls finishing)",
+    registry=REGISTRY,
+    multiprocess_mode="livemax",
+)
+
+DRAIN_ACTIVE_CALLS = Gauge(
+    "synthiq_drain_active_calls",
+    "Phone calls still live in the workers that are draining",
+    registry=REGISTRY,
+    multiprocess_mode="livesum",
+)
+
+
+def record_drain_state(*, draining: bool, active_calls: int) -> None:
+    """Publish this worker's drain state (called every poll while draining)."""
+    if not settings.ENABLE_PROMETHEUS_METRICS:
+        return
+    DRAINING.set(1 if draining else 0)
+    DRAIN_ACTIVE_CALLS.set(active_calls)
+
+
+def record_calls_cut_by_drain(count: int) -> None:
+    """Count calls the drain timeout left running for shutdown to close."""
+    if settings.ENABLE_PROMETHEUS_METRICS and count > 0:
+        CALLS_CUT_BY_DRAIN.inc(count)
 
 
 def record_call_initiated(agent_id: str) -> None:
@@ -183,8 +217,9 @@ def record_call_refused(provider: str, stage: str) -> None:
 
     Args:
         provider: ``telnyx`` or ``twilio``.
-        stage: ``webhook`` (answered with a busy message) or ``socket`` (media
-            stream closed after the webhook let it through).
+        stage: ``webhook`` (answered with a busy message), ``socket`` (media
+            stream closed after the webhook let it through) or ``draining``
+            (the worker is draining for a deploy: answered with a spoken refusal).
     """
     if not settings.ENABLE_PROMETHEUS_METRICS:
         return

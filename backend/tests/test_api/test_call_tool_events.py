@@ -124,7 +124,7 @@ class TestToolEventsAreReadableThroughTheApi:
             return {"success": True, "contact": {"id": 7, "first_name": "Alex"}}
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        await session.handle_function_call_event(_event())
+        await session.execute_function_call(_event())
 
         body = (await client.get(f"/api/v1/calls/{call.id}")).json()
 
@@ -209,7 +209,7 @@ class TestOkIsNeverInvented:
             return result
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        await session.handle_function_call_event(_event())
+        await session.execute_function_call(_event())
 
         events = (await client.get(f"/api/v1/calls/{call.id}")).json()["tool_events"]
         assert [e["ok"] for e in events] == [False]
@@ -232,7 +232,7 @@ class TestOkIsNeverInvented:
             return {"success": True}
 
         session.handle_tool_call = hang  # type: ignore[method-assign]
-        await session.handle_function_call_event(_event())
+        await session.execute_function_call(_event())
 
         events = (await client.get(f"/api/v1/calls/{call.id}")).json()["tool_events"]
         assert [e["ok"] for e in events] == [False]
@@ -252,7 +252,7 @@ class TestOkIsNeverInvented:
             raise RuntimeError("clinic system down for +447700900999")
 
         session.handle_tool_call = boom  # type: ignore[method-assign]
-        result = await session.handle_function_call_event(_event())
+        result = await session.execute_function_call(_event())
 
         assert result["success"] is False
         events = (await client.get(f"/api/v1/calls/{call.id}")).json()["tool_events"]
@@ -270,7 +270,7 @@ class TestOkIsNeverInvented:
         session = await _session_on_call(maker, call, user)
         event = SimpleNamespace(call_id="fc-2", name="book_appointment", arguments="{not json")
 
-        await session.handle_function_call_event(event)
+        await session.execute_function_call(event)
 
         events = (await client.get(f"/api/v1/calls/{call.id}")).json()["tool_events"]
         assert [(e["tool_name"], e["ok"]) for e in events] == [("book_appointment", False)]
@@ -300,10 +300,10 @@ class TestRecordingNeverBreaksTheCall:
             return {"success": True}
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        result = await session.handle_function_call_event(_event())
+        result = await session.execute_function_call(_event())
 
         assert result == {"success": True}
-        session.connection.response.create.assert_awaited_once()
+        session.connection.response.create.assert_not_awaited()
         assert TOOL_EVENTS_DROPPED._value.get() == before + 1
 
     @pytest.mark.asyncio
@@ -322,7 +322,7 @@ class TestRecordingNeverBreaksTheCall:
             return {"success": True}
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        await session.handle_function_call_event(_event())
+        await session.execute_function_call(_event())
 
         async with maker() as db:
             count = (
@@ -349,7 +349,7 @@ class TestHangUpAndOrdering:
             return {"success": True}
 
         session.handle_tool_call = hang  # type: ignore[method-assign]
-        task = asyncio.create_task(session.handle_function_call_event(_event()))
+        task = asyncio.create_task(session.execute_function_call(_event()))
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -379,7 +379,7 @@ class TestHangUpAndOrdering:
             order.append("record")
 
         monkeypatch.setattr("app.services.gpt_realtime.record_tool_event", slow_record)
-        await session.handle_function_call_event(
+        await session.execute_function_call(
             SimpleNamespace(call_id="fc-3", name="book_appointment", arguments="{bad")
         )
 
@@ -410,7 +410,7 @@ class TestHangUpAndOrdering:
             return {"success": True}
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        assert (await session.handle_function_call_event(_event()))["success"] is True
+        assert (await session.execute_function_call(_event()))["success"] is True
 
         shared.commit.assert_not_awaited()
         shared.add.assert_not_called()
@@ -487,7 +487,7 @@ class TestWhatIsStored:
             return {"success": True, "access_token": "tok-123", "notes": "n" * 10_000}
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        await session.handle_function_call_event(
+        await session.execute_function_call(
             _event(arguments={"api_key": "sk-secret", "nested": {"password": "pw"}, "q": "x" * 900})
         )
 
@@ -516,7 +516,7 @@ class TestWhatIsStored:
             return {"success": True}
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        await session.handle_function_call_event(_event())
+        await session.execute_function_call(_event())
 
         async with maker() as db:
             counts = await data_protection.erase_account_data(db, user.id)
@@ -553,7 +553,7 @@ class TestRetention:
                 return {"success": True}
 
             session.handle_tool_call = tool  # type: ignore[method-assign]
-            await session.handle_function_call_event(_event())
+            await session.execute_function_call(_event())
 
         async with maker() as db:
             counts = await data_protection.cleanup_expired_data(db, user_id=user.id)
@@ -600,7 +600,7 @@ class TestTenantScoping:
             return {"success": True}
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        await session.handle_function_call_event(_event())
+        await session.execute_function_call(_event())
 
         assert (await client.get(f"/api/v1/calls/{mine.id}")).json()["tool_events"] == []
 
@@ -620,7 +620,7 @@ class TestLookupByCarrierId:
             return {"success": True}
 
         session.handle_tool_call = tool  # type: ignore[method-assign]
-        await session.handle_function_call_event(_event())
+        await session.execute_function_call(_event())
 
         response = await client.get("/api/v1/calls/by-provider/v3:abc-123")
 

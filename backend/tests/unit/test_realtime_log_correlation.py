@@ -138,7 +138,7 @@ class TestModelErrorLog:
         event = SimpleNamespace(call_id="tool-call-1", name="lookup", arguments="{}")
 
         with capture_logs() as logs:
-            await session.handle_function_call_event(event)
+            await session.execute_function_call(event)
 
         done = _record(logs, "function_call_completed")
         assert done["call_id"] == CALL_ID

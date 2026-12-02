@@ -19,7 +19,7 @@ from app.api.integrations import get_workspace_integrations
 from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.config import settings
-from app.core.limiter import limiter
+from app.core.limiter import limiter, require_rate_limit_store
 from app.core.limits import (
     MAX_DURATION_SECONDS,
     SHORT_TEXT_MAX_CHARS,
@@ -38,6 +38,7 @@ from app.core.ws_ticket import (
 from app.db.session import DbScope, get_db, get_db_scope
 from app.models.agent import Agent
 from app.models.user import User
+from app.services.end_call import EndCallSession, end_when_agent_hangs_up
 from app.services.gpt_realtime import GPTRealtimeSession, build_instructions_with_language
 from app.services.realtime_models import (
     ClientSecretError,
@@ -375,6 +376,8 @@ async def _bridge_audio_streams(  # noqa: PLR0915
         logger: Structured logger
     """
 
+    end_call = EndCallSession(realtime_session, log=logger)
+
     async def client_to_realtime() -> None:
         """Forward messages from client to GPT Realtime."""
         try:
@@ -415,7 +418,7 @@ async def _bridge_audio_streams(  # noqa: PLR0915
 
     async def realtime_to_client() -> None:
         """Forward messages from GPT Realtime to client."""
-        tools = ToolAnswers(realtime_session=realtime_session, log=logger)
+        tools = ToolAnswers(realtime_session=end_call, log=logger)  # type: ignore[arg-type]
         try:
             if not realtime_session.connection:
                 logger.error("no_realtime_connection")
@@ -428,6 +431,7 @@ async def _bridge_audio_streams(  # noqa: PLR0915
 
                     logger.info("realtime_event", event_type=event_type)
                     realtime_session.observe_event(event)
+                    end_call.observe(event)
 
                     # Handle tool calls internally
                     # Beside this loop: a slow tool must not hold the events behind it.
@@ -452,22 +456,21 @@ async def _bridge_audio_streams(  # noqa: PLR0915
         finally:
             await tools.cancel()
 
-    # Run both directions concurrently and check for errors
-    results = await asyncio.gather(
-        client_to_realtime(),
-        realtime_to_client(),
-        return_exceptions=True,
-    )
-
-    # Check and log any exceptions from the concurrent tasks
-    for i, result in enumerate(results):
-        if isinstance(result, BaseException):
-            task_name = "client_to_realtime" if i == 0 else "realtime_to_client"
+    # Run both directions concurrently; the agent's end_call ends both.
+    work = [
+        asyncio.create_task(client_to_realtime(), name="client_to_realtime"),
+        asyncio.create_task(realtime_to_client(), name="realtime_to_client"),
+    ]
+    await end_when_agent_hangs_up(client_ws, end_call, work, log=logger)
+    for task in work:
+        if task.cancelled():
+            continue
+        if (err := task.exception()) is not None:
             logger.error(
                 "bridge_task_failed",
-                task=task_name,
-                error=str(result),
-                error_type=type(result).__name__,
+                task=task.get_name(),
+                error=str(err),
+                error_type=type(err).__name__,
             )
 
 
@@ -476,7 +479,7 @@ async def _bridge_audio_streams(  # noqa: PLR0915
 # =============================================================================
 
 
-@webrtc_router.post("/session/{agent_id}")
+@webrtc_router.post("/session/{agent_id}", dependencies=[Depends(require_rate_limit_store)])
 @limiter.limit(REALTIME_SESSION_LIMIT)
 async def create_webrtc_session(
     request: Request,
@@ -663,7 +666,7 @@ async def create_socket_ticket(
     return {"ticket": ticket, "expires_in": TICKET_TTL_SECONDS}
 
 
-@webrtc_router.get("/token/{agent_id}")
+@webrtc_router.get("/token/{agent_id}", dependencies=[Depends(require_rate_limit_store)])
 @limiter.limit(REALTIME_TOKEN_LIMIT)
 async def get_ephemeral_token(
     request: Request,
