@@ -3,6 +3,7 @@
 import logging
 from collections.abc import AsyncGenerator, Callable
 
+from fastapi.exceptions import RequestValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from starlette.exceptions import HTTPException
 
@@ -41,8 +42,8 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         try:
             yield session
             await session.commit()
-        except HTTPException:
-            # An answer (401, 404, 429 ...) raised by the handler, not a
+        except (HTTPException, RequestValidationError):
+            # An answer (401, 404, 422, 429 ...) raised by the handler, not a
             # database failure: undo whatever it staged, log nothing here.
             await session.rollback()
             raise

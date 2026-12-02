@@ -87,3 +87,20 @@ async def test_a_handler_that_succeeds_commits(fake_session: _FakeSession) -> No
         await generator.__anext__()
 
     assert fake_session.calls == ["commit", "close"]
+
+
+@pytest.mark.asyncio
+async def test_a_validation_refusal_from_a_handler_is_not_a_database_error(
+    fake_session: _FakeSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A handler that raises RequestValidationError (the password policy does) answers 422."""
+    from fastapi.exceptions import RequestValidationError
+
+    refusal = RequestValidationError(
+        [{"type": "password_policy", "loc": ("body", "password"), "msg": "too short"}]
+    )
+    with caplog.at_level(logging.DEBUG, logger=session_module.logger.name):
+        await _raise_in_handler(refusal)
+
+    assert [r for r in caplog.records if "Database session error" in r.getMessage()] == []
+    assert fake_session.calls == ["rollback", "close"]
