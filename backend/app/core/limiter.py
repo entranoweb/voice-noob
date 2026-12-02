@@ -16,12 +16,18 @@ loss is one phone call, here it would be every request to the API, the login
 page included. The fallback is logged once per outage by the ``slowapi`` logger
 ("Rate limit storage unreachable").
 
-Login and registration are the exception, outside DEBUG: they depend on
-``require_rate_limit_store`` and are refused with 503 while the store is
-unreachable. A per-worker count is no brute-force bound for a password (four
-workers, four times the guesses, and a restart zeroes it), and Redis being down
-already takes the media path down (``app.core.stream_token_use``), so the
-refusal costs the sign-in page for the length of the outage and nothing else.
+Login, registration and every route that spends money or reaches a person
+(model sessions and tokens, SMS and tool calls, carrier purchases, outbound
+calls, test and QA runs, the public embed's session/token/tool-call/transcript)
+are the exception, outside DEBUG: they depend on ``require_rate_limit_store`` and
+are refused with 503 while the store is unreachable. Routes that only read or
+edit the caller's own records keep the per-worker fallback. The per-route table
+is in ``tests/unit/test_redis_down_fail_closed.py``.
+
+A per-worker count is no bound on password guesses (four workers, four times the
+guesses, and a restart zeroes it) and no bound on spend. Redis being down already
+takes the media path down (``app.core.stream_token_use``), so refusing these
+actions for the length of an outage costs little more than the outage already does.
 
 ``RATE_LIMIT_STORAGE_URI`` overrides where counts are kept. ``memory://`` is the
 old per-process behaviour, for a single-process deployment with no Redis and for
@@ -123,7 +129,7 @@ async def require_rate_limit_store(request: Request) -> None:
     """Route dependency: refuse with 503 when the limit cannot be counted in Redis.
 
     For routes where a per-worker fallback count is not a real limit (login,
-    registration). A no-op in DEBUG. The probe is the sync storage client with a
+    registration, anything that spends money or messages a person). A no-op in DEBUG. The probe is the sync storage client with a
     quarter-second timeout, so it runs off the event loop.
     """
     if not settings.rate_limit_fails_closed:
@@ -136,9 +142,14 @@ async def require_rate_limit_store(request: Request) -> None:
         path=request.url.path,
         detail="Rate-limit storage is unreachable; refusing instead of counting per worker.",
     )
+    sign_in = request.url.path.startswith("/api/v1/auth/")
     raise HTTPException(
         status_code=503,
-        detail="Sign-in is temporarily unavailable. Try again shortly.",
+        detail=(
+            "Sign-in is temporarily unavailable. Try again shortly."
+            if sign_in
+            else "This action is temporarily unavailable. Try again shortly."
+        ),
         headers={"Retry-After": "15"},
     )
 
