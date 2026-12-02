@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from starlette.exceptions import HTTPException
 
 from app.core.config import settings
 from app.core.log_redaction import describe_exception
@@ -40,6 +41,11 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         try:
             yield session
             await session.commit()
+        except HTTPException:
+            # An answer (401, 404, 429 ...) raised by the handler, not a
+            # database failure: undo whatever it staged, log nothing here.
+            await session.rollback()
+            raise
         except Exception as exc:
             await session.rollback()
             # A traceback would carry the statement's bound parameters.
