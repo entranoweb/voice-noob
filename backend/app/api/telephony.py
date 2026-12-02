@@ -62,7 +62,8 @@ from app.models.privacy_settings import PrivacySettings
 from app.models.workspace import AgentWorkspace
 from app.monitoring.metrics import record_call_refused, record_redis_refusal
 from app.services import outbound_limits
-from app.services.call_admission import BUSY_DOCUMENT, webhook_at_capacity
+from app.services.call_admission import BUSY_DOCUMENT, DRAIN_DOCUMENT, webhook_at_capacity
+from app.services.drain import is_draining
 from app.services.qa import trigger_qa_evaluation
 from app.services.telephony.telnyx_events import parse_telnyx_webhook
 from app.services.telephony.telnyx_service import TelnyxConfigError, TelnyxService
@@ -1041,6 +1042,16 @@ async def _reserve_workspace_line(db: AsyncSession, workspace_id: uuid.UUID) -> 
         )
 
 
+def _refuse_while_draining() -> None:
+    """503 a new outbound call while this process drains for a restart."""
+    if is_draining():
+        raise HTTPException(
+            status_code=503,
+            detail="The service is restarting and not starting calls. Try again in a minute.",
+            headers={"Retry-After": "60"},
+        )
+
+
 @router.post(
     "/calls", response_model=CallResponse, dependencies=[Depends(require_rate_limit_store)]
 )
@@ -1072,6 +1083,8 @@ async def initiate_call(
         to=redact_phone(call_request.to_number),
         from_=redact_phone(call_request.from_number),
     )
+
+    _refuse_while_draining()
 
     # Parse workspace_id
     try:
@@ -1695,6 +1708,13 @@ async def twilio_voice_webhook(
         log.warning("answer_webhook_for_existing_call", call_sid=call_sid)
         return _refuse_answer(existing_age)
 
+    # Draining for a deploy: no new calls. Said and hung up before any row is
+    # written, like the cap below.
+    if is_draining():
+        record_call_refused("twilio", "draining")
+        log.warning("call_refused_draining", call_sid=call_sid)
+        return await _answer_response(request, DRAIN_DOCUMENT)
+
     # At the cap: say so and hang up, before any row is written, so a refused
     # call never looks like a conversation.
     if await webhook_at_capacity():
@@ -1956,6 +1976,13 @@ async def telnyx_voice_webhook(
     if existing_age is not None:
         log.warning("answer_webhook_for_existing_call", call_control_id=event.call_id)
         return _refuse_answer(existing_age)
+
+    # Draining for a deploy: no new calls. Said and hung up before any row is
+    # written, like the cap below.
+    if is_draining():
+        record_call_refused("telnyx", "draining")
+        log.warning("call_refused_draining", call_control_id=event.call_id)
+        return await _answer_response(request, DRAIN_DOCUMENT)
 
     # At the cap: say so and hang up, before any row is written, so a refused
     # call never looks like a conversation.

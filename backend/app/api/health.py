@@ -22,6 +22,7 @@ from app.db.redis import get_redis
 from app.db.session import get_db
 from app.monitoring import loop_lag
 from app.services.call_registry import get_call_count, is_shutting_down
+from app.services.drain import is_draining
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +86,14 @@ async def readiness_probe(
     Returns 503 if:
     - Database is unavailable
     - Redis is unavailable
+    - The worker is draining for a deploy (SIGTERM received, live calls finishing)
     - Shutdown is in progress
     """
+    # Draining for a deploy: still alive and carrying calls, but send no more.
+    if is_draining():
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {"status": "not_ready", "reason": "draining"}
+
     # Check if shutdown is in progress
     if is_shutting_down():
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
@@ -176,6 +183,7 @@ async def detailed_health(
             result["calls"] = {
                 "active": call_count,
                 "shutting_down": is_shutting_down(),
+                "draining": is_draining(),
             }
         except Exception as e:
             logger.warning("Detailed health: call registry error: %s", describe_exception(e))

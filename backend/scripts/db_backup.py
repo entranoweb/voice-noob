@@ -2,6 +2,7 @@
 
     python scripts/db_backup.py backup [--dir DIR] [--keep N] [--allow-empty]
     python scripts/db_backup.py restore-check FILE [--allow-drift] [--allow-empty]
+    python scripts/db_backup.py restore FILE --into DATABASE [--allow-empty]
 
 Nothing runs this on a schedule. See DEPLOYMENT.md, "Database backup and
 restore", for what to run, how often, and what a backup does not contain.
@@ -16,9 +17,35 @@ backup
     table including ``alembic_version``, and the database has at least one row
     outside ``alembic_version`` (a migrated but empty database is refused unless
     ``--allow-empty``: the usual cause is the wrong database, not a new one).
-    A dump that fails here is found now, not at 3 a.m. on the day it is needed. Afterwards all but the
-    newest ``--keep`` (default 14) dumps of this database are deleted; nothing is
-    deleted unless the new dump passed.
+    A dump that fails here is found now, not at 3 a.m. on the day it is needed. If
+    ``BACKUP_UPLOAD_HOOK`` is set it is then run with the dump's path as its last
+    argument (see "Upload hook"). Afterwards all but the newest ``--keep``
+    (default 14; or with ``--keep-days N`` every dump older than N days, newest always kept) dumps of this database are deleted; nothing is deleted unless the
+    new dump passed and the hook, when there is one, exited 0.
+
+Upload hook
+    ``BACKUP_UPLOAD_HOOK`` is a command line (split like a shell would, but run
+    without one), for example ``/usr/local/bin/offsite-copy``. The finished dump's
+    path is appended as the last argument and is also in ``BACKUP_FILE``
+    (``BACKUP_DATABASE`` names the database); the database password is not passed
+    on. The hook must exit non-zero when the copy did not happen: the script can
+    only know the hook exited 0, and says exactly that, never "uploaded". A hook
+    that fails or exceeds ``BACKUP_UPLOAD_TIMEOUT_S`` (default 1800) makes the
+    backup exit 2, and the local dumps are not pruned. Nothing ships a hook: the
+    destination (bucket, host, credentials) is the operator's.
+
+restore
+    The real thing, after loss. Restores FILE into DATABASE, which is created if it
+    does not exist, or must already exist with no tables in ``public``: it never
+    restores over existing data. DATABASE has no default and is whatever you name,
+    so a drill into a differently named database cannot touch the live one. The
+    connection is the same as for backup (the user needs CREATEDB to create the
+    database, and it connects to the ``postgres`` database to do so, or to
+    ``--maintenance-db``). A restore that fails drops a database this run created,
+    so no half-restored database is left to be mistaken for a good one. Afterwards
+    it reports the alembic revision, the tables and the rows of what it restored,
+    and fails (exit 2) when the restored copy has no rows outside ``alembic_version``
+    unless ``--allow-empty``.
 
 restore-check
     Restores FILE into a throwaway database on the same server, then compares it
@@ -50,11 +77,12 @@ import contextlib
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, unquote, urlparse
@@ -191,9 +219,10 @@ def backups_for(directory: Path, database: str) -> list[Path]:
     return sorted(found, key=lambda p: p.name)
 
 
-def verify_dump(runner: Runner, path: Path, database: str) -> int:
+def verify_dump(runner: Runner, path: Path, database: str | None) -> int:
     """The dump is non-empty, readable, from ``database``, and holds tables.
 
+    ``database`` None accepts a dump from any database (a restore into a new name).
     Returns the table count.
     """
     if not path.exists():
@@ -204,7 +233,7 @@ def verify_dump(runner: Runner, path: Path, database: str) -> int:
     source = DUMP_DATABASE.search(listing)
     if source is None:
         raise BackupError("the dump does not say which database it came from")
-    if source.group("db") != database:
+    if database is not None and source.group("db") != database:
         raise BackupError(
             f"the dump was taken from database {source.group('db')!r}, not {database!r}"
         )
@@ -221,9 +250,40 @@ def data_rows(counts: Mapping[str, int]) -> int:
     return sum(n for name, n in counts.items() if name != "alembic_version")
 
 
-def backup(conn: Connection, directory: Path, keep: int, *, allow_empty: bool = False) -> Path:
+def stale_dumps(
+    directory: Path, database: str, keep: int, keep_days: int | None, now: datetime
+) -> list[Path]:
+    """Dumps to delete: beyond the newest ``keep``, or (``keep_days``) older than N days.
+
+    With ``keep_days`` the age rule replaces the count rule, and the newest dump is
+    always kept however old it is, so a stalled backup job never empties the directory.
+    """
+    found = backups_for(directory, database)
+    if keep_days is None:
+        return found[:-keep]
+    cutoff = now - timedelta(days=keep_days)
+    old = []
+    for path in found[:-1]:
+        match = BACKUP_NAME.match(path.name)
+        assert match is not None  # backups_for only returns matches
+        taken = datetime.strptime(match.group("ts"), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        if taken < cutoff:
+            old.append(path)
+    return old
+
+
+def backup(
+    conn: Connection,
+    directory: Path,
+    keep: int,
+    *,
+    allow_empty: bool = False,
+    keep_days: int | None = None,
+) -> Path:
     if keep < 1:
         raise BackupError("--keep must be at least 1")
+    if keep_days is not None and keep_days < 1:
+        raise BackupError("--keep-days must be at least 1")
     runner = Runner(conn)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -261,7 +321,12 @@ def backup(conn: Connection, directory: Path, keep: int, *, allow_empty: bool = 
     size = final.stat().st_size
     print(f"backup ok: {final} ({size} bytes, {tables} tables)")
 
-    stale = backups_for(directory, conn.database)[:-keep]
+    hook = os.environ.get("BACKUP_UPLOAD_HOOK", "").strip()
+    if hook:
+        # Before pruning: if the copy off the box failed, the local dumps are all there is.
+        run_upload_hook(runner, hook, final, conn.database)
+
+    stale = stale_dumps(directory, conn.database, keep, keep_days, datetime.now(UTC))
     failures = []
     for path in stale:
         try:
@@ -272,6 +337,51 @@ def backup(conn: Connection, directory: Path, keep: int, *, allow_empty: bool = 
     if failures:
         raise BackupError("backup ok, but old backups could not be removed: " + "; ".join(failures))
     return final
+
+
+def run_upload_hook(runner: Runner, hook: str, dump: Path, database: str) -> None:
+    """Run the operator's upload command on a finished dump; fail loudly if it fails."""
+    try:
+        words = shlex.split(hook)
+    except ValueError as exc:
+        raise BackupError(f"BACKUP_UPLOAD_HOOK is not a valid command line: {exc}") from None
+    if not words:
+        raise BackupError("BACKUP_UPLOAD_HOOK is empty")
+    argv = [*words, str(dump)]
+    raw_timeout = os.environ.get("BACKUP_UPLOAD_TIMEOUT_S", "").strip() or "1800"
+    if not raw_timeout.isdigit() or int(raw_timeout) < 1:
+        raise BackupError("BACKUP_UPLOAD_TIMEOUT_S must be a whole number of seconds, 1 or more")
+    env = {
+        k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "PGPASSWORD", "PGSERVICE")
+    }
+    env["BACKUP_FILE"] = str(dump)
+    env["BACKUP_DATABASE"] = database
+    try:
+        done = subprocess.run(  # noqa: S603 - the operator's own command, no shell
+            argv,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=int(raw_timeout),
+        )
+    except FileNotFoundError:
+        raise BackupError(
+            f"BACKUP_UPLOAD_HOOK: {argv[0]} is not installed or not on PATH; "
+            f"the backup is kept at {dump}, not copied anywhere"
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise BackupError(
+            f"BACKUP_UPLOAD_HOOK did not finish in {raw_timeout} s; "
+            f"the backup is kept at {dump}, copy not confirmed"
+        ) from None
+    if done.returncode != 0:
+        detail = runner.scrub((done.stderr or done.stdout or "").strip())[-1500:]
+        raise BackupError(
+            f"BACKUP_UPLOAD_HOOK exited {done.returncode}; the backup is kept at {dump}, "
+            f"not copied: {detail}"
+        )
+    print(f"upload hook exited 0 for {dump.name} (the script cannot check the copy itself)")
 
 
 _COUNT_SQL = """
@@ -366,12 +476,92 @@ def restore_check(
     print(f"restore check ok: revision {restored_rev}, {len(restored)} tables, {rows} rows")
 
 
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def restore(
+    conn: Connection,
+    path: Path,
+    into: str,
+    *,
+    maintenance_db: str = "postgres",
+    allow_empty: bool = False,
+) -> None:
+    if not into:
+        raise BackupError("--into must name the database to restore into")
+    runner = Runner(conn)
+    verify_dump(runner, path, None)
+    exists = (
+        runner.psql(
+            f"SELECT 1 FROM pg_database WHERE datname = {_sql_literal(into)}",  # noqa: S608
+            database=maintenance_db,
+        ).strip()
+        == "1"
+    )
+    created = False
+    if exists:
+        present = table_counts(runner, into)
+        if present:
+            raise BackupError(
+                f"database {into!r} already has {len(present)} table(s): not restoring over "
+                "existing data. Restore into a new name, or drop the damaged database first."
+            )
+    else:
+        runner.psql(f"CREATE DATABASE {_quote_ident(into)}", database=maintenance_db)
+        created = True
+    try:
+        runner.check(
+            [
+                "pg_restore",
+                "--no-owner",
+                "--no-privileges",
+                "--exit-on-error",
+                "--no-password",
+                f"--dbname={into}",  # a name, never a URL: pg_restore ignores PGDATABASE
+                str(path),
+            ],
+            "pg_restore",
+            database=into,
+        )
+        revision = alembic_revision(runner, into)
+        counts = table_counts(runner, into)
+        if not counts:
+            raise BackupError("the restored database has no tables")  # noqa: TRY301
+        if not allow_empty and data_rows(counts) == 0:
+            raise BackupError(  # noqa: TRY301
+                "the restored database has no rows outside alembic_version: an empty "
+                "restore is not a recovery (pass --allow-empty if that is expected)"
+            )
+    except BaseException:
+        if created:
+            try:
+                runner.psql(
+                    f"DROP DATABASE IF EXISTS {_quote_ident(into)} WITH (FORCE)",
+                    database=maintenance_db,
+                )
+                print(f"dropped the half-restored database {into}", file=sys.stderr)
+            except BackupError as exc:
+                print(f"warning: could not drop {into}: {exc}", file=sys.stderr)
+        raise
+    print(
+        f"restore ok: {into}: revision {revision}, {len(counts)} tables, "
+        f"{sum(counts.values())} rows"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
     sub = parser.add_subparsers(dest="command", required=True)
     p_backup = sub.add_parser("backup", help="dump the database")
     p_backup.add_argument("--dir", default=os.environ.get("BACKUP_DIR", DEFAULT_DIR))
     p_backup.add_argument("--keep", type=int, default=DEFAULT_KEEP, help="newest dumps to keep")
+    p_backup.add_argument(
+        "--keep-days",
+        type=int,
+        default=None,
+        help="instead of --keep: delete dumps older than N days (the newest is always kept)",
+    )
     p_check = sub.add_parser(
         "restore-check", help="restore a dump into a throwaway database and compare"
     )
@@ -379,6 +569,11 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("file")
     p_check.add_argument("--allow-empty", action="store_true", help="accept a dump with no rows")
     p_check.add_argument("--allow-drift", action="store_true", help="accept row-count differences")
+    p_restore = sub.add_parser("restore", help="restore a dump into an empty or new database")
+    p_restore.add_argument("file")
+    p_restore.add_argument("--into", required=True, help="database to restore into (no default)")
+    p_restore.add_argument("--maintenance-db", default="postgres")
+    p_restore.add_argument("--allow-empty", action="store_true", help="accept a dump with no rows")
     args = parser.parse_args(argv)
 
     try:
@@ -386,7 +581,21 @@ def main(argv: list[str] | None = None) -> int:
             raise BackupError("pg_dump is not installed or not on PATH")  # noqa: TRY301
         conn = connection_from_environment(os.environ)
         if args.command == "backup":
-            backup(conn, Path(args.dir), args.keep, allow_empty=args.allow_empty)
+            backup(
+                conn,
+                Path(args.dir),
+                args.keep,
+                allow_empty=args.allow_empty,
+                keep_days=args.keep_days,
+            )
+        elif args.command == "restore":
+            restore(
+                conn,
+                Path(args.file),
+                args.into,
+                maintenance_db=args.maintenance_db,
+                allow_empty=args.allow_empty,
+            )
         else:
             restore_check(
                 conn, Path(args.file), allow_drift=args.allow_drift, allow_empty=args.allow_empty

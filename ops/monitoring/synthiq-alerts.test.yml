@@ -1,0 +1,115 @@
+# promtool test rules ops/monitoring/synthiq-alerts.test.yml
+rule_files:
+  - synthiq-alerts.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: redis refusals page
+    interval: 1m
+    input_series:
+      - series: 'synthiq_redis_fail_closed_refusals_total{guard="webhook_replay"}'
+        values: '0 0 0 3 6 9 12 15 18 21'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SynthiqRedisFailClosedRefusals
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: SynthiqRedisFailClosedRefusals
+        exp_alerts:
+          - exp_labels: {severity: page, guard: webhook_replay}
+            exp_annotations:
+              summary: "Requests refused because Redis is unavailable (guard webhook_replay)"
+              description: "15 refusals in 5 minutes for guard webhook_replay. For webhook_replay and stream_token that is inbound calls failing. Check the redis container and REDIS_PASSWORD first."
+
+  - name: a single failed test call does not page, a failing fleet does
+    interval: 1m
+    input_series:
+      - series: 'synthiq_calls_failed_total{agent_id="a",error_type="pipeline_error"}'
+        values: '0+1x40'
+      - series: 'synthiq_calls_completed_total{agent_id="a"}'
+        values: '0+1x40'
+      - series: 'synthiq_calls_failed_total{agent_id="b",error_type="websocket_error"}'
+        values: '0+0x40'
+    alert_rule_test:
+      # half of calls failing for long enough
+      - eval_time: 30m
+        alertname: SynthiqCallFailureRatioHigh
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "More than a quarter of calls are ending in error"
+              description: "50% of calls ended in error over 15 minutes. See synthiq_calls_failed_total by error_type and the provider-error alerts."
+
+  - name: too few calls to judge
+    interval: 1m
+    input_series:
+      - series: 'synthiq_calls_failed_total{agent_id="a",error_type="pipeline_error"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SynthiqCallFailureRatioHigh
+        exp_alerts: []
+
+  - name: account level provider error pages
+    interval: 1m
+    input_series:
+      - series: 'synthiq_realtime_provider_errors_fatal_total{error_code="insufficient_quota"}'
+        values: '0 0 0 1 2 3 4 5 6 7'
+      - series: 'synthiq_realtime_provider_errors_fatal_total{error_code="server_error"}'
+        values: '0 1 2 3 4 5 6 7 8 9'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SynthiqRealtimeFatalProviderErrors
+        exp_alerts:
+          - exp_labels: {severity: page, error_code: insufficient_quota}
+            exp_annotations:
+              summary: "Realtime provider refuses calls: insufficient_quota"
+              description: "An account-level provider error (insufficient_quota) ended calls in the last 10 minutes. This is a quota, billing, key or model-name problem, not a blip."
+
+  - name: capacity refusals warn but a deploy drain does not
+    interval: 1m
+    input_series:
+      - series: 'synthiq_calls_refused_total{provider="telnyx",stage="draining"}'
+        values: '0+5x20'
+      - series: 'synthiq_calls_refused_total{provider="telnyx",stage="webhook"}'
+        values: '0 0 0 0 2 4 6 8 10 12 14 16 18 20 22 24'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SynthiqCallsRefusedAtCapacity
+        exp_alerts:
+          - exp_labels: {severity: warn, provider: telnyx, stage: webhook}
+            exp_annotations:
+              summary: "Callers are hearing 'all lines are busy'"
+              description: "18 calls refused at the webhook (telnyx) in 10 minutes. Raise MAX_ACTIVE_CALLS_PER_WORKER or workers, or find what is holding lines."
+
+  - name: a drain that never ends is flagged, a normal one is not
+    interval: 1m
+    input_series:
+      - series: 'synthiq_draining{pid="1"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SynthiqDrainStuck
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SynthiqDrainStuck
+        exp_alerts:
+          - exp_labels: {severity: warn}
+            exp_annotations:
+              summary: "A worker has been draining for over 12 minutes"
+              description: "synthiq_draining has been 1 for 12 minutes and new calls are being refused. The worker should have exited; check the container and gunicorn logs."
+
+  - name: scrape down pages
+    interval: 1m
+    input_series:
+      - series: 'up{job="synthiq-voice-api",instance="app:8000"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: SynthiqMetricsDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: synthiq-voice-api, instance: "app:8000"}
+            exp_annotations:
+              summary: "The backend's /metrics cannot be scraped"
+              description: "Prometheus has not reached app:8000 for 3 minutes. The app may be down, or METRICS_TOKEN no longer matches the scrape config. Every other alert is blind until this clears."
