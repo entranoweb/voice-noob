@@ -137,3 +137,45 @@ async def test_scenario_without_tags_is_created(
     created = await client.post("/api/v1/testing/scenarios", headers=headers, json=SCENARIO)
     assert created.status_code == 201, created.text
     assert created.json()["tags"] is None
+
+
+@pytest.mark.asyncio
+async def test_tag_of_51_characters_is_rejected_on_create(
+    migrated_client: tuple[AsyncClient, dict[str, str]],
+) -> None:
+    client, headers = migrated_client
+    rejected = await client.post(
+        "/api/v1/testing/scenarios", headers=headers, json={**SCENARIO, "tags": ["x" * 51]}
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert "at most 50 characters" in rejected.text
+
+
+@pytest.mark.asyncio
+async def test_tag_of_50_characters_is_accepted(
+    migrated_client: tuple[AsyncClient, dict[str, str]],
+) -> None:
+    client, headers = migrated_client
+    created = await client.post(
+        "/api/v1/testing/scenarios", headers=headers, json={**SCENARIO, "tags": ["x" * 50]}
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["tags"] == ["x" * 50]
+
+
+@pytest.mark.asyncio
+async def test_tag_of_51_characters_is_rejected_on_update(
+    migrated_client: tuple[AsyncClient, dict[str, str]],
+) -> None:
+    client, headers = migrated_client
+    created = await client.post(
+        "/api/v1/testing/scenarios", headers=headers, json={**SCENARIO, "tags": ["ok"]}
+    )
+    assert created.status_code == 201, created.text
+    url = f"/api/v1/testing/scenarios/{created.json()['id']}"
+
+    rejected = await client.put(url, headers=headers, json={"tags": ["x" * 51]})
+    assert rejected.status_code == 422, rejected.text
+    assert "at most 50 characters" in rejected.text
+    kept = await client.get(url, headers=headers)
+    assert kept.json()["tags"] == ["ok"]
