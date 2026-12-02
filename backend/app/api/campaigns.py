@@ -18,6 +18,7 @@ from app.core.limits import (
     enforce_caps_on_update,
 )
 from app.core.ownership import get_owned_agent, get_owned_workspace
+from app.core.phone import validate_e164
 from app.db.session import get_db
 from app.models.campaign import (
     CallDisposition,
@@ -157,10 +158,7 @@ class CampaignCreate(BaseModel):
     @classmethod
     def validate_phone(cls, v: str) -> str:
         """Validate phone number format."""
-        v = v.strip()
-        if not v:
-            raise ValueError("Phone number cannot be empty")
-        return v
+        return validate_e164(v)
 
     @field_validator("calls_per_minute")
     @classmethod
@@ -225,6 +223,12 @@ class CampaignUpdate(BaseModel):
     max_concurrent_calls: int | None = None
     max_attempts_per_contact: int | None = None
     retry_delay_minutes: int | None = None
+
+    @field_validator("from_phone_number")
+    @classmethod
+    def validate_from_phone(cls, v: str | None) -> str | None:
+        """Validate the caller id as E.164 when it is being changed."""
+        return None if v is None else validate_e164(v)
 
 
 class AddContactsRequest(BaseModel):
