@@ -1,11 +1,82 @@
 /**
  * One place that knows how the session token is stored and what a 401 means, shared by
  * the axios client (`lib/api.ts`), every fetch-based client in `lib/api/`, and the
- * auth provider. The token is a 30-minute JWT in localStorage; there is no refresh
- * endpoint, so an expired token means logging in again.
+ * auth provider. The access token is a 15-minute JWT in localStorage. The way to get
+ * the next one is the httpOnly refresh cookie, which only `POST /auth/refresh` ever
+ * receives; `refreshAccessToken` is the one place that calls it, so a burst of 401s
+ * costs one refresh, not one each (the server rotates the cookie on every use, and a
+ * second use of the old one would revoke the session).
  */
 
 const TOKEN_KEY = "access_token";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+/** Set by the API next to the refresh cookie. Holds no secret: it says "a session exists". */
+export const SESSION_MARKER_COOKIE = "synthiq_session";
+
+export function setAccessToken(token: string): void {
+  try {
+    localStorage.setItem(TOKEN_KEY, token);
+  } catch {
+    // Storage is unavailable; the session lasts until the page is closed.
+  }
+}
+
+/** Whether the browser holds a session cookie (the refresh cookie itself is unreadable). */
+export function hasSessionMarker(): boolean {
+  if (typeof document === "undefined") return false;
+  return document.cookie.split(";").some((c) => c.trim().startsWith(`${SESSION_MARKER_COOKIE}=`));
+}
+
+export type RefreshResult = "ok" | "denied" | "unavailable";
+
+let inflightRefresh: Promise<RefreshResult> | null = null;
+
+async function requestRefresh(attempt = 1): Promise<RefreshResult> {
+  try {
+    const response = await fetch(`${API_BASE}/api/v1/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+    });
+    // 409: another tab of this browser spent the cookie a moment ago. Its response has
+    // set the new cookie by now, so asking again (once) sends that one.
+    if (response.status === 409) {
+      return attempt === 1 ? await requestRefresh(2) : "unavailable";
+    }
+    if (response.status === 401 || response.status === 403) return "denied";
+    if (!response.ok) return "unavailable";
+    const data = (await response.json()) as { access_token?: unknown };
+    if (typeof data.access_token !== "string") return "unavailable";
+    setAccessToken(data.access_token);
+    return "ok";
+  } catch {
+    // Offline or the API is down: that says nothing about the session.
+    return "unavailable";
+  }
+}
+
+/**
+ * Trade the refresh cookie for a new access token. Concurrent callers share one
+ * request. "denied" means the session is over; "unavailable" means we could not tell.
+ */
+export function refreshAccessToken(): Promise<RefreshResult> {
+  inflightRefresh ??= requestRefresh().finally(() => {
+    inflightRefresh = null;
+  });
+  return inflightRefresh;
+}
+
+/** End the session on the server (revokes the refresh token). Fire and forget. */
+export function revokeServerSession(): void {
+  try {
+    void fetch(`${API_BASE}/api/v1/auth/logout`, {
+      method: "POST",
+      credentials: "include",
+      keepalive: true, // outlives the page navigation that usually follows
+    }).catch(() => undefined);
+  } catch {
+    // Nothing to do: the refresh cookie expires on its own.
+  }
+}
 
 export function getAccessToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -106,6 +177,20 @@ export async function authFetch(
     ...init,
     headers: { ...getAuthHeaders(), ...(init.headers ?? {}) },
   });
-  if (response.status === 401) handleUnauthorized();
-  return response;
+  if (response.status !== 401) return response;
+
+  // The access token is short-lived: try once to get a new one, then repeat the request.
+  const refreshed = await refreshAccessToken();
+  if (refreshed === "unavailable") return response;
+  if (refreshed === "denied") {
+    handleUnauthorized();
+    return response;
+  }
+  const retry = await fetch(input, {
+    ...init,
+    // Fresh token last: callers often pass the old Authorization header in `init`.
+    headers: { ...(init.headers ?? {}), ...getAuthHeaders() },
+  });
+  if (retry.status === 401) handleUnauthorized();
+  return retry;
 }

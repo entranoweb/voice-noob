@@ -24,6 +24,8 @@ import httpx
 import pytest
 import pytest_asyncio
 import requests
+import structlog
+import structlog.testing
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from httpx import ASGITransport, AsyncClient
@@ -45,7 +47,7 @@ from app.models.workspace import Workspace
 from app.services import call_admission, call_registry
 from app.services.campaign_worker import CampaignWorker
 from app.services.telephony.base import CallInfo, CallStatus
-from app.services.telephony.telnyx_service import TelnyxService
+from app.services.telephony.telnyx_service import TelnyxConfigError, TelnyxService
 from app.services.telephony.twilio_service import TwilioTimeoutError
 
 if TYPE_CHECKING:
@@ -860,3 +862,62 @@ async def test_a_telnyx_campaign_dial_carries_a_call_ref_and_a_status_callback(
     (record,) = await _records(factory)
     assert record.provider_call_id == "v3:carrier-call-9"
     assert record.ended_at is not None
+
+
+# --- configuration errors are not transient dial failures -------------------
+
+CONFIG_MESSAGE = "No Telnyx account id for outbound calls: set 'Telnyx Account SID' in Settings."
+
+
+async def test_a_telnyx_configuration_error_pauses_the_campaign_without_spending_attempts(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    campaign_id = await _seed(factory, contacts=3)
+    fake = FakeTelephony(error=TelnyxConfigError(CONFIG_MESSAGE))
+
+    with structlog.testing.capture_logs() as logs:
+        await _pass(factory, campaign_id, fake)
+
+    assert fake.dials == 1, "the same misconfiguration must not be tried once per contact"
+    contacts = await _contacts(factory, campaign_id)
+    assert [c.attempts for c in contacts] == [0, 0, 0], "no attempt may be burned"
+    assert {c.status for c in contacts} == {PENDING}
+    assert contacts[0].last_call_outcome == "configuration_error"
+    campaign = await _campaign(factory, campaign_id)
+    assert campaign.status == "paused", "retrying every tick cannot fix a missing id"
+    assert campaign.last_error is not None
+    assert CONFIG_MESSAGE in campaign.last_error
+    assert campaign.error_count == 1
+    assert campaign.last_error_at is not None
+    assert campaign.contacts_failed == 0
+    assert await _records(factory) == [], "no call was placed, so no call record is left"
+    assert any(e["log_level"] == "error" and "configuration" in e["event"].lower() for e in logs)
+
+
+async def test_a_campaign_with_no_telephony_credentials_is_paused_with_the_reason(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    campaign_id = await _seed(factory, contacts=2)
+
+    with structlog.testing.capture_logs() as logs:
+        await _pass(factory, campaign_id, None)  # type: ignore[arg-type]
+
+    campaign = await _campaign(factory, campaign_id)
+    assert campaign.status == "paused"
+    assert campaign.last_error is not None
+    assert "credentials" in campaign.last_error.lower()
+    assert campaign.error_count == 1
+    assert [c.attempts for c in await _contacts(factory, campaign_id)] == [0, 0]
+    assert any(e["log_level"] == "error" for e in logs)
+
+
+async def test_an_ordinary_dial_failure_is_still_retried(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Only configuration errors are exempt: a carrier 5xx is transient."""
+    campaign_id = await _seed(factory, contacts=1)
+    await _pass(factory, campaign_id, FakeTelephony(error=_rest_error(500)))
+    (contact,) = await _contacts(factory, campaign_id)
+    assert contact.status == PENDING
+    assert contact.attempts == 1
+    assert (await _campaign(factory, campaign_id)).status == "running"

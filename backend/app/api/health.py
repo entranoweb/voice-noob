@@ -2,17 +2,18 @@
 
 Provides standard and Kubernetes-style health probes:
 - /health - Basic health check
-- /health/db - Database connectivity
-- /health/redis - Redis connectivity
+- /health/db - Database connectivity (status only)
+- /health/redis - Redis connectivity (status only)
 - /health/ready - Kubernetes readiness probe
 - /health/live - Kubernetes liveness probe
-- /health/detailed - Full service status with metrics
+- /health/detailed - Full service status with metrics (METRICS_TOKEN required)
+- /health/loop-lag - Event-loop lag percentiles (METRICS_TOKEN required)
 """
 
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,12 +22,25 @@ from app.core.log_redaction import describe_exception
 from app.db.redis import get_redis
 from app.db.session import get_db
 from app.monitoring import loop_lag
+from app.monitoring.metrics import metrics_request_allowed
 from app.services.call_registry import get_call_count, is_shutting_down
 from app.services.drain import is_draining
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+async def require_metrics_token(request: Request) -> None:
+    """Gate an operator-only endpoint exactly as /metrics is gated.
+
+    Same header, same rule (DEBUG, or METRICS_TOKEN as a bearer token; no token
+    configured means nobody), and the same 404 so the endpoint does not
+    advertise itself. The bodies carry the active-call count, the pid and the
+    feature list.
+    """
+    if not metrics_request_allowed(request.headers.get("authorization")):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
 
 @router.get("/health")
@@ -39,9 +53,10 @@ async def health_check() -> dict[str, str]:
     }
 
 
-# These answer without a login. The body carries a fixed message and the exception
-# type; the detail (scrubbed) is in the log only, since a database error string
-# holds the statement and its parameters and a Redis one holds the host.
+# These answer without a login. A failure body is a status and nothing else, not
+# even the exception type; the detail (scrubbed) is in the log only, since a
+# database error string holds the statement and its parameters and a Redis one
+# holds the host.
 @router.get("/health/db")
 async def health_check_db(response: Response, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
     """Database health check endpoint."""
@@ -52,7 +67,7 @@ async def health_check_db(response: Response, db: AsyncSession = Depends(get_db)
     except Exception as e:
         logger.error("Database health check failed: %s", describe_exception(e))  # noqa: TRY400
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return {"status": "unhealthy", "database": f"database unavailable ({type(e).__name__})"}
+        return {"status": "unhealthy", "database": "unavailable"}
 
 
 @router.get("/health/redis")
@@ -73,7 +88,7 @@ async def health_check_redis(
     except Exception as e:
         logger.error("Redis health check failed: %s", describe_exception(e))  # noqa: TRY400
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return {"status": "unhealthy", "redis": f"redis unavailable ({type(e).__name__})"}
+        return {"status": "unhealthy", "redis": "unavailable"}
 
 
 @router.get("/health/ready")
@@ -130,7 +145,7 @@ async def liveness_probe() -> dict[str, str]:
     return {"status": "alive"}
 
 
-@router.get("/health/detailed")
+@router.get("/health/detailed", dependencies=[Depends(require_metrics_token)])
 async def detailed_health(
     response: Response,
     db: AsyncSession = Depends(get_db),
@@ -195,9 +210,11 @@ async def detailed_health(
     return result
 
 
-@router.get("/health/loop-lag")
+@router.get("/health/loop-lag", dependencies=[Depends(require_metrics_token)])
 async def health_loop_lag() -> dict[str, float | int | bool]:
     """Event-loop lag percentiles for the one worker process that answered.
+
+    Needs the /metrics bearer token (METRICS_TOKEN); 404 without it.
 
     With several workers each request lands on any of them; ``pid`` in the
     response says which. Compare pids over repeated requests, not one reading.

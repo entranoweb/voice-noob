@@ -207,7 +207,7 @@ export function MakeCallDialog({ open, onOpenChange, agent, workspaceId }: MakeC
               <Label htmlFor="to-number">Phone Number to Call</Label>
               <Input
                 id="to-number"
-                placeholder="+1 (555) 123-4567"
+                placeholder="+15551234567"
                 value={phoneNumber}
                 onChange={(e) => setPhoneNumber(e.target.value)}
               />

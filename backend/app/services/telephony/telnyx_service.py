@@ -1,5 +1,7 @@
 """Telnyx telephony service implementation."""
 
+from enum import StrEnum
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -20,6 +22,14 @@ logger = structlog.get_logger()
 
 class TelnyxConfigError(RuntimeError):
     """A setting the Telnyx API needs is missing. The message names it."""
+
+
+class HangupResult(StrEnum):
+    """How a request to end a call at the carrier came out."""
+
+    ENDED = "ended"
+    ALREADY_ENDED = "already_ended"
+    FAILED = "failed"
 
 
 TEXML_APP_NAME = "voice-noob-inbound"
@@ -52,6 +62,20 @@ class TelnyxService(TelephonyProvider):
         self.logger = logger.bind(provider="telnyx")
         self._http_client: httpx.AsyncClient | None = None
 
+    @classmethod
+    def from_user_settings(cls, user_settings: Any) -> "TelnyxService":
+        """The service for a workspace's own Telnyx credentials.
+
+        The workspace's account and application ids are used when set; each one
+        falls back to the global setting on its own, at dial time.
+        """
+        return cls(
+            api_key=user_settings.telnyx_api_key,
+            public_key=user_settings.telnyx_public_key,
+            account_sid=user_settings.telnyx_account_sid or None,
+            texml_application_id=user_settings.telnyx_texml_application_id or None,
+        )
+
     async def _get_http_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client for TeXML API calls."""
         if self._http_client is None:
@@ -71,13 +95,15 @@ class TelnyxService(TelephonyProvider):
         application_id = self.texml_application_id or settings.TELNYX_TEXML_APPLICATION_ID
         if not account_sid:
             raise TelnyxConfigError(
-                "TELNYX_ACCOUNT_SID is not set: outbound Telnyx calls need the UUID of "
-                "the Telnyx account that owns the API key."
+                "No Telnyx account id for outbound calls: set 'Telnyx Account SID' in this "
+                "workspace's Settings, or TELNYX_ACCOUNT_SID in the environment. It is the "
+                "UUID of the Telnyx account that owns the API key."
             )
         if not application_id:
             raise TelnyxConfigError(
-                "TELNYX_TEXML_APPLICATION_ID is not set: outbound Telnyx calls need the "
-                "id of the TeXML application to run under."
+                "No TeXML application for outbound calls: set 'Telnyx TeXML Application ID' "
+                "in this workspace's Settings, or TELNYX_TEXML_APPLICATION_ID in the "
+                "environment. It is the id of the TeXML application the call runs under."
             )
         return account_sid, application_id
 
@@ -150,6 +176,37 @@ class TelnyxService(TelephonyProvider):
             status=CallStatus.INITIATED,
             agent_id=agent_id,
         )
+
+    async def end_texml_call(self, call_sid: str) -> HangupResult:
+        """End a call we dialled, by TeXML call update with ``Status=completed``.
+
+        ``POST /texml/Accounts/{account_sid}/Calls/{call_sid}`` (keys are
+        CamelCase). This is the update that matches how ``initiate_call`` dials;
+        ``hangup_call`` below is the Call Control action and addresses a
+        different id. Never raises: the caller is tearing a call down and a
+        failed hang-up must not stop that. The outcome is returned, logged, and
+        counted. A 404 means the call is already gone, which is what was wanted.
+        """
+        try:
+            account_sid, _ = self._outbound_identity()
+        except TelnyxConfigError as e:
+            log_exception(self.logger, "texml_hangup_not_configured", e)
+            return HangupResult.FAILED
+        try:
+            client = await self._get_http_client()
+            response = await client.post(
+                f"/texml/Accounts/{quote(account_sid, safe='')}/Calls/{quote(call_sid, safe='')}",
+                json={"Status": "completed"},
+            )
+            if response.status_code == httpx.codes.NOT_FOUND:
+                self.logger.info("texml_hangup_call_already_gone")
+                return HangupResult.ALREADY_ENDED
+            response.raise_for_status()
+        except Exception as e:
+            log_exception(self.logger, "texml_hangup_failed", e)
+            return HangupResult.FAILED
+        self.logger.info("texml_hangup_sent")
+        return HangupResult.ENDED
 
     async def hangup_call(self, call_id: str) -> bool:
         """Hang up an active Telnyx call.

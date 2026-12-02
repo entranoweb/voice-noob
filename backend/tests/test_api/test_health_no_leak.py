@@ -43,9 +43,12 @@ async def _get(path: str, *, db_fails: bool = True, redis_fails: bool = False) -
         return Redis()
 
     from app.api import health
+    from app.core.config import settings
     from app.db.redis import get_redis
 
     saved = health.get_redis
+    saved_token = settings.METRICS_TOKEN
+    settings.METRICS_TOKEN = "scrape-secret"  # /health/detailed needs it
     health.get_redis = override_redis  # type: ignore[assignment]
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_redis] = override_redis
@@ -53,9 +56,10 @@ async def _get(path: str, *, db_fails: bool = True, redis_fails: bool = False) -
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="https://voice.example.com"
         ) as client:
-            return await client.get(path)
+            return await client.get(path, headers={"Authorization": "Bearer scrape-secret"})
     finally:
         health.get_redis = saved
+        settings.METRICS_TOKEN = saved_token
         app.dependency_overrides.pop(get_db, None)
         app.dependency_overrides.pop(get_redis, None)
 

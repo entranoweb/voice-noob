@@ -71,13 +71,13 @@ from app.core.limits import (
 )
 from app.core.log_redaction import log_exception
 from app.core.ownership import agent_workspace_id
-from app.core.safe_errors import tool_failure
+from app.core.safe_errors import provider_unreachable, tool_failure
 from app.core.stream_token_use import claim_stream_token
 from app.db.session import DbScope, get_db, get_db_scope
 from app.models.agent import Agent
 from app.models.workspace import Workspace
 from app.services.end_call import EndCallSession, end_when_agent_hangs_up
-from app.services.gpt_realtime import GPTRealtimeSession
+from app.services.gpt_realtime import GPTRealtimeSession, RealtimeConnectError
 from app.services.realtime_models import (
     ClientSecretError,
     input_transcription,
@@ -89,6 +89,11 @@ from app.services.realtime_models import (
 from app.services.tool_answers import ToolAnswers
 
 router = APIRouter(prefix="/api/public/embed", tags=["public-embed"])
+# What an anonymous visitor is told when the model cannot be reached. The
+# specific cause (a refused key, a spent quota) is the owner's to read on the
+# call record, not a stranger's to learn from the widget.
+EMBED_UNAVAILABLE_TEXT = "This assistant is unavailable right now. Please try again later."
+
 ws_router = APIRouter(prefix="/ws/public/embed", tags=["public-embed-ws"])
 logger = structlog.get_logger()
 
@@ -523,6 +528,10 @@ async def _serve_embed_socket(
 
     except WebSocketDisconnect:
         log.info("websocket_disconnected")
+    except RealtimeConnectError as e:
+        log.error("embed_realtime_unavailable", error_code=e.code, status=e.status)  # noqa: TRY400
+        with contextlib.suppress(Exception):
+            await websocket.send_json({"type": "error", "error": EMBED_UNAVAILABLE_TEXT})
     except Exception as e:
         log.exception("websocket_error", error=str(e))
         with contextlib.suppress(Exception):
@@ -896,10 +905,10 @@ async def get_embed_ephemeral_token(  # noqa: PLR0912, PLR0915
         raise
     except httpx.RequestError as e:
         await _give_back(decision, lease)
-        log.exception("openai_token_request_error", error=str(e))
-        raise HTTPException(
-            status_code=500, detail="Failed to connect to the voice provider"
-        ) from e
+        # The type only: the text of a transport error names the host and can
+        # carry request details.
+        log.error("openai_token_request_error", error_type=type(e).__name__)  # noqa: TRY400 - no traceback: it carries the text
+        raise provider_unreachable(e) from e
 
     if not response.is_success:
         await _give_back(decision, lease)

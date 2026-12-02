@@ -55,8 +55,11 @@ import structlog
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from websockets.exceptions import ConnectionClosed
 
+from app.api.settings import get_user_api_keys
 from app.api.telephony import finish_call_from_stream
+from app.core.auth import user_id_to_uuid
 from app.core.config import settings
 from app.core.limits import TRANSCRIPT_MAX_CHARS, truncate_with_marker
 from app.core.log_redaction import log_exception
@@ -76,6 +79,7 @@ from app.monitoring.metrics import (
     record_call_failed,
     record_call_initiated,
     record_call_refused,
+    record_carrier_hangup,
     record_fatal_provider_error,
     record_first_audio,
 )
@@ -91,8 +95,10 @@ from app.services.call_registry import (
 from app.services.gpt_realtime import (
     GPTRealtimeSession,
     RealtimeConnectError,
+    provider_close_error,
     provider_error_fields,
 )
+from app.services.telephony.telnyx_service import HangupResult, TelnyxService
 from app.services.tool_answers import ToolAnswers
 
 router = APIRouter(prefix="/ws/telephony", tags=["telephony-ws"])
@@ -405,6 +411,17 @@ def _carrier_disconnect_reason(disconnect: WebSocketDisconnect) -> TerminationRe
     return TerminationReason.CALLER_HANGUP
 
 
+# Ends that are a fault of ours or our provider's, not a conversation.
+_FAILURE_REASONS = frozenset(
+    {
+        TerminationReason.PIPELINE_ERROR,
+        TerminationReason.PROVIDER_AUTH_FAILED,
+        TerminationReason.PROVIDER_ACCOUNT_ERROR,
+        TerminationReason.PROVIDER_UNAVAILABLE,
+    }
+)
+
+
 def _our_side_failed(call_failed: bool, termination: TerminationReason) -> bool:
     """Whether the call ended through a fault of ours, as opposed to a conversation.
 
@@ -412,7 +429,64 @@ def _our_side_failed(call_failed: bool, termination: TerminationReason) -> bool:
     ``PIPELINE_ERROR`` (the model never became ready, a provider error, a server
     restart). Those are failed calls for the metrics and for the call's row.
     """
-    return call_failed or termination is TerminationReason.PIPELINE_ERROR
+    return call_failed or termination in _FAILURE_REASONS
+
+
+# Longest a hang-up request may hold the teardown.
+CARRIER_HANGUP_TIMEOUT_S = 10.0
+
+
+def _outbound_needs_carrier_hangup(
+    direction: Direction, call_failed: bool, termination: TerminationReason
+) -> bool:
+    """Whether the carrier still has a leg up that only we can end.
+
+    Only a call we dialled (the answer document of an inbound one ends with its
+    own ``<Hangup/>``, and the carrier owns that leg), and not when the callee
+    was the one who hung up.
+    """
+    if direction is not Direction.OUTBOUND:
+        return False
+    return call_failed or termination is not TerminationReason.CALLER_HANGUP
+
+
+async def _end_outbound_telnyx_call(
+    *,
+    db_scope: DbScope,
+    user_id: int,
+    workspace_id: uuid.UUID | None,
+    call_sid: str,
+    log: Any,
+) -> None:
+    """Tell Telnyx to hang up an outbound call. Never raises, never blocks long.
+
+    Closing our media websocket ends the ``<Connect>``; it does not by itself
+    end the PSTN leg. This does, through the same API the call was dialled with.
+    Every outcome is logged and counted, a failure included.
+    """
+    result = HangupResult.FAILED
+    service: TelnyxService | None = None
+    try:
+        async with db_scope() as db:
+            user_settings = await get_user_api_keys(
+                user_id_to_uuid(user_id), db, workspace_id=workspace_id
+            )
+        if user_settings is None or not user_settings.telnyx_api_key:
+            log.error("carrier_hangup_no_telnyx_credentials")
+        else:
+            service = TelnyxService.from_user_settings(user_settings)
+            result = await asyncio.wait_for(
+                service.end_texml_call(call_sid), timeout=CARRIER_HANGUP_TIMEOUT_S
+            )
+    except Exception as err:
+        log_exception(log, "carrier_hangup_failed", err)
+    finally:
+        if service is not None:
+            with contextlib.suppress(Exception):
+                await service.close()
+    record_carrier_hangup("telnyx", result.value)
+    if result is HangupResult.FAILED:
+        log.error("carrier_hangup_not_confirmed", call_sid=call_sid)
 
 
 async def _close_call_record(
@@ -424,8 +498,12 @@ async def _close_call_record(
     duration_seconds: float,
     db_scope: DbScope,
     log: Any,
+    failure_reason: TerminationReason | None = None,
 ) -> None:
     """End the call's row now that its stream has ended, unless a callback did.
+
+    ``failure_reason`` is why a call that failed before its conversation ended
+    (the model could not be opened): written to the row beside the close.
 
     Never raises: the call is over, and a database that fails here must not
     change how the socket is torn down. It runs on a session of its own, so
@@ -443,6 +521,10 @@ async def _close_call_record(
                 failed=failed,
                 duration_seconds=max(0, round(duration_seconds)),
             )
+            if failure_reason is not None:
+                await save_termination_reason(
+                    record_key, failure_reason, db, log, uuid.UUID(agent_id)
+                )
         log.info("call_record_closed_on_stream_end", closed=closed, failed=failed)
     except Exception:
         log_exception(log, "call_record_close_failed", None)
@@ -770,7 +852,11 @@ def _emit_call_trace(
                 )
             emitter.end(
                 status=TraceCallStatus.FAILED if failed else TraceCallStatus.COMPLETED,
-                termination_reason=(TerminationReason.PIPELINE_ERROR if failed else termination),
+                termination_reason=(
+                    termination
+                    if not failed or termination in _FAILURE_REASONS
+                    else TerminationReason.PIPELINE_ERROR
+                ),
                 duration_ms=call_duration_s * 1000.0,
                 end_time_ns=base_time_ns + int(call_duration_s * 1_000_000_000),
             )
@@ -817,6 +903,51 @@ def _record_transcript_event(
         return True
 
     return False
+
+
+_CALLER_SIDE_EVENT_PREFIXES = (
+    "response.",
+    "conversation.item.",
+    "input_audio_buffer.speech_",
+)
+
+
+def _is_conversational(event_type: str) -> bool:
+    """True for an event that only exists once the conversation has started.
+
+    Either side counts: a model response, an item added to the conversation, a
+    transcription, or the caller starting or stopping speaking. A caller who
+    talks first sends the last three well before any ``response.*``.
+    """
+    return event_type.startswith(_CALLER_SIDE_EVENT_PREFIXES)
+
+
+def _receive_failure_reason(
+    error: Exception, log: Any, *, conversation_started: bool
+) -> TerminationReason:
+    """Why the receive loop ended on an exception.
+
+    A provider close that names a refused key, the account or an outage, before
+    anything conversational has been seen from either side, is the same failure
+    as a refused connect that landed a moment later than the setup send. Once the
+    conversation has started (the caller spoke or the model answered) every
+    exception stays ``PIPELINE_ERROR``: the provider did connect.
+    """
+    if isinstance(error, ConnectionClosed) and not conversation_started:
+        classified = provider_close_error(error)
+        if classified is not None:
+            log.error("realtime_closed_before_response", error_code=classified.code)
+            return _connect_failure_reason(classified)
+    return TerminationReason.PIPELINE_ERROR
+
+
+def _connect_failure_reason(error: RealtimeConnectError) -> TerminationReason:
+    """The fixed reason a refused Realtime handshake is recorded under."""
+    if error.key_refused:
+        return TerminationReason.PROVIDER_AUTH_FAILED
+    if error.account_error:
+        return TerminationReason.PROVIDER_ACCOUNT_ERROR
+    return TerminationReason.PROVIDER_UNAVAILABLE
 
 
 async def _close_for_unavailable_model(
@@ -1579,9 +1710,12 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
         log.info("twilio_websocket_disconnected")
     except RealtimeConnectError as e:
         call_failed = True
+        termination = _connect_failure_reason(e)
         await _close_for_unavailable_model(websocket, log, e)
     except Exception as e:
         call_failed = True
+        if termination is TerminationReason.UNKNOWN:
+            termination = TerminationReason.PIPELINE_ERROR
         log_exception(log, "twilio_websocket_error", e)
     finally:
         slot.release()
@@ -1623,6 +1757,7 @@ async def twilio_media_stream(  # noqa: PLR0912, PLR0915
                 duration_seconds=call_duration,
                 db_scope=db_scope,
                 log=log,
+                failure_reason=termination if call_failed else None,
             )
         log.info("twilio_websocket_closed", stream_sid=stream_sid, call_sid=call_sid)
 
@@ -1767,6 +1902,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
     async def realtime_to_twilio() -> None:  # noqa: PLR0912, PLR0915
         """Forward audio from GPT Realtime to Twilio."""
+        conversation_started = False
 
         try:
             if not realtime_session.connection:
@@ -1779,6 +1915,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
             async for event in realtime_session.connection:
                 event_type = event.type
+                conversation_started = conversation_started or _is_conversational(event_type)
                 event_count += 1
                 if event_type in ACTIVITY_EVENTS:
                     state.touch()
@@ -1927,7 +2064,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
         except Exception as e:
             log_exception(log, "realtime_to_twilio_error", e)
-            state.end(TerminationReason.PIPELINE_ERROR)
+            state.end(_receive_failure_reason(e, log, conversation_started=conversation_started))
         finally:
             await tools.cancel()
 
@@ -2040,6 +2177,8 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
     # ended. Guessing here would put an invented reason into the trace that a
     # dashboard would then group and count.
     termination = TerminationReason.UNKNOWN
+    # Set once the agent is known: whose Telnyx credentials can end this call.
+    hangup_owner: tuple[int, uuid.UUID | None] | None = None
 
     try:
         # Load agent configuration
@@ -2049,6 +2188,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
             log.error("agent_not_found")
             await websocket.close(code=4004, reason="Agent not found")
             return
+        hangup_owner = (agent.user_id, workspace_id)
 
         if not agent.is_active:
             log.error("agent_not_active")
@@ -2166,13 +2306,31 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
         log.info("telnyx_websocket_disconnected")
     except RealtimeConnectError as e:
         call_failed = True
+        termination = _connect_failure_reason(e)
         await _close_for_unavailable_model(websocket, log, e)
     except Exception as e:
         call_failed = True
+        if termination is TerminationReason.UNKNOWN:
+            termination = TerminationReason.PIPELINE_ERROR
         log_exception(log, "telnyx_websocket_error", e)
     finally:
         slot.release()
         await registration.stop_heartbeat()
+        # Ending our websocket is not ending the call. An outbound call that our
+        # side ended is hung up at the carrier, once, here, whichever way the
+        # handler got here (including the early refusals above).
+        if (
+            hangup_owner is not None
+            and webhook_call_id
+            and _outbound_needs_carrier_hangup(direction, call_failed, termination)
+        ):
+            await _end_outbound_telnyx_call(
+                db_scope=db_scope,
+                user_id=hangup_owner[0],
+                workspace_id=hangup_owner[1],
+                call_sid=webhook_call_id,
+                log=log,
+            )
         # Unregister call and record metrics
         call_duration = clock.elapsed()
         if not call_registered and await registration.settle():
@@ -2214,6 +2372,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 duration_seconds=call_duration,
                 db_scope=db_scope,
                 log=log,
+                failure_reason=termination if call_failed else None,
             )
 
         # Only for a call that actually carried something: a stream that
@@ -2234,7 +2393,7 @@ async def telnyx_media_stream(  # noqa: PLR0912, PLR0915
                 # so it runs to the end of the handler; the billed duration on
                 # the row and the metrics is from the start frame.
                 call_duration_s=max(0.0, time.time() - call_start_time),
-                failed=call_failed,
+                failed=_our_side_failed(call_failed, termination),
                 termination=termination,
                 direction=direction,
             )
@@ -2349,6 +2508,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
     async def realtime_to_telnyx() -> None:  # noqa: PLR0912, PLR0915
         """Forward audio from GPT Realtime to Telnyx."""
+        conversation_started = False
 
         try:
             if not realtime_session.connection:
@@ -2360,6 +2520,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
             async for event in realtime_session.connection:
                 event_type = event.type
+                conversation_started = conversation_started or _is_conversational(event_type)
                 if event_type in ACTIVITY_EVENTS:
                     state.touch()
 
@@ -2467,7 +2628,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
         except Exception as e:
             log_exception(log, "realtime_to_telnyx_error", e)
-            state.end(TerminationReason.PIPELINE_ERROR)
+            state.end(_receive_failure_reason(e, log, conversation_started=conversation_started))
         finally:
             await tools.cancel()
 

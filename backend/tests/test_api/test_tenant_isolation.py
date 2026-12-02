@@ -321,16 +321,26 @@ class TestPhoneNumberAssignment:
         assert response.json()["assigned_agent_id"] == str(world.alice.agent.id)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("spelling", [BOB_NUMBER, BOB_NUMBER.lstrip("+")])
-    async def test_a_second_account_cannot_register_a_held_number(
-        self, world: World, spelling: str
-    ) -> None:
+    async def test_a_second_account_cannot_register_a_held_number(self, world: World) -> None:
         await _register_number(world, world.bob, BOB_NUMBER)
 
         response = await world.client.post(
             "/api/v1/phone-numbers",
             headers=world.alice.headers,
-            json={"phone_number": spelling, "provider": "twilio", "provider_id": "PNalice"},
+            json={"phone_number": BOB_NUMBER, "provider": "twilio", "provider_id": "PNalice"},
+        )
+
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_bare_digit_row_still_blocks_the_plus_form(self, world: World) -> None:
+        """Rows stored before E.164 validation may lack the plus; the check is by variants."""
+        await _register_number(world, world.bob, BOB_NUMBER.lstrip("+"))
+
+        response = await world.client.post(
+            "/api/v1/phone-numbers",
+            headers=world.alice.headers,
+            json={"phone_number": BOB_NUMBER, "provider": "twilio", "provider_id": "PNalice"},
         )
 
         assert response.status_code == 409
@@ -1342,7 +1352,7 @@ class TestRealtimeTokenErrorText:
             f"/api/v1/realtime/token/{world.alice.agent.id}", headers=world.alice.headers
         )
 
-        assert response.status_code == 500, response.text
+        assert response.status_code == 503, response.text
         assert "sk-placeholder-0000" not in response.text
         assert "api.example.test" not in response.text
 

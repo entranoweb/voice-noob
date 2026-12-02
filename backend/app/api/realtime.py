@@ -28,7 +28,7 @@ from app.core.limits import (
 )
 from app.core.log_redaction import redact_arguments
 from app.core.ownership import get_owned_agent, owned_agent_workspace_id, parse_uuid
-from app.core.safe_errors import provider_refusal, public_error
+from app.core.safe_errors import provider_refusal, provider_unreachable, public_error
 from app.core.ws_ticket import (
     TICKET_TTL_SECONDS,
     TicketStoreUnavailableError,
@@ -635,10 +635,8 @@ async def create_webrtc_session(
             return Response(content=sdp_answer, media_type="application/sdp")
 
     except httpx.RequestError as e:
-        session_logger.exception("openai_request_error", error=str(e))
-        raise HTTPException(
-            status_code=500, detail=public_error(e, "Failed to connect to the voice provider")
-        ) from e
+        session_logger.error("openai_request_error", error_type=type(e).__name__)  # noqa: TRY400 - no traceback: it carries the text
+        raise provider_unreachable(e) from e
 
 
 class SocketTicketRequest(BaseModel):
@@ -797,10 +795,8 @@ async def get_ephemeral_token(
         }
 
     except httpx.RequestError as e:
-        token_logger.exception("openai_token_request_error", error=str(e))
-        raise HTTPException(
-            status_code=500, detail=public_error(e, "Failed to connect to the voice provider")
-        ) from e
+        token_logger.error("openai_token_request_error", error_type=type(e).__name__)  # noqa: TRY400 - no traceback: it carries the text
+        raise provider_unreachable(e) from e
 
 
 # =============================================================================
