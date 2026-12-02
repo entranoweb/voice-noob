@@ -29,10 +29,48 @@ def realtime_model_for_tier(pricing_tier: str) -> str:
     return settings.OPENAI_REALTIME_MODEL_PREMIUM
 
 
-def input_transcription() -> dict[str, str] | None:
-    """The `audio.input.transcription` block, or None when none is configured."""
-    model = settings.OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL.strip()
-    return {"model": model} if model else None
+# Models that take `languages` (a list) in place of `language`, and `keywords`.
+# The realtime-transcription guide: "`gpt-live-transcribe` uses `languages`
+# instead of the singular `language` field. Don't send both."
+_LANGUAGES_LIST_MODELS = frozenset({"gpt-transcribe", "gpt-live-transcribe"})
+# `prompt` is only sent where the guide shows it ("Use `prompt` to describe the recording").
+_PROMPT_MODELS = frozenset({"gpt-live-transcribe"})
+
+
+def input_transcription(
+    *,
+    webrtc: bool = False,
+    language: str | None = None,
+    prompt: str | None = None,
+    keywords: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """The `audio.input.transcription` block, or None when none is configured.
+
+    `webrtc` picks the model for a session the browser connects to over WebRTC;
+    the phone bridge (WebSocket) uses the other setting. Only fields the chosen
+    model accepts are sent: `languages` (never also `language`) and `keywords`
+    for the models that take them, `language` for the rest, and `prompt` only
+    for a model whose documentation shows it.
+    """
+    setting = (
+        settings.OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL
+        if webrtc
+        else settings.OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL
+    )
+    model = setting.strip()
+    if not model:
+        return None
+    block: dict[str, Any] = {"model": model}
+    if language:
+        if model in _LANGUAGES_LIST_MODELS:
+            block["languages"] = [language]
+        else:
+            block["language"] = language
+    if keywords and model in _LANGUAGES_LIST_MODELS:
+        block["keywords"] = keywords
+    if prompt and model in _PROMPT_MODELS:
+        block["prompt"] = prompt
+    return block
 
 
 def build_client_secret_body(
@@ -52,6 +90,25 @@ def build_client_secret_body(
     if expires_after_seconds is not None:
         body["expires_after"] = {"anchor": "created_at", "seconds": expires_after_seconds}
     return body
+
+
+def provider_error_message(response: httpx.Response, limit: int = 300) -> str:
+    """The provider's own `error.message` for a refused request, for the log only.
+
+    A 4xx from OpenAI says why (an unsupported transcription model, a bad
+    session field); the log used to carry only the status code, which left a
+    refused mint undiagnosable. Never returned to the client: it can quote the
+    request back. Phone numbers and emails are masked and the text is cut at `limit`.
+    """
+    from app.core.log_redaction import scrub_text
+
+    try:
+        data = response.json()
+    except ValueError:
+        return scrub_text(response.text)[:limit]
+    error = data.get("error") if isinstance(data, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return scrub_text(message if isinstance(message, str) else response.text)[:limit]
 
 
 class ClientSecretError(Exception):

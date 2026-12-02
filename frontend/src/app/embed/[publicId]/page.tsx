@@ -1,5 +1,6 @@
 "use client";
 
+import { CompletedToolCalls } from "@/lib/completed-tool-calls";
 import { useEffect, useState, useCallback, useRef } from "react";
 import { Mic, MicOff, X, Phone } from "lucide-react";
 import { useParams, useSearchParams } from "next/navigation";
@@ -119,6 +120,7 @@ export default function EmbedPage() {
 
   // Waits for the agent's goodbye after end_call, then ends the session.
   const farewellRef = useRef<FarewellEnder | null>(null);
+  const toolCallsRef = useRef(new CompletedToolCalls());
 
   // Audio analysis refs
   const audioRef = useRef<AudioResources>({
@@ -361,6 +363,7 @@ export default function EmbedPage() {
   // Cleanup function
   const cleanup = useCallback(() => {
     farewellRef.current?.cancel();
+    toolCallsRef.current.clear();
     farewellRef.current = null;
     // A session that ends without going through saveTranscript (connection lost,
     // start failed) still frees its slot; the server treats a repeat as a no-op.
@@ -717,14 +720,29 @@ export default function EmbedPage() {
             setAgentState("listening");
           } else if (data.type === "response.done") {
             setAgentState("listening");
+            // Tools run only for a response that completed.
+            const { run, dropped } = toolCallsRef.current.settle(data);
+            for (const { call, reason } of dropped) {
+              console.warn("tool_call_dropped_incomplete_response", call.name, reason);
+            }
+            for (const call of run) {
+              void executeToolCall(
+                call.call_id,
+                call.name,
+                JSON.parse(call.arguments) as Record<string, unknown>
+              );
+            }
           } else if (data.type === "response.function_call_arguments.done") {
-            // Handle tool calls by proxying to backend
-            const callId = data.call_id as string;
-            const toolName = data.name as string;
-            const args = JSON.parse(data.arguments as string) as Record<string, unknown>;
-
-            // Execute tool in background
-            void executeToolCall(callId, toolName, args);
+            // Held until its response completes: this event is also sent for an
+            // interrupted or cancelled response (see lib/completed-tool-calls).
+            const direct = toolCallsRef.current.hold(data);
+            if (direct) {
+              void executeToolCall(
+                direct.call_id,
+                direct.name,
+                JSON.parse(direct.arguments) as Record<string, unknown>
+              );
+            }
           } else if (data.type === "error") {
             setError(data.error?.message ?? "Unknown error");
           }

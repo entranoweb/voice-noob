@@ -343,6 +343,16 @@ class Settings(BaseSettings):
     # here: the same guide says it "doesn't support `server_vad` or
     # `semantic_vad`", and every session this app opens sets server_vad.
     OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL: str = "gpt-transcribe"
+    # The same, for sessions the browser connects to over WebRTC (the dashboard
+    # test page, the embed widget, and `/realtime/calls`). The default is what
+    # these sessions sent before this setting existed, so nothing changes until a
+    # live session shows a better value. Neither candidate is documented for this
+    # case: the guide says `gpt-transcribe`'s committed-turn workflow "requires a
+    # WebSocket connection", and that `gpt-live-transcribe` "doesn't support
+    # `server_vad`", which every one of these sessions sets. The API reference
+    # lists both (and others) as valid `transcription.model` values for a realtime
+    # session without a transport note. Set it to switch (empty: no transcript).
+    OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL: str = "gpt-transcribe"
     DEEPGRAM_API_KEY: str | None = None
     ELEVENLABS_API_KEY: str | None = None
 

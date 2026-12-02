@@ -2010,7 +2010,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
 
                 # Handle tool calls
                 elif event_type == "response.function_call_arguments.done":
-                    tools.start(event)
+                    tools.hold(event)
 
                 elif event_type == "response.created":
                     tools.response_created()
@@ -2052,7 +2052,7 @@ async def _handle_twilio_stream(  # noqa: PLR0915
                         )
                     else:
                         log.debug("realtime_event", event_type=event_type)
-                    await tools.response_done()
+                    await tools.response_done(event)
 
                 # Log other events
                 elif event_type == "input_audio_buffer.speech_stopped":
@@ -2575,7 +2575,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
 
                 # Handle tool calls: started here, finished beside this loop
                 elif event_type == "response.function_call_arguments.done":
-                    tools.start(event)
+                    tools.hold(event)
 
                 elif event_type == "response.created":
                     tools.response_created()
@@ -2598,7 +2598,7 @@ async def _handle_telnyx_stream(  # noqa: PLR0915
                     playback.response_done()
                     log.debug("realtime_event", event_type=event_type)
                     turns.agent_turn_ended(interrupted=_response_was_cancelled(event))
-                    await tools.response_done()
+                    await tools.response_done(event)
 
                 elif event_type == "input_audio_buffer.speech_started":
                     log.debug("realtime_event", event_type=event_type)

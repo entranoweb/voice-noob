@@ -45,6 +45,7 @@ from app.services.realtime_models import (
     input_transcription,
     parse_client_secret,
     post_client_secret,
+    provider_error_message,
     realtime_model_for_tier,
 )
 from app.services.tool_answers import ToolAnswers
@@ -134,7 +135,7 @@ def dashboard_token_session_config(model: str, voice: str) -> dict[str, Any]:
     after it connects, because the test page lets the owner edit them live.
     """
     audio_input: dict[str, Any] = {}
-    if (transcription := input_transcription()) is not None:
+    if (transcription := input_transcription(webrtc=True)) is not None:
         audio_input["transcription"] = transcription
     session: dict[str, Any] = {
         "type": "realtime",
@@ -569,7 +570,7 @@ async def create_webrtc_session(
     # The formats are left unset on purpose: this is a WebRTC call and the codec
     # is negotiated in the SDP, unlike the telephony bridge where the carrier
     # fixes it at mu-law (see `_assert_ga_session` in services/gpt_realtime.py).
-    transcription = input_transcription()
+    transcription = input_transcription(webrtc=True)
     session_config: dict[str, Any] = {
         "type": "realtime",
         "model": realtime_model,
@@ -624,6 +625,7 @@ async def create_webrtc_session(
                     "openai_api_error",
                     status_code=response.status_code,
                     response_length=len(response.text),
+                    provider_message=provider_error_message(response),
                 )
                 raise provider_refusal(response.status_code)
 
@@ -739,6 +741,7 @@ async def get_ephemeral_token(
                 "openai_token_error",
                 status_code=response.status_code,
                 response_length=len(response.text),
+                provider_message=provider_error_message(response),
             )
             raise provider_refusal(response.status_code)
 

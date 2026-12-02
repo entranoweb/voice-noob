@@ -222,6 +222,8 @@ services:
       OPENAI_REALTIME_MODEL_PREMIUM: ${OPENAI_REALTIME_MODEL_PREMIUM:-gpt-realtime-2.1}
       OPENAI_REALTIME_MODEL_PREMIUM_MINI: ${OPENAI_REALTIME_MODEL_PREMIUM_MINI:-gpt-realtime-2.1-mini}
       OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL: ${OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL:-gpt-transcribe}
+      # Browser/embed sessions (WebRTC); the phone bridge uses the one above.
+      OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL: ${OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL:-gpt-transcribe}
       # Requests per minute per client before the limiter answers 429.
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
       # Optional error reporting. Empty DSN: off. Reports carry no request

@@ -186,7 +186,7 @@ class TestMintedRequestIsGa:
     def test_no_transcription_block_when_none_is_configured(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(settings, "OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL", "")
+        monkeypatch.setattr(settings, "OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL", "")
         session = embed_model_session_config(model="m", voice="marin", instructions="x", tools=[])
         assert "transcription" not in session["audio"]["input"]
         _assert_valid_ga_body(build_client_secret_body(session))
