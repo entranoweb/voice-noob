@@ -9,7 +9,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
-from sqlalchemy.dialects.postgresql import JSON
+from sqlalchemy.dialects.postgresql import ARRAY, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
 
@@ -137,7 +137,12 @@ class TestScenario(Base):
         comment="Whether this is a built-in scenario",
     )
     tags: Mapped[list[str] | None] = mapped_column(
-        JSON, nullable=True, comment="Tags for filtering scenarios (stored as JSON array)"
+        # varchar(50)[] is what the migrations create (017) and what production
+        # has. SQLite, the suite's fallback without TEST_DATABASE_URL, has no
+        # arrays, so it stores the same list as JSON.
+        ARRAY(String(50)).with_variant(JSON(), "sqlite"),
+        nullable=True,
+        comment="Tags for filtering scenarios",
     )
 
     # Timestamps

@@ -12,8 +12,8 @@
 # What is in here, most serious first:
 #
 # 1. Columns the migrations made ARRAY or JSONB and the models declare JSON
-#    (modify_type). One is an array (test_scenarios.tags): the tests write to a
-#    JSON column, production writes to an array column.
+#    (modify_type). Both arrays (campaigns.calling_days, test_scenarios.tags)
+#    are now declared as arrays in the models; the rest are JSON vs JSONB.
 # 2. Unique indexes that exist only in the database (remove_index ... unique):
 #    contacts by (user_id, email) and (user_id, phone_number), and
 #    user_integrations by (user_id, integration_id). The tests cannot hit them.
@@ -39,7 +39,6 @@ modify_type test_scenarios.conversation_flow: JSONB(astext_type=Text()) -> JSON(
 modify_type test_scenarios.expected_behaviors: JSONB(astext_type=Text()) -> JSON(astext_type=Text())
 modify_type test_scenarios.expected_tool_calls: JSONB(astext_type=Text()) -> JSON(astext_type=Text())
 modify_type test_scenarios.success_criteria: JSONB(astext_type=Text()) -> JSON(astext_type=Text())
-modify_type test_scenarios.tags: ARRAY(VARCHAR(length=50)) -> JSON(astext_type=Text())
 remove_constraint agents_public_id_key on agents(public_id)
 remove_fk appointments(contact_id) -> contacts.id ondelete=CASCADE
 remove_fk call_interactions(contact_id) -> contacts.id ondelete=CASCADE
