@@ -37,16 +37,22 @@ the test suite.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import math
+import time
+from typing import TYPE_CHECKING, Any
 
 import jwt
 import structlog
 from fastapi import HTTPException, Request
-from slowapi import Limiter
+from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 
 from app.core.config import settings
 from app.monitoring.metrics import record_redis_refusal
+
+if TYPE_CHECKING:
+    from slowapi.errors import RateLimitExceeded
+    from starlette.responses import Response
 
 logger = structlog.get_logger()
 
@@ -115,6 +121,37 @@ def build_limiter(storage_uri: str | None = None) -> Limiter:
 
 
 limiter = build_limiter()
+
+
+def _retry_after_seconds(request: Request) -> int:
+    """Whole seconds until the limit that just refused ``request`` frees a slot.
+
+    Asks the store when the window resets. If the store cannot say (it went
+    away between the refusal and now), the full window is the safe answer:
+    never earlier than the truth.
+    """
+    hit = getattr(request.state, "view_rate_limit", None)
+    if hit is None:
+        return 1
+    item, key_parts = hit
+    try:
+        reset_at, _remaining = limiter.limiter.get_window_stats(item, *key_parts)
+        seconds = math.ceil(reset_at - time.time())
+    except Exception:
+        seconds = int(item.get_expiry())
+    return max(1, seconds)
+
+
+def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> Response:
+    """slowapi's 429, plus ``Retry-After`` so a client knows when to try again.
+
+    slowapi adds the header only with ``headers_enabled``, and that switch makes
+    every limited route declare a ``response`` parameter or fail. One header on
+    the refusal is all that is wanted, so it is added here.
+    """
+    response = _rate_limit_exceeded_handler(request, exc)
+    response.headers["Retry-After"] = str(_retry_after_seconds(request))
+    return response
 
 
 def _store_reachable(lim: Limiter) -> bool:
