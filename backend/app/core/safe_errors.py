@@ -91,6 +91,19 @@ def upstream_failure(
     }
 
 
+def provider_failure_text(status_code: int | None) -> str:
+    """The fixed, safe sentence for a refused or unreachable provider.
+
+    ``None`` is a connection that never got an HTTP answer, which is the
+    provider being unreachable. Never carries the provider's body or a key.
+    """
+    if status_code in (401, 403):
+        return "The voice provider refused this workspace's API key"
+    if status_code is None or is_unavailable_status(status_code):
+        return "The voice provider is unavailable right now"
+    return "The voice provider refused the request"
+
+
 def provider_refusal(status_code: int) -> HTTPException:
     """502 for a refused provider call, with a fixed message.
 
@@ -98,10 +111,4 @@ def provider_refusal(status_code: int) -> HTTPException:
     workspace's key was refused, and the dashboard client signs the user out on
     any 401 of ours. The body is not forwarded either (it can echo the key).
     """
-    if status_code in (401, 403):
-        detail = "The voice provider refused this workspace's API key"
-    elif is_unavailable_status(status_code):
-        detail = "The voice provider is unavailable right now"
-    else:
-        detail = "The voice provider refused the request"
-    return HTTPException(status_code=502, detail=detail)
+    return HTTPException(status_code=502, detail=provider_failure_text(status_code))

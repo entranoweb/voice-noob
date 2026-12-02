@@ -84,6 +84,13 @@ class TerminationReason(StrEnum):
     MAX_DURATION = "max_duration"
     PIPELINE_ERROR = "pipeline_error"
     AGENT_INACTIVE = "agent_inactive"
+    # The model could not be reached: its provider refused the workspace's key,
+    # or was down or busy. Distinct from PIPELINE_ERROR so the cause is visible
+    # on the call without the log.
+    PROVIDER_AUTH_FAILED = "provider_auth_failed"
+    # The key is valid but the account cannot be served: quota, billing, access.
+    PROVIDER_ACCOUNT_ERROR = "provider_account_error"
+    PROVIDER_UNAVAILABLE = "provider_unavailable"
     UNKNOWN = "unknown"
 
 
