@@ -592,17 +592,18 @@ class CampaignWorker:
         Returns:
             True if within calling hours, False otherwise
         """
-        # If no calling hours configured, always allow
-        if not campaign.calling_hours_start or not campaign.calling_hours_end:
-            return True
-
         # Get current time in campaign timezone
         tz = pytz.timezone(campaign.timezone or "UTC")
         now = datetime.now(tz)
 
-        # Check day of week (0=Monday, 6=Sunday)
+        # Day restriction (0=Monday, 6=Sunday) applies whether or not hours are set.
+        # None and [] both mean every day.
         if campaign.calling_days and now.weekday() not in campaign.calling_days:
             return False
+
+        # If no calling hours configured, any time of an allowed day is fine
+        if not campaign.calling_hours_start or not campaign.calling_hours_end:
+            return True
 
         # Check time
         current_time = now.time()
