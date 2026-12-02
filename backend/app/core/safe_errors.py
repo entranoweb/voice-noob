@@ -105,3 +105,13 @@ def provider_refusal(status_code: int) -> HTTPException:
     else:
         detail = "The voice provider refused the request"
     return HTTPException(status_code=502, detail=detail)
+
+
+def provider_unreachable(exc: httpx.RequestError) -> HTTPException:
+    """503 for a provider that could not be reached at all, with a fixed message.
+
+    Nothing of ``exc`` goes into the response: its text names the host and can
+    carry request details. 503 rather than 500 because this is an outage
+    elsewhere, not a fault in this service.
+    """
+    return HTTPException(status_code=503, detail="The voice provider is unavailable right now")
