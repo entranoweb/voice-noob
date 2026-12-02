@@ -71,7 +71,7 @@ from app.core.limits import (
 )
 from app.core.log_redaction import log_exception
 from app.core.ownership import agent_workspace_id
-from app.core.safe_errors import tool_failure
+from app.core.safe_errors import provider_unreachable, tool_failure
 from app.core.stream_token_use import claim_stream_token
 from app.db.session import DbScope, get_db, get_db_scope
 from app.models.agent import Agent
@@ -904,10 +904,10 @@ async def get_embed_ephemeral_token(  # noqa: PLR0912, PLR0915
         raise
     except httpx.RequestError as e:
         await _give_back(decision, lease)
-        log.exception("openai_token_request_error", error=str(e))
-        raise HTTPException(
-            status_code=500, detail="Failed to connect to the voice provider"
-        ) from e
+        # The type only: the text of a transport error names the host and can
+        # carry request details.
+        log.error("openai_token_request_error", error_type=type(e).__name__)  # noqa: TRY400 - no traceback: it carries the text
+        raise provider_unreachable(e) from e
 
     if not response.is_success:
         await _give_back(decision, lease)

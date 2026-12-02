@@ -31,6 +31,16 @@ def public_error(exc: BaseException, message: str) -> str:
     return f"{message} ({type(exc).__name__})"
 
 
+def provider_unreachable(exc: httpx.RequestError) -> HTTPException:
+    """503 for a provider that could not be reached at all, with a fixed message.
+
+    Nothing of ``exc`` goes into the response: its text names the host and can
+    carry request details. 503 rather than 500 because this is an outage
+    elsewhere, not a fault in this service.
+    """
+    return HTTPException(status_code=503, detail="The voice provider is unavailable right now")
+
+
 def classify_failure(exc: BaseException) -> str:
     """Stable failure class for an exception: timeout, unavailable or internal_error."""
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):

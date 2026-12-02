@@ -1352,7 +1352,7 @@ class TestRealtimeTokenErrorText:
             f"/api/v1/realtime/token/{world.alice.agent.id}", headers=world.alice.headers
         )
 
-        assert response.status_code == 500, response.text
+        assert response.status_code == 503, response.text
         assert "sk-placeholder-0000" not in response.text
         assert "api.example.test" not in response.text
 
