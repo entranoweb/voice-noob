@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.core.audit import AuditAction, record_audit
 from app.core.config import (
@@ -34,6 +34,13 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
+
+# Arbitrary constant; only has to be the same in every worker.
+_BOOTSTRAP_LOCK_KEY = 7_340_219_001
+# How long a worker waits for another one's bootstrap. A holder that hangs must
+# not stall every other worker's start for ever; the timeout raises, and
+# main.py logs it as an error.
+_BOOTSTRAP_LOCK_TIMEOUT = "10s"
 
 
 def _stored_password_is_shipped(hashed_password: str) -> bool:
@@ -50,6 +57,19 @@ async def ensure_first_admin(db: AsyncSession) -> None:
     configured_is_shipped = is_shipped_admin_password(settings.ADMIN_PASSWORD)
 
     user_count = (await db.execute(select(func.count(User.id)))).scalar() or 0
+
+    if user_count == 0 and db.get_bind().dialect.name == "postgresql":
+        # Every gunicorn worker runs this at start. On an empty database they
+        # all see zero users; without serialising, the losers hit the unique
+        # index on users.email. The transaction-level lock is released by the
+        # commit below (or by the rollback when the session closes), so the
+        # next worker re-counts and finds the administrator.
+        await db.execute(text(f"SET LOCAL lock_timeout = '{_BOOTSTRAP_LOCK_TIMEOUT}'"))
+        await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _BOOTSTRAP_LOCK_KEY})
+        user_count = (await db.execute(select(func.count(User.id)))).scalar() or 0
+        if user_count > 0:
+            logger.info("admin already created by another worker")
+            return
 
     if user_count == 0:
         if production and configured_is_shipped:
