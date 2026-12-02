@@ -19,7 +19,7 @@ from app.api.integrations import get_workspace_integrations
 from app.api.settings import get_user_api_keys
 from app.core.auth import CurrentUser, user_id_to_uuid
 from app.core.config import settings
-from app.core.limiter import limiter
+from app.core.limiter import limiter, require_rate_limit_store
 from app.core.limits import (
     MAX_DURATION_SECONDS,
     SHORT_TEXT_MAX_CHARS,
@@ -476,7 +476,7 @@ async def _bridge_audio_streams(  # noqa: PLR0915
 # =============================================================================
 
 
-@webrtc_router.post("/session/{agent_id}")
+@webrtc_router.post("/session/{agent_id}", dependencies=[Depends(require_rate_limit_store)])
 @limiter.limit(REALTIME_SESSION_LIMIT)
 async def create_webrtc_session(
     request: Request,
@@ -663,7 +663,7 @@ async def create_socket_ticket(
     return {"ticket": ticket, "expires_in": TICKET_TTL_SECONDS}
 
 
-@webrtc_router.get("/token/{agent_id}")
+@webrtc_router.get("/token/{agent_id}", dependencies=[Depends(require_rate_limit_store)])
 @limiter.limit(REALTIME_TOKEN_LIMIT)
 async def get_ephemeral_token(
     request: Request,

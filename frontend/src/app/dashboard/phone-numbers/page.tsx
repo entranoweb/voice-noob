@@ -53,6 +53,8 @@ import {
   purchasePhoneNumber,
   describePurchaseOutcome,
   releasePhoneNumber,
+  reconnectPhoneNumberWebhook,
+  describeReconnectOutcome,
   type PhoneNumber as ApiPhoneNumber,
   type Provider,
 } from "@/lib/api/telephony";
@@ -338,6 +340,30 @@ export default function PhoneNumbersPage() {
     }
   };
 
+  const handleReconnectWebhook = async (number: PhoneNumber) => {
+    const workspaceId = getActiveWorkspaceId();
+    if (!workspaceId) {
+      toast.error("No workspace available.");
+      return;
+    }
+    try {
+      const result = await reconnectPhoneNumberWebhook(
+        number.id,
+        number.provider as Provider,
+        workspaceId
+      );
+      const outcome = describeReconnectOutcome(result);
+      if (outcome.kind === "warning") {
+        toast.warning(outcome.message, { duration: Infinity, closeButton: true });
+      } else {
+        toast.success(outcome.message);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to reconnect webhook";
+      toast.error(message);
+    }
+  };
+
   const handleReleaseNumber = (number: PhoneNumber) => {
     setNumberToRelease(number);
     setIsReleaseDialogOpen(true);
@@ -494,6 +520,9 @@ export default function PhoneNumbersPage() {
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => openDetailsModal(number)}>
                             View Details
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void handleReconnectWebhook(number)}>
+                            Reconnect webhook
                           </DropdownMenuItem>
                           <DropdownMenuItem
                             className="text-destructive"

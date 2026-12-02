@@ -33,8 +33,11 @@ from app.models.campaign import (
     CampaignContactStatus,
     CampaignStatus,
 )
-from app.monitoring.metrics import record_campaign_terminal_status_missing
-from app.services import call_admission, call_registry
+from app.monitoring.metrics import (
+    record_campaign_terminal_status_missing,
+    record_redis_refusal,
+)
+from app.services import call_admission, call_registry, outbound_limits
 from app.services.drain import is_draining
 from app.services.telephony.telnyx_service import TelnyxService
 from app.services.telephony.twilio_service import TwilioService, is_ambiguous_send_failure
@@ -321,6 +324,8 @@ class CampaignWorker:
     async def _free_capacity(self, db: AsyncSession) -> int | None:
         """Lines free for new calls, or ``None`` when admission is off.
 
+        Fails closed (returns 0) when the registry cannot be read.
+
         Counts what the inbound webhook counts (streams in the registry) plus
         what it cannot see: calls dialled or ringing that have no stream yet
         (call records still initiated/ringing inside ``RINGING_WINDOW``).
@@ -330,10 +335,15 @@ class CampaignWorker:
             return None
         try:
             live = await asyncio.wait_for(
-                call_registry.get_call_count(), timeout=settings.CALL_ADMISSION_COUNT_TIMEOUT_S
+                call_registry.get_call_count_strict(),
+                timeout=settings.CALL_ADMISSION_COUNT_TIMEOUT_S,
             )
-        except TimeoutError:
-            live = 0
+        except Exception:
+            # An unknown count is not zero: dial nothing this tick rather than
+            # over-dial past the line cap (fails closed, as #143 does for Redis).
+            record_redis_refusal("campaign_admission")
+            log_exception(self.logger, "campaign_admission_registry_unavailable", None)
+            return 0
         ringing = (
             await db.execute(
                 select(func.count(CallRecord.id)).where(
@@ -344,6 +354,40 @@ class CampaignWorker:
             )
         ).scalar() or 0
         return max(0, per_worker * call_admission.worker_count() - live - ringing)
+
+    async def _within_outbound_limits(
+        self,
+        campaign: Campaign,
+        db: AsyncSession,
+        log: structlog.stdlib.BoundLogger,
+        wanted: int,
+    ) -> int:
+        """How many of ``wanted`` calls the rate and workspace limits allow (0: defer).
+
+        Both are counted from call records under row locks (see ``outbound_limits``),
+        so every worker shares them. Rolls back, releasing the locks, when it defers.
+        """
+        # The per-tick figure only smooths bursts inside one worker; the limit
+        # itself is the count of calls started in the last minute.
+        window_left = campaign.calls_per_minute - await outbound_limits.campaign_calls_in_window(
+            db, campaign.id
+        )
+        if window_left <= 0:
+            log.debug("Deferring dial: calls_per_minute reached")
+            await db.rollback()
+            return 0
+        wanted = min(wanted, window_left)
+
+        # The workspace's outbound cap, across all its campaigns and manual dials.
+        workspace = await outbound_limits.lock_workspace(db, campaign.workspace_id)
+        free = await outbound_limits.workspace_free_lines(db, workspace, campaign.workspace_id)
+        if free is None:
+            return wanted
+        if free <= 0:
+            log.info("Deferring dial: workspace outbound cap reached")
+            await db.rollback()
+            return 0
+        return min(wanted, free)
 
     async def _claim_contacts(
         self,
@@ -392,6 +436,10 @@ class CampaignWorker:
             available_slots,
         )
         calls_to_make = int(max(1, calls_per_tick))
+
+        calls_to_make = await self._within_outbound_limits(campaign, db, log, calls_to_make)
+        if calls_to_make <= 0:
+            return []
 
         # Admission is reserved here, under the campaign lock and counting calls
         # that have no stream yet, and bounds how many contacts are claimed.

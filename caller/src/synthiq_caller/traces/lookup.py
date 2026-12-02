@@ -28,7 +28,8 @@ from typing import Any, Protocol
 
 import httpx
 
-from synthiq_caller.backoff import RetryPolicy, Sleep, send_with_backoff
+from synthiq_caller.backoff import RetryPolicy, Sleep
+from synthiq_caller.eleven_http import eleven_request
 from synthiq_caller.numbers import same_number
 from synthiq_caller.regions import GLOBAL_API
 from synthiq_caller.traces.base import Trace, TraceReader
@@ -130,15 +131,16 @@ class ElevenLabsNumberTimeFinder:
     async def _get(self, client: httpx.AsyncClient, path: str, **params: Any) -> dict[str, Any]:
         # 429 and 5xx: Retry-After, else backoff, bounded. A give-up raises the status error,
         # which is not TraceNotFound: the lookup could not run, it did not find nothing.
-        response = await send_with_backoff(
+        what = "list conversations" if path.endswith("/conversations") else f"read {path}"
+        response = await eleven_request(
             lambda: client.get(
                 f"{self._api}{path}", params=params or None, headers={"xi-api-key": self._key}
             ),
+            what=f"look up the call: {what}",
             policy=self._policy,
             sleep=self._sleep,
             jitter=self._jitter,
         )
-        response.raise_for_status()
         body: dict[str, Any] = response.json()
         return body
 
