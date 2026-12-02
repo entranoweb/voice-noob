@@ -32,11 +32,16 @@ def _models(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL", "web-model")
 
 
-def test_the_webrtc_setting_exists_and_is_not_the_websocket_only_model() -> None:
+def test_the_webrtc_setting_exists_and_defaults_to_what_browser_sessions_already_send() -> None:
+    """No unverified switch: the browser default stays what main sent before the split.
+
+    OpenAI's guide says `gpt-live-transcribe` "doesn't support `server_vad`", and
+    every browser session sets server_vad; changing the model waits for a live check.
+    """
     from app.core.config import Settings
 
     default = Settings.model_fields["OPENAI_REALTIME_WEBRTC_INPUT_TRANSCRIPTION_MODEL"].default
-    assert default == "gpt-live-transcribe"
+    assert default == "gpt-transcribe"
     assert (
         Settings.model_fields["OPENAI_REALTIME_INPUT_TRANSCRIPTION_MODEL"].default
         == "gpt-transcribe"

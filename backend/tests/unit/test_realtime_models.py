@@ -169,7 +169,7 @@ class TestMintedRequestIsGa:
         assert session["model"] == "gpt-realtime-2.1"
         assert session["audio"]["output"]["voice"] == "marin"
         assert session["audio"]["input"]["turn_detection"]["type"] == "server_vad"
-        assert session["audio"]["input"]["transcription"] == {"model": "gpt-live-transcribe"}
+        assert session["audio"]["input"]["transcription"] == {"model": "gpt-transcribe"}
         assert session["output_modalities"] == ["audio"]
 
     def test_the_dashboard_session_is_ga(self) -> None:
